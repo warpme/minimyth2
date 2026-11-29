@@ -9,7 +9,7 @@
 mm_HOME                   ?= /home/minimyth/minimyth2
 
 # The version of MiniMyth2.
-mm_VERSION_MINIMYTH ?=       15.4.1.r697
+mm_VERSION_MINIMYTH ?=       15.4.1.r737
 
 # The version of Myth to use.
 # Valid values are '34', '35', '36', 'master' and 'test'
@@ -89,6 +89,7 @@ mm_SOFTWARE               ?= \
 # 'board-s905x4.x96_max_ultra'
 # 'board-s905x4.rbox_hk1'
 # 'board-s905y4.vim1s'
+# 'board-s905y5.tanix_tx5'
 # 'board-s912.beelink_gt1'
 # 'board-s912.beelink_gt1_ultimate'
 # 'board-g12.radxa_zero'
