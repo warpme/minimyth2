@@ -252,6 +252,7 @@ PATCHFILES += 1743-phy-amlogic-s6-usb-add-S7-USB2-PHY-support.patch
 PATCHFILES += 1744-phy-amlogic-s6-usb-do-not-claim-the-shared-trim-regi.patch
 PATCHFILES += 1745-usb-xhci-plat-add-Amlogic-S7-support.patch
 PATCHFILES += 1746-media-amvdec-s7-do-not-swap-the-AV1-RPM-block.patch
+PATCHFILES += 1747-net-stmmac-dwmac-meson8b-add-support-for-Amlogic-S7.patch
 # s4 dtsi additions
 PATCHFILES += 1800-arm64-dtsi-meson-s4-Add-USB2-support.patch
 PATCHFILES += 1801-arm64-dtsi-amlogic-Add-Amlogic-S4-Audio-v6.patch
@@ -293,6 +294,7 @@ PATCHFILES += 1894-arm64-dtsi-amlogic-s7-add-optee-node.patch
 PATCHFILES += 1894-arm64-dts-amlogic-s7-add-temperature-sensor-and-ther.patch
 PATCHFILES += 1895-arm64-dts-amlogic-s7-add-USB-controllers-and-PHYs.patch
 PATCHFILES += 1896-arm64-dts-amlogic-s7-add-IR-receiver.patch
+PATCHFILES += 1898-arm64-dts-amlogic-s7-use-the-S7-ethernet-glue-compat.patch
 # s4 board dts additions
 PATCHFILES += 1900-arm64-dts-amlogic-meson-s4-s805x2-aq222-add-audio.patch
 PATCHFILES += 1901-arm64-dts-amlogic-meson-s4-s805x2-aq222-add-drm.patch

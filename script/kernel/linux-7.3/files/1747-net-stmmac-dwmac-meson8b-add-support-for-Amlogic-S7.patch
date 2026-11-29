@@ -1,0 +1,87 @@
+From 9cd588a1e0fd87562517be805fb65075f54f1104 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sun, 29 Nov 2026 16:42:18 +0100
+Subject: [PATCH 1/2] net: stmmac: dwmac-meson8b: add support for Amlogic S7
+
+On the Amlogic S7 the ethernet glue needs bit 3 of PRG_ETH0 set in
+RMII mode. Without it the MAC receives a fraction of the frames from
+the internal 10/100 PHY with a bad CRC at 100 Mbit/s (0.3 to 2 % on a
+Tanix TX5), while 10 Mbit/s is clean. The
+resulting TCP losses make the receive throughput drop periodically.
+
+The vendor BSP names the bit MAC_ENABLE_TX and always programs
+PRG_ETH0 with 0x180c on S7. With the bit set no CRC errors were seen
+over close to a million frames at 94 Mbit/s.
+
+Add an S7 compatible with its own match data that sets the bit in
+RMII mode; everything else is the same as on AXG.
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+---
+ .../ethernet/stmicro/stmmac/dwmac-meson8b.c   | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwmac-meson8b.c b/drivers/net/ethernet/stmicro/stmmac/dwmac-meson8b.c
+index e4d5c41..a524c26 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-meson8b.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-meson8b.c
+@@ -27,6 +27,12 @@
+ 
+ #define PRG_ETH0_EXT_PHY_MODE_MASK	GENMASK(2, 0)
+ 
++/* S7: must be set in RMII mode, otherwise the MAC receives a fraction of the
++ * frames from the internal PHY with a bad CRC at 100 Mbit/s. The vendor BSP
++ * calls it MAC_ENABLE_TX and always sets it through its mc_val (0x180c).
++ */
++#define PRG_ETH0_S7_RMII_MAC_TX_EN	BIT(3)
++
+ /* mux to choose between fclk_div2 (bit unset) and mpll2 (bit set) */
+ #define PRG_ETH0_CLK_M250_SEL_MASK	GENMASK(4, 4)
+ 
+@@ -81,6 +87,7 @@ struct meson8b_dwmac;
+ struct meson8b_dwmac_data {
+ 	int (*set_phy_mode)(struct meson8b_dwmac *dwmac);
+ 	bool has_prg_eth1_rgmii_rx_delay;
++	bool has_rmii_mac_tx_en;
+ };
+ 
+ struct meson8b_dwmac {
+@@ -370,6 +377,11 @@ static int meson8b_init_prg_eth(struct meson8b_dwmac *dwmac)
+ 		meson8b_dwmac_mask_bits(dwmac, PRG_ETH0,
+ 					PRG_ETH0_INVERTED_RMII_CLK,
+ 					PRG_ETH0_INVERTED_RMII_CLK);
++
++		if (dwmac->data->has_rmii_mac_tx_en)
++			meson8b_dwmac_mask_bits(dwmac, PRG_ETH0,
++						PRG_ETH0_S7_RMII_MAC_TX_EN,
++						PRG_ETH0_S7_RMII_MAC_TX_EN);
+ 	}
+ 
+ 	/* enable TX_CLK and PHY_REF_CLK generator */
+@@ -479,6 +491,12 @@ static const struct meson8b_dwmac_data meson_g12a_dwmac_data = {
+ 	.has_prg_eth1_rgmii_rx_delay = true,
+ };
+ 
++static const struct meson8b_dwmac_data meson_s7_dwmac_data = {
++	.set_phy_mode = meson_axg_set_phy_mode,
++	.has_prg_eth1_rgmii_rx_delay = false,
++	.has_rmii_mac_tx_en = true,
++};
++
+ static const struct of_device_id meson8b_dwmac_match[] = {
+ 	{
+ 		.compatible = "amlogic,meson8b-dwmac",
+@@ -500,6 +518,10 @@ static const struct of_device_id meson8b_dwmac_match[] = {
+ 		.compatible = "amlogic,meson-g12a-dwmac",
+ 		.data = &meson_g12a_dwmac_data,
+ 	},
++	{
++		.compatible = "amlogic,s7-dwmac",
++		.data = &meson_s7_dwmac_data,
++	},
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, meson8b_dwmac_match);
+-- 
+2.43.0
+
