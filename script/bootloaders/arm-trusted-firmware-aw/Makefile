@@ -65,8 +65,8 @@ INSTALL_PREF = h618
 endif
 
 ifneq (,$(findstring a523.,$(mm_U-BOOT_BOARD_TYPE)))
-PLATFORM     = sun50i_a523
-BUILD_BIN    = sun50i_a523/debug/bl31.bin
+PLATFORM     = sun55i_a523
+BUILD_BIN    = sun55i_a523/debug/bl31.bin
 INSTALL_PREF = a523
 endif
 
