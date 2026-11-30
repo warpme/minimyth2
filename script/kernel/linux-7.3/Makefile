@@ -453,6 +453,7 @@ PATCHFILES += 2727-drm-sun4i-planes-Defer-probe-until-mapping-regmap-is.patch
 PATCHFILES += 2728-drm-sun4i-tcon-top-Program-DE35-DE-to-TCON-mux-on-A5.patch
 PATCHFILES += 2729-clk-sunxi-ng-a523-Keep-IOMMU-clock-running.patch
 PATCHFILES += 2730-media-cedrus-Add-A523-support.patch
+PATCHFILES += 2731-drm-sun4i-tcon-Don-t-set-HDMI-pad-select-on-A523-TCON-TV.patch
 # a523 dtsi additions
 PATCHFILES += 2800-arm64-dtsi-allwinner-add-gmac1-fixup-gmac0-in-a523.patch
 PATCHFILES += 2801-arm64-dtsi-allwinner-add-ths-support-v2.patch
