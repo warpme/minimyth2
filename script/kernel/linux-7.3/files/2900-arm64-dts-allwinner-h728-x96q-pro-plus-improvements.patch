@@ -7,7 +7,7 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 diff --speed-large-files --no-dereference --minimal -Naur linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-h728-x96qpro+.dts linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-h728-x96qpro+.dts
 --- linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-h728-x96qpro+.dts	2026-11-30 12:56:47.000000000 +0100
-+++ linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-h728-x96qpro+.dts	2026-11-30 21:27:12.237659080 +0100
++++ linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-h728-x96qpro+.dts	2026-12-01 12:51:56.243860292 +0100
 @@ -12,7 +12,10 @@
  	compatible = "amediatech,x96q-pro-plus", "allwinner,sun55i-h728";
  
@@ -81,12 +81,15 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-7.3.7/arch/arm64
  };
  
 +&gmac1 {
-+	clocks = <&ccu CLK_BUS_EMAC1>, <&ccu CLK_MBUS_EMAC1>;
++	clocks = <&ccu CLK_BUS_EMAC1>, <&ccu CLK_MBUS_EMAC1>,
++		 <&ccu CLK_EMAC1_25M>;
++	clock-names = "stmmaceth", "mbus", "emac25m";
++	use-25m-clk;
 +	pinctrl-names = "default";
-+	pinctrl-0 = <&rgmii1_pins>;
-+	phy-mode = "rgmii-id";
++	pinctrl-0 = <&rgmii1_pins>, <&rgmii1_25m_pin>;
++	phy-mode = "rgmii";
 +	phy-handle = <&ext_rgmii_phy>;
-+	phy-supply = <&reg_cldo3>;
++	phy-supply = <&reg_cldo4>;
 +
 +	tx-internal-delay-ps = <200>;
 +	rx-internal-delay-ps = <500>;
@@ -103,9 +106,6 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-7.3.7/arch/arm64
 +	ext_rgmii_phy: ethernet-phy@1 {
 +		compatible = "ethernet-phy-id7b74.4411";
 +		reg = <1>;
-+		clocks = <&ccu CLK_EMAC1_25M>;
-+		pinctrl-names = "default";
-+		pinctrl-0 = <&ephy1_25m_pin>;
 +		reset-gpios = <&pio 9 16 GPIO_ACTIVE_LOW>;
 +		reset-assert-us = <10000>;
 +		reset-deassert-us = <150000>;
@@ -115,7 +115,52 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-7.3.7/arch/arm64
  &mmc0 {
  	vmmc-supply = <&reg_vcc3v3>;
  	cd-gpios = <&pio 5 6 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PF6 */
-@@ -320,3 +393,26 @@
+@@ -113,7 +186,7 @@
+ 	vcc-pg-supply = <&reg_bldo1>;
+ 	vcc-ph-supply = <&reg_cldo3>;	/* via VCC-IO */
+ 	vcc-pi-supply = <&reg_dcdc4>;
+-	vcc-pj-supply = <&reg_dcdc4>;
++	vcc-pj-supply = <&reg_cldo3>;	/* BSP: dwmac3v3-supply = cldo3 */
+ 	vcc-pk-supply = <&reg_bldo3>;
+ };
+ 
+@@ -221,6 +294,8 @@
+ 			};
+ 
+ 			reg_cldo3: cldo3 {
++				/* BSP: boot-on, always-on; also RGMII (PJ) IO */
++				regulator-always-on;
+ 				regulator-min-microvolt = <3300000>;
+ 				regulator-max-microvolt = <3300000>;
+ 				regulator-name = "vcc-codec-eth-sd";
+@@ -230,6 +305,8 @@
+ 				regulator-min-microvolt = <3300000>;
+ 				regulator-max-microvolt = <3300000>;
+ 				regulator-name = "vcc-eth-phy";
++				/* enough time for the PHY to fully power on */
++				regulator-enable-ramp-delay = <150000>;
+ 			};
+ 
+ 			reg_cpusldo: cpusldo {
+@@ -273,6 +350,9 @@
+ 			};
+ 
+ 			/* DCDC2 is polyphased with DCDC1 */
++			reg_dcdc2_323: dcdc2 {
++				x-powers,force-polyfase-mode;
++			};
+ 
+ 			reg_dcdc3_323: dcdc3 {
+ 				regulator-always-on;
+@@ -287,6 +367,7 @@
+ &r_ir {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&r_ir_rx_pin>;
++	linux,rc-map-name = "rc-beelink-gs1";
+ 	status = "okay";
+ };
+ 
+@@ -320,3 +401,26 @@
  &usbphy {
  	status = "okay";
  };

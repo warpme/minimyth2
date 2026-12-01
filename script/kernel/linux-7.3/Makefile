@@ -464,7 +464,7 @@ PATCHFILES += 2802-arm64-dtsi-allwinner-add-cpufreq-support.patch
 PATCHFILES += 2803-arm64-dtsi-allwinner-a523-Add-display-pipeline.patch
 PATCHFILES += 2804-arm64-dtsi-allwinner-a523-Add-HDMI-audio.patch
 PATCHFILES += 2805-arm64-dtsi-allwinner-a523-Add-video-engine.patch
-PATCHFILES += 2806-arm64-dtsi-allwinner-a523-add-EPHY-25MHz-clock-fanout-pins.patch
+PATCHFILES += 2806-arm64-dtsi-allwinner-a523-fix-EPHY-25MHz-clock-fanout-pins.patch
 # a523 board dts additions
 PATCHFILES += 2900-arm64-dts-allwinner-h728-x96q-pro-plus-improvements.patch
 PATCHFILES += 2901-arm64-dts-allwinner-t527-orangepi-4a-dts-improvements.patch
