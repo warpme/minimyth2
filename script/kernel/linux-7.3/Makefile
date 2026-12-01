@@ -844,20 +844,21 @@ PATCHFILES += 6026-thermal-drivers-sun8i-add-support-for-the-Allwinner-.patch
 PATCHFILES += 6027-net-stmmac-dwmac-sun8i-Add-support-for-H616-EMAC1.patch
 PATCHFILES += 6028-soc-sunxi-sram-Expose-the-HDMI-resistance-calibratio.patch
 PATCHFILES += 6030-iommu-sun50i-Rate-limit-page-fault-messages.patch
+# hdmi support
+PATCHFILES += 6041-drm-sun4i-Add-A733-TCON-TOP1-and-TCON-TV0-support.patch
+PATCHFILES += 6042-drm-bridge-dw-hdmi-Export-dw_hdmi_phy_enable_svsret.patch
+PATCHFILES += 6043-drm-sun4i-Add-A733-DW-HDMI-2.0-and-TOP-PHY-support.patch
+PATCHFILES += 6044-drm-sun4i-Add-A733-DE3.5-RCQ-helper.patch
+PATCHFILES += 6045-drm-sun4i-Add-A733-DE3.5-planes-and-mixer-support.patch
 # dtsi
 PATCHFILES += 6200-arm64-dtsi-allwinner-a733-add-initial-dtsi.patch
 PATCHFILES += 6201-arm64-dtsi-allwinner-a733-add-cpu-opp-dtsi.patch
-#PATCHFILES += 6205-arm64-dtsi-allwinner-a733-add-display-engine.patch
-#PATCHFILES += 6206-arm64-dtsi-allwinner-a733-Add-HDMI.patch
-#PATCHFILES += 6207-arm64-dtsi-allwinner-a733-Add-the-system-controller.patch
-#PATCHFILES += 6208-arm64-dtsi-allwinner-a733-Clock-the-TCON-TV.patch
-#PATCHFILES += 6209-arm64-dtsi-allwinner-a733-Scale-the-GPU-with-load.patch
+PATCHFILES += 6202-arm64-dtsi-allwinner-sun60i-a733-Add-DE3.5-and-HDMI-display-pipeline.patch
 # boards dts
 PATCHFILES += 6250-arm64-dts-allwinner-add-radxa-ciube-a7a-initial-dts.patch
-#PATCHFILES += 6251-arm64-dts-allwinner-a733-cubie-a7a-enable-the-displa.patch
-#PATCHFILES += 6252-arm64-dts-allwinner-Enable-HDMI-on-the-Cubie-A7A.patch
-#PATCHFILES += 6253-arm64-dts-allwinner-cubie-a7a-Name-the-GPU-supply.patch
 PATCHFILES += 6254-arm64-dts-allwinner-cubie-a7a-Keep-EEE-off-on-the-et.patch
+PATCHFILES += 6261-arm64-dts-allwinner-cubie-a7a-Enable-HDMI-output.patch
+
 endif
 #------------------------------------------------------------
 
