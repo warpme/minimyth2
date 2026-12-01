@@ -454,6 +454,9 @@ PATCHFILES += 2728-drm-sun4i-tcon-top-Program-DE35-DE-to-TCON-mux-on-A5.patch
 PATCHFILES += 2729-clk-sunxi-ng-a523-Keep-IOMMU-clock-running.patch
 PATCHFILES += 2730-media-cedrus-Add-A523-support.patch
 PATCHFILES += 2731-drm-sun4i-tcon-Don-t-set-HDMI-pad-select-on-A523-TCON-TV.patch
+PATCHFILES += 2732-drm-sun4i-mixer-Add-pixel-blend-mode-property.patch
+# var additions
+PATCHFILES += 2740-net-phy-Add-Maxio-MAE0621A-support.patch
 # a523 dtsi additions
 PATCHFILES += 2800-arm64-dtsi-allwinner-add-gmac1-fixup-gmac0-in-a523.patch
 PATCHFILES += 2801-arm64-dtsi-allwinner-add-ths-support-v2.patch
@@ -461,12 +464,11 @@ PATCHFILES += 2802-arm64-dtsi-allwinner-add-cpufreq-support.patch
 PATCHFILES += 2803-arm64-dtsi-allwinner-a523-Add-display-pipeline.patch
 PATCHFILES += 2804-arm64-dtsi-allwinner-a523-Add-HDMI-audio.patch
 PATCHFILES += 2805-arm64-dtsi-allwinner-a523-Add-video-engine.patch
+PATCHFILES += 2806-arm64-dtsi-allwinner-a523-add-EPHY-25MHz-clock-fanout-pins.patch
 # a523 board dts additions
-# todo PATCHFILES += 2900-arm64-dts-allwinner-h728-x96q-pro-plus-improvements.patch
+PATCHFILES += 2900-arm64-dts-allwinner-h728-x96q-pro-plus-improvements.patch
 PATCHFILES += 2901-arm64-dts-allwinner-t527-orangepi-4a-dts-improvements.patch
 PATCHFILES += 2902-arm64-dts-allwinner-a527-Radxa-A5E-improvements.patch
-PATCHFILES += 2903-arm64-dts-allwinner-a527-Radxa-A5E-enable-HDMI-audio.patch
-# PATCHFILES += 2903-arm64-dts-allwinner-a527-Enable-HDMI-on-Radxa-Cubie-.patch
 #------------------------------------------------------------
 endif
 

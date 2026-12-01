@@ -5,38 +5,64 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 
 
-diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts linux-6.19/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts
---- linux-6.19/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts	2026-02-08 22:03:27.000000000 +0100
-+++ linux-6.19/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts	2026-02-09 12:50:20.313678048 +0100
-@@ -1,11 +1,13 @@
- // SPDX-License-Identifier: (GPL-2.0-only OR MIT)
- /*
-  * Copyright (C) 2025 Chen-Yu Tsai <wens@csie.org>
-+ * additions: piotr.oniszczuk@gmail.com
-  */
- 
- /dts-v1/;
- 
- #include "sun55i-a523.dtsi"
-+#include "sun55i-a523-cpu-opp.dtsi"
+diff --speed-large-files --no-dereference --minimal -Naur linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts
+--- linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts	2026-11-30 12:56:47.000000000 +0100
++++ linux-7.3.7/arch/arm64/boot/dts/allwinner/sun55i-t527-orangepi-4a.dts	2026-11-30 19:32:20.844820887 +0100
+@@ -9,12 +9,16 @@
  
  #include <dt-bindings/gpio/gpio.h>
  #include <dt-bindings/leds/common.h>
-@@ -15,8 +17,12 @@
++#include "sun55i-a523-cpu-opp.dtsi"
+ 
+ / {
+ 	model = "OrangePi 4A";
  	compatible = "xunlong,orangepi-4a", "allwinner,sun55i-t527";
  
  	aliases {
--		ethernet0 = &gmac1;
 +		mmc0 = &mmc0;
-+		mmc1 = &mmc1;
-+		mmc2 = &mmc2;
++		mmc1 = &mmc2;
++		mmc2 = &mmc1;
+ 		ethernet0 = &gmac1;
  		serial0 = &uart0;
-+		ethernet0 = &gmac1;
-+		ethernet1 = &brcmf;
+ 	};
+@@ -30,6 +34,36 @@
+ 		clock-output-names = "ext_osc32k";
  	};
  
- 	chosen {
-@@ -38,6 +44,7 @@
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/*
++		 * The display engine's layer DMA master can only reach low DRAM,
++		 * with the default (high) CMA the scanout fetches zeros (black).
++		 * Pin CMA to the first 1 GiB above the kernel, as on Cubie A5E.
++		 */
++		linux,cma {
++			compatible = "shared-dma-pool";
++			reusable;
++			size = <0x0 0x10000000>;
++			alloc-ranges = <0x0 0x40000000 0x0 0x40000000>;
++			linux,cma-default;
++		};
++	};
++
++	hdmi-connector {
++		compatible = "hdmi-connector";
++		type = "a";
++
++		port {
++			hdmi_con_in: endpoint {
++				remote-endpoint = <&hdmi_out_con>;
++			};
++		};
++	};
++
+ 	leds {
+ 		compatible = "gpio-leds";
+ 
+@@ -38,6 +72,7 @@
  			function = LED_FUNCTION_STATUS;
  			color = <LED_COLOR_ID_GREEN>;
  			gpios = <&pio 3 20 GPIO_ACTIVE_HIGH>; /* PD20 */
@@ -44,7 +70,7 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/
  		};
  	};
  
-@@ -95,6 +92,14 @@
+@@ -95,6 +130,14 @@
  	};
  };
  
@@ -59,16 +85,7 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/
  &ehci0 {
  	status = "okay";
  };
-@@ -138,6 +143,8 @@
- };
- 
- &mmc1 {
-+	//reducing due sdio instability with higher clocks...
-+	max-frequency = <20000000>;
- 	bus-width = <4>;
- 	mmc-pwrseq = <&wifi_pwrseq>;
- 	non-removable;
-@@ -252,6 +259,7 @@
+@@ -252,6 +295,7 @@
  			};
  
  			reg_aldo2: aldo2 {
@@ -76,7 +93,7 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/
  				regulator-min-microvolt = <1800000>;
  				regulator-max-microvolt = <1800000>;
  				regulator-name = "vcc-pe";
-@@ -273,6 +281,7 @@
+@@ -273,6 +317,7 @@
  			};
  
  			reg_bldo1: bldo1 {
@@ -84,7 +101,7 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/
  				regulator-min-microvolt = <1800000>;
  				regulator-max-microvolt = <1800000>;
  				regulator-name = "vcc-pg-wifi";
-@@ -350,6 +359,7 @@
+@@ -350,6 +395,7 @@
  		regulators {
  			reg_aldo1_323: aldo1 {
  				/* less capable and shares load with dldo1 */
@@ -92,7 +109,7 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/
  				regulator-min-microvolt = <3300000>;
  				regulator-max-microvolt = <3300000>;
  				regulator-name = "vcc-wifi";
-@@ -357,6 +367,7 @@
+@@ -357,6 +403,7 @@
  
  			reg_dldo1_323: dldo1 {
  				/* more capable and shares load with aldo1 */
@@ -100,7 +117,7 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/
  				regulator-min-microvolt = <3300000>;
  				regulator-max-microvolt = <3300000>;
  				regulator-name = "vcc-wifi2";
-@@ -371,6 +382,9 @@
+@@ -371,6 +418,9 @@
  			};
  
  			/* DCDC2 is polyphased with DCDC1 */
@@ -110,6 +127,33 @@ diff --speed-large-files --no-dereference --minimal -Naur linux-6.19/arch/arm64/
  
  			/* Some RISC-V management core related voltage */
  			reg_dcdc3_323: dcdc3 {
+@@ -457,3 +507,26 @@
+ 	usb1_vbus-supply = <&reg_usb_vbus>;
+ 	status = "okay";
+ };
++
++&de {
++	status = "okay";
++};
++
++&hdmi {
++	hvcc-supply = <&reg_cldo1>;
++	status = "okay";
++};
++
++&hdmi_out {
++	hdmi_out_con: endpoint {
++		remote-endpoint = <&hdmi_con_in>;
++	};
++};
++
++&i2s2 {
++	status = "okay";
++};
++
++&sound_hdmi {
++	status = "okay";
++};
 --
 
 MiniMyth2
