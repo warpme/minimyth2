@@ -91,7 +91,7 @@ MESON_CONFIGURE_ARGS_BUILD = \
 	-D gallium-drivers=iris \
 	-D platforms= \
 	-D glx=disabled \
-	-D vulkan-drivers= \
+	-D vulkan-drivers=imagination \
 	-D install-mesa-clc=true \
 	-D tools=panfrost \
 	-D precomp-compiler=enabled \
@@ -132,9 +132,9 @@ MESON_CONFIGURE_ARGS += \
 else
 ifeq ($(GARCH),armv8)
 MESON_CONFIGURE_ARGS += \
-	-D gallium-drivers=lima,panfrost,vc4,v3d,freedreno \
+	-D gallium-drivers=lima,panfrost,vc4,v3d,freedreno,zink \
 	-D gallium-va=disabled \
-	-D vulkan-drivers= \
+	-D vulkan-drivers=imagination \
 	-D precomp-compiler=system \
 
 else
