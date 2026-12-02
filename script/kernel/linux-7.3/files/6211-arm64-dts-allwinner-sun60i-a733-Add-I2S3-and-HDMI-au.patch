@@ -1,0 +1,112 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 80d02b160628bf5a2793acbe8555a8b450e0c477 Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Wed, 2 Dec 2026 14:41:40 +0000
+Subject: [PATCH 2/3] arm64: dts: allwinner: sun60i-a733: Add I2S3 and HDMI
+ audio card
+
+On the A733, I2S/PCM3 is internally connected to the DesignWare HDMI
+transmitter's I2S input. Add the I2S3 node (R329-compatible
+controller, DRQ 6 on the main DMA, GIC interrupt 77) and a
+simple-audio-card that ties it to the HDMI codec, mirroring the A523
+setup, which uses I2S2.
+
+Pin the audio PLLs so that the I2S mod clock can produce both audio
+base rates: 24.576 MHz from PLL_AUDIO1_DIV5 (3072 MHz / 5 / 25) and
+22.5792 MHz from PLL_AUDIO0_4X (90.3168 MHz / 4).
+
+The card is disabled by default; boards with HDMI enable it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ .../arm64/boot/dts/allwinner/sun60i-a733.dtsi | 49 +++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi b/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
+index 2cbe068..8e6eab2 100644
+--- a/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
+@@ -115,6 +115,30 @@
+ 		method = "smc";
+ 	};
+ 
++	/*
++	 * HDMI audio: I2S3 is internally wired to the DW HDMI I2S input
++	 * (no external pins). Same setup as on the A523, where it is I2S2.
++	 */
++	sound_hdmi: sound-hdmi {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "allwinner-hdmi";
++		simple-audio-card,format = "i2s";
++		simple-audio-card,mclk-fs = <128>;
++		simple-audio-card,bitclock-master = <&sound_hdmi_cpu>;
++		simple-audio-card,frame-master = <&sound_hdmi_cpu>;
++		status = "disabled";
++
++		simple-audio-card,codec {
++			sound-dai = <&hdmi>;
++		};
++
++		sound_hdmi_cpu: simple-audio-card,cpu {
++			sound-dai = <&i2s3>;
++			dai-tdm-slot-num = <2>;
++			dai-tdm-slot-width = <32>;
++		};
++	};
++
+ 	timer {
+ 		compatible = "arm,armv8-timer";
+ 		arm,no-tick-in-suspend;
+@@ -503,6 +527,30 @@
+ 			#thermal-sensor-cells = <1>;
+ 		};
+ 
++		i2s3: i2s@2535000 {
++			compatible = "allwinner,sun60i-a733-i2s",
++				     "allwinner,sun50i-r329-i2s";
++			reg = <0x02535000 0x1000>;
++			interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_BUS_I2SPCM3>, <&ccu CLK_I2SPCM3>;
++			clock-names = "apb", "mod";
++			resets = <&ccu RST_BUS_I2SPCM3>;
++			dmas = <&dma 6>, <&dma 6>;
++			dma-names = "rx", "tx";
++			/*
++			 * 48 kHz family: 24.576 MHz = PLL_AUDIO1_DIV5 / 25,
++			 * 44.1 kHz family: 22.5792 MHz = PLL_AUDIO0_4X / 4.
++			 * The mod clock picks the parent that hits the rate.
++			 */
++			assigned-clocks = <&ccu CLK_PLL_AUDIO1>,
++					  <&ccu CLK_PLL_AUDIO1_DIV5>,
++					  <&ccu CLK_PLL_AUDIO0_4X>;
++			assigned-clock-rates = <3072000000>, <614400000>,
++					       <90316800>;
++			#sound-dai-cells = <0>;
++			status = "disabled";
++		};
++
+ 		spi0: spi@2540000 {
+ 			compatible = "allwinner,sun60i-a733-spi",
+ 				     "allwinner,sun55i-a523-spi";
+@@ -897,6 +945,7 @@
+ 			compatible = "allwinner,sun60i-a733-dw-hdmi";
+ 			reg = <0x05520000 0x10000>;
+ 			reg-io-width = <1>;
++			#sound-dai-cells = <0>;
+ 			interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
+ 			clocks = <&ccu CLK_BUS_HDMI_TV>,
+ 				 <&ccu CLK_HDMI_SFR>,
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

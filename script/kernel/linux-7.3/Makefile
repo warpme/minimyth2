@@ -859,12 +859,13 @@ PATCHFILES += 6200-arm64-dtsi-allwinner-a733-add-initial-dtsi.patch
 PATCHFILES += 6201-arm64-dtsi-allwinner-a733-add-cpu-opp-dtsi.patch
 PATCHFILES += 6202-arm64-dtsi-allwinner-sun60i-a733-Add-DE3.5-and-HDMI-display-pipeline.patch
 PATCHFILES += 6210-arm64-dts-allwinner-sun60i-a733-Clock-the-GPU-from-PLL_GPU0.patch
+PATCHFILES += 6211-arm64-dts-allwinner-sun60i-a733-Add-I2S3-and-HDMI-au.patch
 # boards dts
 PATCHFILES += 6250-arm64-dts-allwinner-add-radxa-ciube-a7a-initial-dts.patch
 PATCHFILES += 6254-arm64-dts-allwinner-cubie-a7a-Keep-EEE-off-on-the-et.patch
 PATCHFILES += 6261-arm64-dts-allwinner-cubie-a7a-Enable-HDMI-output.patch
 PATCHFILES += 6265-arm64-dts-allwinner-cubie-a7a-Fix-VDD-GPU-at-800-mV.patch
-
+PATCHFILES += 6266-arm64-dts-allwinner-cubie-a7a-Enable-HDMI-audio.patch
 endif
 #------------------------------------------------------------
 
