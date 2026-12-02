@@ -42,6 +42,7 @@ DEPENDS = \
 	firmware/ap6275s-firmware \
 	firmware/sc8280-firmware \
 	firmware/qcom-audioreach-firmware \
+	firmware/powervr-firmware \
 
 include ../../gar.mk
 
