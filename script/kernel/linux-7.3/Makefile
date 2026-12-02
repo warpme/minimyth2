@@ -850,14 +850,20 @@ PATCHFILES += 6042-drm-bridge-dw-hdmi-Export-dw_hdmi_phy_enable_svsret.patch
 PATCHFILES += 6043-drm-sun4i-Add-A733-DW-HDMI-2.0-and-TOP-PHY-support.patch
 PATCHFILES += 6044-drm-sun4i-Add-A733-DE3.5-RCQ-helper.patch
 PATCHFILES += 6045-drm-sun4i-Add-A733-DE3.5-planes-and-mixer-support.patch
+# gpu support
+PATCHFILES += 6051-drm-imagination-Add-BXM-4-64-MC1-36.56.104.183-Allwi.patch
+PATCHFILES += 6052-drm-imagination-Make-runtime-PM-firmware-restart-rob.patch
+PATCHFILES += 6053-pmdomain-sunxi-pck600-Keep-A733-GPU_TOP-always-on.patch
 # dtsi
 PATCHFILES += 6200-arm64-dtsi-allwinner-a733-add-initial-dtsi.patch
 PATCHFILES += 6201-arm64-dtsi-allwinner-a733-add-cpu-opp-dtsi.patch
 PATCHFILES += 6202-arm64-dtsi-allwinner-sun60i-a733-Add-DE3.5-and-HDMI-display-pipeline.patch
+PATCHFILES += 6210-arm64-dts-allwinner-sun60i-a733-Clock-the-GPU-from-PLL_GPU0.patch
 # boards dts
 PATCHFILES += 6250-arm64-dts-allwinner-add-radxa-ciube-a7a-initial-dts.patch
 PATCHFILES += 6254-arm64-dts-allwinner-cubie-a7a-Keep-EEE-off-on-the-et.patch
 PATCHFILES += 6261-arm64-dts-allwinner-cubie-a7a-Enable-HDMI-output.patch
+PATCHFILES += 6265-arm64-dts-allwinner-cubie-a7a-Fix-VDD-GPU-at-800-mV.patch
 
 endif
 #------------------------------------------------------------

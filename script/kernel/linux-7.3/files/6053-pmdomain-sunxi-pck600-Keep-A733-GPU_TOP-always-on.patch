@@ -1,0 +1,92 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 3ecad90e08980b115f0e612556a2fc8e76656d45 Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Wed, 2 Dec 2026 11:04:05 +0000
+Subject: [PATCH] pmdomain: sunxi: pck600: Keep A733 GPU_TOP always on
+
+On the A733, GPU_CORE is nested inside GPU_TOP. Only GPU_CORE was
+marked always-on (its PPU does not acknowledge software power-on
+requests), so at late boot genpd switched the "unused" GPU_TOP off,
+taking GPU_CORE down with it. When powervr later probed, genpd powered
+GPU_TOP back on but GPU_CORE stayed off and the first GPU register read
+hung the system.
+
+The vendor BSP never registers or toggles either GPU domain. Do the
+same: mark GPU_TOP always-on and force it on at probe, since genpd does
+not power on always-on domains itself.
+
+Also set pd->pck, which was never initialised, so the error message in
+sunxi_pck600_pd_set_power() no longer dereferences a NULL pointer.
+
+Only the A733 descriptor sets power_on_at_probe. The A523 domains
+behave as before, apart from the fixed error path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ drivers/pmdomain/sunxi/sun55i-pck600.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pmdomain/sunxi/sun55i-pck600.c b/drivers/pmdomain/sunxi/sun55i-pck600.c
+index 8a37d11..26e2755 100644
+--- a/drivers/pmdomain/sunxi/sun55i-pck600.c
++++ b/drivers/pmdomain/sunxi/sun55i-pck600.c
+@@ -44,6 +44,7 @@
+ struct sunxi_pck600_pd_desc {
+ 	const char *name;
+ 	unsigned int flags;
++	bool power_on_at_probe;
+ };
+ 
+ struct sunxi_pck600_desc {
+@@ -175,9 +176,20 @@ static int sunxi_pck600_probe(struct platform_device *pdev)
+ 		pd->genpd.power_off = sunxi_pck600_power_off;
+ 		pd->genpd.power_on = sunxi_pck600_power_on;
+ 		pd->genpd.flags = pd_desc->flags;
++		pd->pck = pck;
+ 		pd->base = base + PPU_REG_SIZE * i;
+ 
+ 		sunxi_pck600_pd_setup(pd, desc);
++
++		/*
++		 * Some always-on domains must be forced on here, as genpd
++		 * never powers them on and they may have been switched off
++		 * by the boot firmware. Not fatal: the domain may still work.
++		 */
++		if (pd_desc->power_on_at_probe &&
++		    sunxi_pck600_pd_set_power(pd, true))
++			dev_warn(dev, "domain \"%s\" may be off\n",
++				 pd_desc->name);
+ 		ret = pm_genpd_init(&pd->genpd, NULL, false);
+ 		if (ret) {
+ 			dev_err_probe(dev, ret, "failed to initialize power domain\n");
+@@ -223,7 +235,15 @@ static const struct sunxi_pck600_desc sun55i_a523_pck600_desc = {
+ 
+ static const struct sunxi_pck600_pd_desc sun60i_a733_pck600_pds[] = {
+ 	{ "VI", }, { "DE_SYS", }, { "VE_DEC", }, { "VE_ENC", }, { "NPU", },
+-	{ "GPU_TOP", }, { "GPU_CORE", GENPD_FLAG_ALWAYS_ON },
++	/*
++	 * GPU_CORE sits inside GPU_TOP and its PPU does not accept software
++	 * power requests. Switching GPU_TOP off as an unused domain takes
++	 * GPU_CORE down behind genpd's back, and the next GPU register access
++	 * hangs the bus. The vendor BSP never touches either GPU domain, so
++	 * keep GPU_TOP permanently on as well.
++	 */
++	{ "GPU_TOP", GENPD_FLAG_ALWAYS_ON, true },
++	{ "GPU_CORE", GENPD_FLAG_ALWAYS_ON },
+ 	{ "PCIE", }, { "USB2", }, { "VO", }, { "VO1", },
+ };
+ 
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

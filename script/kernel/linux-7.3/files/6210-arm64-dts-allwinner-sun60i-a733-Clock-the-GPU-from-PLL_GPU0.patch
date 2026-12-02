@@ -1,0 +1,81 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From d3ca11a076ead2fb62bc0091c90bfc0d97055aba Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Wed, 2 Dec 2026 13:45:28 +0000
+Subject: [PATCH] arm64: dts: allwinner: sun60i-a733: Clock the GPU from
+ PLL_GPU0 and add GPU critical trip
+
+The upstream PowerVR driver has no devfreq and never sets the core
+clock rate, so pin GPU0_CLK here.
+
+It has to be fed from PLL_GPU0. The GPU_CORE PCK-600 domain only
+finishes its power-up transition while the PLL_GPU0 output is enabled;
+with GPU0_CLK on a PLL_PERIPH0 tap and PLL_GPU0 left gated, GPU_CORE
+stays off and the first GPU register access hangs the system. Using
+PLL_GPU0 as the parent makes the clock framework enable it whenever the
+GPU core clock is on, like the vendor driver does.
+
+1008 MHz at 800 mV is the operating point validated on Cubie A7A.
+
+Also give gpu-thermal a critical trip (same 110 C as the CPU zones) and
+poll it. There is no cooling device yet as the driver has no OPP
+support.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ .../arm64/boot/dts/allwinner/sun60i-a733.dtsi | 20 ++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi b/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
+index 2cbe068..65849c7 100644
+--- a/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
+@@ -139,6 +139,16 @@
+ 				 <&ccu CLK_MBUS_GPU0>,
+ 				 <&ccu CLK_BUS_GPU0>;
+ 			clock-names = "core", "mem", "sys";
++			/*
++			 * The PowerVR driver never sets a rate, so pin the core
++			 * clock here. It must come from PLL_GPU0: the GPU_CORE
++			 * power domain only completes its power-up while the
++			 * PLL_GPU0 output is running, even if GPU0_CLK itself is
++			 * fed from another source.
++			 */
++			assigned-clocks = <&ccu CLK_PLL_GPU0>, <&ccu CLK_GPU0>;
++			assigned-clock-parents = <0>, <&ccu CLK_PLL_GPU0>;
++			assigned-clock-rates = <1008000000>, <1008000000>;
+ 			power-domains = <&pck600 PD_GPU_TOP>, <&pck600 PD_GPU_CORE>;
+ 			power-domain-names = "a", "b";
+ 			resets = <&ccu RST_BUS_GPU0>;
+@@ -1307,8 +1317,16 @@
+ 
+ 		gpu-thermal {
+ 			polling-delay-passive = <0>;
+-			polling-delay = <0>;
++			polling-delay = <1000>;
+ 			thermal-sensors = <&ths 4>;
++
++			trips {
++				gpu-critical {
++					temperature = <110000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
+ 		};
+ 	};
+ };
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+
