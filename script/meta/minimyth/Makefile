@@ -164,6 +164,8 @@ DEPENDS = \
 		wayland/sway) \
 	$(if $(filter weston,$(mm_SOFTWARE)), \
 		wayland/weston) \
+	$(if $(filter vulkan,$(mm_SOFTWARE)), \
+		vulkan/vulkan) \
 	X11/xdotool \
 	utils/inxi \
 	$(if $(filter arm arm64,$(GARCH_FAMILY)), \

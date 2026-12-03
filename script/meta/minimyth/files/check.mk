@@ -219,6 +219,7 @@ mm-all:
 		   [ ! "$${software}" = "connman"        ] && \
 		   [ ! "$${software}" = "sway"           ] && \
 		   [ ! "$${software}" = "weston"         ] && \
+		   [ ! "$${software}" = "vulkan"         ] && \
 		   [ ! "$${software}" = "apitrace"       ] && \
 		   [ ! "$${software}" = "gdb"            ] && \
 		   [ ! "$${software}" = "valgrind"       ] && \
