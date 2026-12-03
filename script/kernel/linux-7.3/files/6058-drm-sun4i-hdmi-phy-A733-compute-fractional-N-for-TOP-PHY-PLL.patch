@@ -1,0 +1,123 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+
+drm/sun4i: hdmi-phy: A733: compute fractional N for the TOP PHY PLL
+
+The A733 TOP PHY PLL table for the 26 MHz DCXO (taken verbatim from the
+vendor BSP) rounds N down for rates that are not integer multiples of
+26 MHz. E.g. 148.5 MHz is programmed as 26 * 91 / 16 = 147.875 MHz, so
+1080p50 runs at 49.79 Hz and 720p/1080i at -0.42%. Video players locked
+to the audio clock drop a frame every ~5 s.
+
+The PLL has a sigma-delta fractional input (PAT1: FRAC_IN[16:0], FRAC_EN
+bit 20, PLL_SDM_EN bit 27). Keep the table only for the M/P dividers and
+compute N and the 17-bit fraction from the requested pixel clock and the
+actual reference rate. Rates that are exact integer multiples (all the
+24 MHz table entries) still get frac = 0 and the same register values as
+before; 1000/1001 rates (148.352, 74.176 MHz, ...) become exact as well.
+
+Verified on Radxa Cubie A7A: 1080p50 vblank rate 49.79 Hz -> 50.00 Hz.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c	2026-12-03 12:45:11.040148680 +0100
++++ b/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c	2026-12-03 12:45:39.444409209 +0100
+@@ -3,8 +3,10 @@
+  * Copyright (c) 2018 Jernej Skrabec <jernej.skrabec@siol.net>
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/math.h>
++#include <linux/math64.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+@@ -36,6 +38,13 @@
+ #define SUN60I_TOP_PHY_PLL_PAT0		0x002c
+ #define SUN60I_TOP_PHY_PLL_PAT1		0x0030
+ #define SUN60I_TOP_PHY_PLL_PAT1_VAL	0x30000000
++#define SUN60I_TOP_PHY_PLL_SDM_EN	BIT(27)
++#define SUN60I_TOP_PHY_PLL_FRAC_EN	BIT(20)
++#define SUN60I_TOP_PHY_PLL_FRAC_IN	GENMASK(16, 0)
++#define SUN60I_TOP_PHY_PLL_FRAC_BITS	17
++#define SUN60I_TOP_PHY_PLL_N		GENMASK(15, 8)
++#define SUN60I_TOP_PHY_PLL_P		GENMASK(22, 16)
++#define SUN60I_TOP_PHY_PLL_INPUT_DIV2	BIT(1)
+ #define SUN60I_TOP_PHY_PLL_LOCK_STATUS	0x0040
+ #define SUN60I_TOP_PHY_PLL_LOCK		BIT(0)
+ 
+@@ -860,10 +869,15 @@
+ 	const struct sun60i_top_phy_pll_cfg *table = sun60i_top_pll_24m;
+ 	unsigned int table_size = ARRAY_SIZE(sun60i_top_pll_24m);
+ 	const struct sun60i_top_phy_pll_cfg *cfg;
+-	u32 val, best_diff = ~0U;
++	unsigned long ref_hz = 24000000;
++	u32 val, pll_val, pat1, p, m, n, frac, best_diff = ~0U;
++	u64 n_q17;
+ 	int i, ret;
+ 
+-	if (phy->clk_ref && clk_get_rate(phy->clk_ref) == 26000000) {
++	if (phy->clk_ref)
++		ref_hz = clk_get_rate(phy->clk_ref);
++
++	if (ref_hz == 26000000) {
+ 		table = sun60i_top_pll_26m;
+ 		table_size = ARRAY_SIZE(sun60i_top_pll_26m);
+ 	}
+@@ -878,15 +892,43 @@
+ 		}
+ 	}
+ 
++	/*
++	 * The table only provides the input (M) and output (P) dividers that
++	 * keep the VCO in range. Not every rate is an integer multiple of the
++	 * reference: with the 26 MHz DCXO, 148.5 MHz needs N = 91.3846, and the
++	 * vendor table rounds N down, giving 147.875 MHz (49.79 Hz instead of
++	 * 50 Hz for 1080p50). Compute N from the requested clock instead and
++	 * program the remainder into the sigma-delta fractional input. This also
++	 * makes the 1000/1001 rates (e.g. 148.352 MHz) exact.
++	 */
++	pll_val = cfg->pll_val;
++	p = FIELD_GET(SUN60I_TOP_PHY_PLL_P, pll_val) + 1;
++	m = FIELD_GET(SUN60I_TOP_PHY_PLL_INPUT_DIV2, pll_val) + 1;
++	n_q17 = div_u64(((u64)clk_khz * 1000 * p * m) << SUN60I_TOP_PHY_PLL_FRAC_BITS,
++			ref_hz);
++	n = n_q17 >> SUN60I_TOP_PHY_PLL_FRAC_BITS;
++	frac = n_q17 & SUN60I_TOP_PHY_PLL_FRAC_IN;
++
++	pat1 = SUN60I_TOP_PHY_PLL_PAT1_VAL;
++	if (n >= 1 && n <= 256) {
++		pll_val &= ~SUN60I_TOP_PHY_PLL_N;
++		pll_val |= FIELD_PREP(SUN60I_TOP_PHY_PLL_N, n - 1);
++		if (frac)
++			pat1 |= SUN60I_TOP_PHY_PLL_SDM_EN |
++				SUN60I_TOP_PHY_PLL_FRAC_EN | frac;
++	}
++
++	dev_dbg(phy->dev, "TOP PHY PLL: %u kHz ref %lu: N=%u+%u/2^17 M=%u P=%u\n",
++		clk_khz, ref_hz, n, frac, m, p);
++
+ 	regmap_clear_bits(phy->regs, SUN60I_TOP_PHY_PLL_CTRL,
+ 			  SUN60I_TOP_PHY_PLL_OUTPUT_GATE);
+ 	regmap_update_bits(phy->regs, SUN60I_TOP_PHY_PLL_CTRL,
+-			   SUN60I_TOP_PHY_PLL_MASK, cfg->pll_val);
++			   SUN60I_TOP_PHY_PLL_MASK, pll_val);
+ 	regmap_write(phy->regs, SUN60I_TOP_PHY_PLL_LDO,
+ 		     SUN60I_TOP_PHY_PLL_LDO_VAL);
+ 	regmap_write(phy->regs, SUN60I_TOP_PHY_PLL_PAT0, cfg->pat0);
+-	regmap_write(phy->regs, SUN60I_TOP_PHY_PLL_PAT1,
+-		     SUN60I_TOP_PHY_PLL_PAT1_VAL);
++	regmap_write(phy->regs, SUN60I_TOP_PHY_PLL_PAT1, pat1);
+ 	regmap_set_bits(phy->regs, SUN60I_TOP_PHY_PLL_CTRL,
+ 			SUN60I_TOP_PHY_PLL_EN | SUN60I_TOP_PHY_PLL_LDO_EN |
+ 			SUN60I_TOP_PHY_PLL_LOCK_EN);
+--
+
+MiniMyth2
+

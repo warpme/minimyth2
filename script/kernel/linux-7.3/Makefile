@@ -856,6 +856,7 @@ PATCHFILES += 6052-drm-imagination-Make-runtime-PM-firmware-restart-rob.patch
 PATCHFILES += 6053-pmdomain-sunxi-pck600-Keep-A733-GPU_TOP-always-on.patch
 PATCHFILES += 6055-clk-sunxi-ng-a733-Chain-VE-bus-and-MBUS-gates-behind.patch
 PATCHFILES += 6057-media-cedrus-Add-Allwinner-A733-support.patch
+PATCHFILES += 6058-drm-sun4i-hdmi-phy-A733-compute-fractional-N-for-TOP-PHY-PLL.patch
 # dtsi
 PATCHFILES += 6200-arm64-dtsi-allwinner-a733-add-initial-dtsi.patch
 PATCHFILES += 6201-arm64-dtsi-allwinner-a733-add-cpu-opp-dtsi.patch
