@@ -121,7 +121,8 @@ usr/lib/libglapi.so*:usr/lib \
 usr/lib/libgallium*:usr/lib \
 usr/lib/libvdpau_r*:usr/lib \
 usr/lib/radeonsi_drv_video.so*:usr/lib \
-usr/lib/r600_drv_video.so*:usr/lib"
+usr/lib/r600_drv_video.so*:usr/lib \
+usr/lib/libvulkan_powervr_mesa.so*:usr/lib"
 
 epilog_cmd2="sync"
 #--------------------------
@@ -143,7 +144,8 @@ usr/lib/libglapi.so*:rootfs/rootfs-ro/usr/lib \
 usr/lib/libgallium*:rootfs/rootfs-ro/usr/lib \
 usr/lib/libvdpau_r*:rootfs/rootfs-ro/usr/lib \
 usr/lib/radeonsi_drv_video.so*:rootfs/rootfs-ro/usr/lib \
-usr/lib/r600_drv_video.so*:rootfs/rootfs-ro/usr/lib"
+usr/lib/r600_drv_video.so*:rootfs/rootfs-ro/usr/lib \
+usr/lib/libvulkan_powervr_mesa.so*:rootfs/rootfs-ro/usr/lib"
 
 epilog_cmd21="sync"
 #--------------------------
