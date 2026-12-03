@@ -870,6 +870,7 @@ PATCHFILES += 6254-arm64-dts-allwinner-cubie-a7a-Keep-EEE-off-on-the-et.patch
 PATCHFILES += 6261-arm64-dts-allwinner-cubie-a7a-Enable-HDMI-output.patch
 PATCHFILES += 6265-arm64-dts-allwinner-cubie-a7a-Fix-VDD-GPU-at-800-mV.patch
 PATCHFILES += 6266-arm64-dts-allwinner-cubie-a7a-Enable-HDMI-audio.patch
+PATCHFILES += 6267-arm64-dts-allwinner-cubie-a7a-Add-USB-VBUS-regulator.patch
 endif
 #------------------------------------------------------------
 

@@ -1,0 +1,83 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 5b91957b392347c16cfadf268c16d44928643d35 Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Thu, 3 Dec 2026 08:38:36 +0000
+Subject: [PATCH] arm64: dts: allwinner: cubie-a7a: Add USB VBUS regulators
+
+The Cubie A7A switches USB VBUS with two GPIO-controlled load switches,
+as described by the vendor board DT:
+
+ - PL2 (usb0-vbus) powers the USB0/OTG and USB1 ports,
+ - PM5 (usb1-vbus) powers the downstream ports of the hub behind the
+   USB3 (DWC3) controller.
+
+Neither was described, so the hub enumerated but devices plugged into
+its ports got no power, and only the USB1 port worked.
+
+Describe both switches and hand them to the USB PHY, which enables the
+matching VBUS when it powers up each port.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ .../dts/allwinner/sun60i-a733-cubie-a7a.dts   | 27 +++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733-cubie-a7a.dts b/arch/arm64/boot/dts/allwinner/sun60i-a733-cubie-a7a.dts
+index 26b72bc..3606914 100644
+--- a/arch/arm64/boot/dts/allwinner/sun60i-a733-cubie-a7a.dts
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733-cubie-a7a.dts
+@@ -113,6 +113,30 @@
+ 		vin-supply = <&reg_vcc5v>;
+ 		regulator-always-on;
+ 	};
++
++	reg_usb0_vbus: usb0-vbus {
++		/* VBUS switch for the USB0 (OTG) and USB1 ports */
++		compatible = "regulator-fixed";
++		regulator-name = "usb0-vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		regulator-enable-ramp-delay = <1000>;
++		vin-supply = <&reg_vcc5v>;
++		gpio = <&r_pio 0 2 GPIO_ACTIVE_HIGH>; /* PL2 */
++		enable-active-high;
++	};
++
++	reg_usb1_vbus: usb1-vbus {
++		/* VBUS switch for the ports behind the USB3 controller's hub */
++		compatible = "regulator-fixed";
++		regulator-name = "usb1-vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		regulator-enable-ramp-delay = <1000>;
++		vin-supply = <&reg_vcc5v>;
++		gpio = <&r_pio 1 5 GPIO_ACTIVE_HIGH>; /* PM5 */
++		enable-active-high;
++	};
+ };
+ 
+ &ehci0 {
+@@ -615,6 +639,9 @@
+ };
+ 
+ &usbphy {
++	usb0_vbus-supply = <&reg_usb0_vbus>;
++	usb1_vbus-supply = <&reg_usb0_vbus>;
++	usb2_vbus-supply = <&reg_usb1_vbus>;
+ 	status = "okay";
+ };
+ 
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+
