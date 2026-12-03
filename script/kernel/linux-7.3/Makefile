@@ -854,12 +854,15 @@ PATCHFILES += 6045-drm-sun4i-Add-A733-DE3.5-planes-and-mixer-support.patch
 PATCHFILES += 6051-drm-imagination-Add-BXM-4-64-MC1-36.56.104.183-Allwi.patch
 PATCHFILES += 6052-drm-imagination-Make-runtime-PM-firmware-restart-rob.patch
 PATCHFILES += 6053-pmdomain-sunxi-pck600-Keep-A733-GPU_TOP-always-on.patch
+PATCHFILES += 6055-clk-sunxi-ng-a733-Chain-VE-bus-and-MBUS-gates-behind.patch
+PATCHFILES += 6057-media-cedrus-Add-Allwinner-A733-support.patch
 # dtsi
 PATCHFILES += 6200-arm64-dtsi-allwinner-a733-add-initial-dtsi.patch
 PATCHFILES += 6201-arm64-dtsi-allwinner-a733-add-cpu-opp-dtsi.patch
 PATCHFILES += 6202-arm64-dtsi-allwinner-sun60i-a733-Add-DE3.5-and-HDMI-display-pipeline.patch
 PATCHFILES += 6210-arm64-dts-allwinner-sun60i-a733-Clock-the-GPU-from-PLL_GPU0.patch
 PATCHFILES += 6211-arm64-dts-allwinner-sun60i-a733-Add-I2S3-and-HDMI-au.patch
+PATCHFILES += 6212-arm64-dts-allwinner-sun60i-a733-Add-video-engine-dec.patch
 # boards dts
 PATCHFILES += 6250-arm64-dts-allwinner-add-radxa-ciube-a7a-initial-dts.patch
 PATCHFILES += 6254-arm64-dts-allwinner-cubie-a7a-Keep-EEE-off-on-the-et.patch

@@ -1,0 +1,181 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 55ee866143a0666f45c074cf210dedcdf008d7a9 Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Wed, 2 Dec 2026 16:42:42 +0000
+Subject: [PATCH 3/4] media: cedrus: Add Allwinner A733 support
+
+The A733 video engine decoder is the same generation as the A523 one,
+with two differences handled here:
+
+ - It has a VCU top block at +0x800. As in the vendor driver, the
+   enable/regmode bits (0x804 bits 0 and 4) must be pulsed after each
+   VE reset, so do that on resume and after the watchdog reset.
+
+ - The vendor driver clocks the decoder from PLL_VE0. Let the device
+   tree pick parent and rate through assigned-clocks and skip the
+   driver's own clk_set_rate() when the variant leaves mod_rate at 0.
+
+Other variants are unaffected: they have no quirks and a non-zero
+mod_rate, so behaviour is unchanged for them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c   | 21 ++++++++++++
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  9 ++++++
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    | 32 ++++++++++++++++---
+ 3 files changed, 58 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index 2dc40dd..8f525d9 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -809,6 +809,23 @@ static const struct cedrus_variant sun55i_a523_cedrus_variant = {
+ 	.mod_rate	= 600000000,
+ };
+ 
++/*
++ * Same decoder feature set as the A523. The mod clock (and the PLL_VE0
++ * parent the VE needs, like the vendor driver uses) comes from the device
++ * tree, so mod_rate is left at 0.
++ */
++static const struct cedrus_variant sun60i_a733_cedrus_variant = {
++	.capabilities	= CEDRUS_CAPABILITY_UNTILED |
++			  CEDRUS_CAPABILITY_MPEG2_DEC |
++			  CEDRUS_CAPABILITY_H264_DEC |
++			  CEDRUS_CAPABILITY_H265_DEC |
++			  CEDRUS_CAPABILITY_H265_10_DEC |
++			  CEDRUS_CAPABILITY_VP8_DEC |
++			  CEDRUS_CAPABILITY_VP9_DEC |
++			  CEDRUS_CAPABILITY_VC1_DEC,
++	.quirks		= CEDRUS_QUIRK_VCU_TOP_RESET,
++};
++
+ static const struct of_device_id cedrus_dt_match[] = {
+ 	{
+ 		.compatible = "allwinner,sun4i-a10-video-engine",
+@@ -862,6 +879,10 @@ static const struct of_device_id cedrus_dt_match[] = {
+ 		.compatible = "allwinner,sun55i-a523-video-engine",
+ 		.data = &sun55i_a523_cedrus_variant,
+ 	},
++	{
++		.compatible = "allwinner,sun60i-a733-video-engine",
++		.data = &sun60i_a733_cedrus_variant,
++	},
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, cedrus_dt_match);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index d856079..4cecd92 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -215,8 +215,16 @@ struct cedrus_dec_ops {
+ 				       struct v4l2_pix_format *pix_fmt);
+ };
+ 
++/*
++ * A733: the VE has a top block at +0x800 whose VCU enable/regmode bits
++ * must be pulsed after every reset before the decoder responds.
++ */
++#define CEDRUS_QUIRK_VCU_TOP_RESET	BIT(0)
++
+ struct cedrus_variant {
+ 	unsigned int	capabilities;
++	unsigned int	quirks;
++	/* 0: keep the rate set up by assigned-clocks in the device tree */
+ 	unsigned int	mod_rate;
+ };
+ 
+@@ -241,6 +249,7 @@ struct cedrus_dev {
+ 	struct reset_control	*rstc;
+ 
+ 	unsigned int		capabilities;
++	unsigned int		quirks;
+ 
+ 	struct delayed_work	watchdog_work;
+ };
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+index c70ef16..83e0a6e 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -234,6 +234,24 @@ static irqreturn_t cedrus_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++#define CEDRUS_VCU_TOP_RESET_REG	(0x800 + 0x04)
++#define CEDRUS_VCU_TOP_RESET_BITS	(BIT(0) | BIT(4))
++
++/* A733: pulse the VCU enable/regmode bits after a VE reset. */
++static void cedrus_hw_vcu_top_reset(struct cedrus_dev *dev)
++{
++	u32 val;
++
++	if (!(dev->quirks & CEDRUS_QUIRK_VCU_TOP_RESET))
++		return;
++
++	val = readl(dev->base + CEDRUS_VCU_TOP_RESET_REG);
++	writel(val | CEDRUS_VCU_TOP_RESET_BITS,
++	       dev->base + CEDRUS_VCU_TOP_RESET_REG);
++	writel(val & ~CEDRUS_VCU_TOP_RESET_BITS,
++	       dev->base + CEDRUS_VCU_TOP_RESET_REG);
++}
++
+ void cedrus_watchdog(struct work_struct *work)
+ {
+ 	struct cedrus_dev *dev;
+@@ -250,6 +268,7 @@ void cedrus_watchdog(struct work_struct *work)
+ 
+ 
+ 	reset_control_reset(dev->rstc);
++	cedrus_hw_vcu_top_reset(dev);
+ 	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
+ 					 VB2_BUF_STATE_ERROR);
+ }
+@@ -300,6 +319,8 @@ int cedrus_hw_resume(struct device *device)
+ 		goto err_mod_clk;
+ 	}
+ 
++	cedrus_hw_vcu_top_reset(dev);
++
+ 	return 0;
+ 
+ err_mod_clk:
+@@ -323,6 +344,7 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
+ 		return -EINVAL;
+ 
+ 	dev->capabilities = variant->capabilities;
++	dev->quirks = variant->quirks;
+ 
+ 	irq_dec = platform_get_irq(dev->pdev, 0);
+ 	if (irq_dec <= 0)
+@@ -389,11 +411,13 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
+ 		goto err_sram;
+ 	}
+ 
+-	ret = clk_set_rate(dev->mod_clk, variant->mod_rate);
+-	if (ret) {
+-		dev_err(dev->dev, "Failed to set clock rate\n");
++	if (variant->mod_rate) {
++		ret = clk_set_rate(dev->mod_clk, variant->mod_rate);
++		if (ret) {
++			dev_err(dev->dev, "Failed to set clock rate\n");
+ 
+-		goto err_sram;
++			goto err_sram;
++		}
+ 	}
+ 
+ 	pm_runtime_enable(dev->dev);
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+
