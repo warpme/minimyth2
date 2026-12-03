@@ -339,9 +339,10 @@ checksum-p:
 MAKESUM_TARGETS =  $(addprefix $(DOWNLOADDIR)/,$(filter-out $(NOCHECKSUM),$(ALLFILES))) 
 
 makesum: fetch $(MAKESUM_TARGETS)
-	@if test "x$(MAKESUM_TARGETS)" != "x "; then \
-		md5sum $(MAKESUM_TARGETS) > $(CHECKSUM_FILE) ; \
-		echo "Checksums made for $(MAKESUM_TARGETS)" ; \
+	@if test -n "$(strip $(MAKESUM_TARGETS))"; then \
+		: > $(CHECKSUM_FILE) ; \
+		printf '%s\n' $(MAKESUM_TARGETS) | xargs -r md5sum >> $(CHECKSUM_FILE) ; \
+		echo "Checksums made for $(words $(MAKESUM_TARGETS)) targets" ; \
 		cat $(CHECKSUM_FILE) ; \
 	fi
 
