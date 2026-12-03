@@ -119,6 +119,7 @@ mm-all:
 		   [ ! "$${graphic}" = "sun4i"         ] && \
 		   [ ! "$${graphic}" = "qualcomm"      ] && \
 		   [ ! "$${graphic}" = "vc4"           ] && \
+		   [ ! "$${graphic}" = "powervr"       ] && \
 		   [ ! "$${graphic}" = "swrast"        ] && \
 		   [ ! "$${graphic}" = "vmware"        ] ; then \
 			echo " " ; \
