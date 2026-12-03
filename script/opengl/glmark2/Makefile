@@ -1,6 +1,7 @@
 
 GARNAME       = glmark2
-GARVERSION    = c62d706bb9e3cb877afc9a008152c8c902c51d67
+# head @18.01.2023
+GARVERSION    = b79686efeec2e039cf1333c08fd168800f34d77e
 CATEGORIES    = $(CATEGORY)
 MASTER_SITES  = https://github.com/noblock/glmark2/archive/
 DISTFILES     = $(GARVERSION).zip
