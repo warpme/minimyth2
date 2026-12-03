@@ -18,6 +18,7 @@ GARVERSION   = fec8830e9c94b1d67f3d8469467d5529fb2978cd
 
 MASTER_SITES = https://gitlab.freedesktop.org/mesa/mesa/-/archive/$(GARVERSION)/
 DISTFILES    = mesa-$(DISTNAME).tar.bz2
+PATCHFILES   = 0001-pvr-honour-explicit-DRM-modifier-plane-offset-on-image-import.patch
 WORKSRC      = $(WORKDIR)/$(DISTNAME)
 CATEGORIES   = $(CATEGORY)
 
