@@ -201,6 +201,7 @@ PATCHFILES += 1639-media-amlogic-amvdec-support-the-HEVC-front-end-cloc.patch
 PATCHFILES += 1640-media-amlogic-amvdec-don-t-disable-the-HEVC-front-en.patch
 PATCHFILES += 1641-media-amlogic-amvdec-add-SC2-support.patch
 PATCHFILES += 1642-thermal-amlogic-Support-reading-trim_info-on-SC2.patch
+PATCHFILES += 1643-media-meson-di-add-Amlogic-SC2-support.patch
 # t7 drivers additions
 PATCHFILES += 1650-usb-host-xhci-plat-Add-support-for-Amlogic-T7-SoC.patch
 PATCHFILES += 1651-PCI-dwc-meson-Protect-PCIe-DMA-memory-on-T7.patch
@@ -274,6 +275,7 @@ PATCHFILES += 1810-arm64-dtsi-amlogic-meson-s4-add-HDMI-TX-CEC-pinctrl-g.patch
 PATCHFILES += 1811-arm64-dtsi-amlogic-s4-add-video-deinterlacer-nodes.patch
 # sc2 dtsi additions
 PATCHFILES += 1830-arm64-dtsi-amlogic-sc2-add-initial-dtsi.patch
+PATCHFILES += 1831-arm64-dtsi-amlogic-meson-sc2-add-video-deinterlacer-nodes.patch
 # t7 dtsi additions
 PATCHFILES += 1850-arm64-dtsi-amlogic-t7-add-eth-usb-hdmi-audio-ths-dvfs.patch
 PATCHFILES += 1851-arm64-dtsi-amlogic-t7-add-vdec-nodes.patch
