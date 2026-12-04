@@ -631,6 +631,8 @@ PATCHFILES += 3575-media-rkvdec-add-rk3576-vdpu383-vp9.patch
 # av1 for 3576 based on https://github.com/SympleNZ/rkvdec-vdpu383-av1
 PATCHFILES += 3576-media-rkvdec-add-vdpu383-av1-backend.patch
 PATCHFILES += 3577-media-rkvdec-enable-av1-on-rk3576.patch
+# di support
+PATCHFILES += 3578-media-rockchip-iep-Add-Rockchip-IEP2-deinterlace.patch
 # rk3528 additions
 PATCHFILES += 3582-drm-rockchip-vop2-Add-support-for-RK3528.patch
 PATCHFILES += 3583-phy-rockchip-inno-hdmi-Add-support-for-RK3528.patch
