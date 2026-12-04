@@ -1,0 +1,106 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From f01ceb957d395a8ba3954c014602ea09105f56e2 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 4 Dec 2026 12:29:06 +0000
+Subject: [PATCH] MythTV: use V4L2 deinterlacer for direct to plane rendering
+
+When DRM PRIME frames are rendered directly to a DRM plane there is no
+OpenGL in the video path, so neither shader nor EGL deinterlacing is
+possible and interlaced content was displayed without deinterlacing.
+
+- Add MythDRMPRIMEInterop::IsDirectRendering(), true when the interop
+  renders to a DRM plane and has not fallen back to OpenGL.
+- When rendering directly to a plane, MythDRMPRIMEContext uses the V4L2
+  M2M deinterlacer for any deinterlacer preference in the playback
+  profile (as the EGL 'onefield' path does for OpenGL rendering),
+  rather than only when "prefer driver deinterlacers" is selected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../libmythtv/decoders/mythdrmprimecontext.cpp  | 17 ++++++++++++++---
+ .../libmythtv/opengl/mythdrmprimeinterop.cpp    | 14 ++++++++++++++
+ .../libs/libmythtv/opengl/mythdrmprimeinterop.h |  1 +
+ 3 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
+index c361adc..ef692e4 100644
+--- a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
++++ b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
+@@ -447,16 +447,27 @@ void MythDRMPRIMEContext::PostProcessFrame(AVCodecContext* /*Context*/, MythVide
+         Frame->m_alreadyDeinterlaced = true;
+     }
+ 
++    // When rendering directly to a DRM plane there is no OpenGL in the video path,
++    // so shader/EGL deinterlacing is not possible. Use the V4L2 deinterlacer for
++    // any deinterlacer preference (as the EGL 'onefield' path does for OpenGL).
++    bool direct = false;
++#if CONFIG_EGL
++    if (auto * drminterop = dynamic_cast<MythDRMPRIMEInterop*>(m_interop); drminterop)
++        direct = drminterop->IsDirectRendering();
++#endif
++    MythDeintType filter   = direct ? (DEINT_CPU | DEINT_SHADER | DEINT_DRIVER) : DEINT_DRIVER;
++    MythDeintType override = direct ? DEINT_ALL : DEINT_NONE;
++
+     MythDeintType wanted = DEINT_NONE;
+-    MythDeintType singlepref = Frame->GetSingleRateOption(DEINT_DRIVER);
+-    MythDeintType doublepref = Frame->GetDoubleRateOption(DEINT_DRIVER);
++    MythDeintType singlepref = Frame->GetSingleRateOption(filter, override);
++    MythDeintType doublepref = Frame->GetDoubleRateOption(filter, override);
+     bool doublerate = true;
+     bool other = false;
+ 
+     // A CPU or shader double rate deinterlacer may be preferred
+     if (doublepref)
+         wanted = doublepref;
+-    else if (Frame->GetDoubleRateOption(DEINT_CPU | DEINT_SHADER))
++    else if (!direct && Frame->GetDoubleRateOption(DEINT_CPU | DEINT_SHADER))
+         other = true;
+ 
+     if (!wanted && !other && singlepref)
+diff --git a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
+index 467c199..984a1f5 100644
+--- a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
++++ b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
+@@ -94,6 +94,20 @@ void MythDRMPRIMEInterop::GetDRMTypes(MythRenderOpenGL* Render, MythInteropGPU::
+         Types[FMT_DRMPRIME] = drmtypes;
+ }
+ 
++/*! \brief Whether frames are (expected to be) rendered directly to a DRM plane.
++ *
++ * In this case there is no OpenGL in the video path, so neither shader nor
++ * EGL deinterlacing is possible.
++*/
++bool MythDRMPRIMEInterop::IsDirectRendering() const
++{
++#if CONFIG_DRM_VIDEO
++    return (m_type == DRM_DRMPRIME) && !m_drmTriedAndFailed;
++#else
++    return false;
++#endif
++}
++
+ AVDRMFrameDescriptor* MythDRMPRIMEInterop::VerifyBuffer(MythRenderOpenGL *Context, MythVideoFrame *Frame)
+ {
+     AVDRMFrameDescriptor* result = nullptr;
+diff --git a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h
+index 07747aa..680b4f6 100644
+--- a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h
++++ b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h
+@@ -21,6 +21,7 @@ class MythDRMPRIMEInterop : public MythOpenGLInterop, public MythEGLDMABUF
+     Acquire(MythRenderOpenGL *Context,
+             MythVideoColourSpace *ColourSpace,
+             MythVideoFrame *Frame, FrameScanType Scan) override;
++    bool IsDirectRendering() const;
+ 
+   protected:
+     MythDRMPRIMEInterop(MythRenderOpenGL* Context, MythPlayerUI* Player, InteropType Type);
+--
+
+MiniMyth2
+

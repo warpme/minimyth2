@@ -112,6 +112,10 @@ PATCHFILES += 0187-MythTV-add-MythV4L2Deinterlacer-helper.patch
 PATCHFILES += 0188-MythTV-MythDRMPRIMEContext-use-V4L2-M2M-deinterlacer.patch
 PATCHFILES += 0189-MythTV-VideoBuffers-allow-driver-deinterlacing-for-D.patch
 PATCHFILES += 0190-MythTV-MythDRMPRIMEInterop-clear-texture-cache-on-ne.patch
+PATCHFILES += 0191-MythTV-MythVideoDRM-handle-recreated-buffer-pools.patch
+PATCHFILES += 0192-MythTV-use-V4L2-deinterlacer-for-direct-to-plane-ren.patch
+PATCHFILES += 0193-MythTV-use-the-refresh-rate-of-the-current-video-mod.patch
+PATCHFILES += 0194-MythTV-lock-frame-presentation-to-vsync.patch
 endif
 # Mediamonitor patches
 PATCHFILES += 0200-Mediamonitor-Exclude-minimyth-from-mediamonitor-paths.patch
