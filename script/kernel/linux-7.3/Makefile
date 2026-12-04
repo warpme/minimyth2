@@ -488,7 +488,7 @@ endif
 ifeq (1,1)
 #-- Rockchip 33x patches -----------------------------------------
 # rk33xx drivers additions
-PATCHFILES += 3000-v4l2-wip-iep-driver.patch
+PATCHFILES += 3000-media-rockchip-Add-Rockchip-IEP-deinterlace-driver.patch
 PATCHFILES += 3001-drm-rockchip-vop-add-immutable-zpos-property-fix-z-order.patch
 PATCHFILES += 3002-drm-rockchip-vop2-rk356x-reorder-wins-fix-osd-in-drm-planes.patch
 PATCHFILES += 3003-phy-rockchip-phy-add-rockchip-inno-usb3.patch
