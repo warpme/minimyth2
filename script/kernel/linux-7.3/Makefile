@@ -417,6 +417,8 @@ PATCHFILES += 2439-media-cedrus-add-format-filtering-based-on-depth-and.patch
 PATCHFILES += 2440-media-cedrus-Filter-P010-by-depth-like-AFBC-formats.patch
 PATCHFILES += 2441-media-cedrus-Implement-AFBC-YUV420-output-for-VP9.patch
 endif
+# DI support
+PATCHFILES += 2450-media-sunxi-Add-Allwinner-DI300-deinterlace-driver.patch
 # h616 dtsi additions
 PATCHFILES += 2500-arm64-dtsi-allwinner-h616-Add-display-pipeline.patch
 PATCHFILES += 2501-arm64-dtsi-allwinner-h616-Add-hdmi-audio.patch
@@ -428,6 +430,7 @@ PATCHFILES += 2507-arm64-dtsi-allwinner-h616-add-PWM-nodes.patch
 PATCHFILES += 2508-arm64-dtsi-allwinner-h616.dtsi-add-i2c-uart-pinctrl.patch
 PATCHFILES += 2509-arm64-dtsi-allwinner-h616-add-ac300-network.dtsi.patch
 PATCHFILES += 2512-arm64-dtsi-allwinner-h616-add-video-engine.patch
+PATCHFILES += 2513-arm64-dtsi-allwinner-h616-Add-deinterlace-node.patch
 # h616 board dts additions
 PATCHFILES += 2600-arm64-dts-allwinner-h616-opi-zero23-improvements.patch
 PATCHFILES += 2601-arm64-dts-allwinner-h616-add-Tanix-TX6s-TVbox.patch
