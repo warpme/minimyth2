@@ -326,7 +326,6 @@ PATCHFILES += 1970-arm64-dts-t7-vim4-improvements.patch
 PATCHFILES += 1971-arm42-dts-vim4-enable-vdec.patch
 # s6 board additions
 PATCHFILES += 1980-arm64-dts-amlogic-add-s905x5-bl201-board.patch
-PATCHFILES += 1981-arm64-dts-amlogic-s6-add-USB-support-kopia.patch
 # s7 board additions
 PATCHFILES += 1991-arm64-dts-amlogic-add-Tanix-TX5.patch
 endif
