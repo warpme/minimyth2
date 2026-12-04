@@ -1,0 +1,51 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From d61164986c8ebdb3a06893228db3529a5ac74ce7 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 4 Dec 2026 12:23:39 +0000
+Subject: [PATCH] MythTV: VideoBuffers: allow driver deinterlacing for DRM
+ PRIME frames
+
+Driver deinterlacers were never allowed for DRM PRIME frames, so the
+"prefer driver deinterlacers" playback profile option had no effect.
+Allow them when the V4L2 M2M deinterlacer is available.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mythtv/libs/libmythtv/videobuffers.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/mythtv/libs/libmythtv/videobuffers.cpp b/mythtv/libs/libmythtv/videobuffers.cpp
+index e62a702..fde80da 100644
+--- a/mythtv/libs/libmythtv/videobuffers.cpp
++++ b/mythtv/libs/libmythtv/videobuffers.cpp
+@@ -12,6 +12,7 @@
+ #include "fourcc.h"
+ #include "mythcodecid.h"
+ #include "videobuffers.h"
++#include "decoders/mythv4l2deinterlacer.h"
+ 
+ // FFmpeg
+ extern "C" {
+@@ -227,8 +228,10 @@ void VideoBuffers::SetDeinterlacingFlags(MythVideoFrame &Frame, MythDeintType Si
+             Frame.m_deinterlaceAllowed = kSoftware | kShader;
+     }
+     else if (FMT_DRMPRIME == Frame.m_type)
+-    {   // NOLINT(bugprone-branch-clone)
+-        Frame.m_deinterlaceAllowed = kShader; // No driver deint - if RGBA frames are returned, shaders will be disabled
++    {
++        // Driver deinterlacing via the V4L2 M2M deinterlacer (FFmpeg deinterlace_v4l2m2m),
++        // when available. If RGBA frames are returned, shaders will be disabled.
++        Frame.m_deinterlaceAllowed = MythV4L2Deinterlacer::Available() ? (kShader | kDriver) : kShader;
+     }
+     else if (FMT_MMAL == Frame.m_type)
+     {
+--
+
+MiniMyth2
+

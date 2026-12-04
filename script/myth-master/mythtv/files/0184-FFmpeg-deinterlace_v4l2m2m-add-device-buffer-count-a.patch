@@ -1,0 +1,174 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From a61afa3426d2538e5a7c7449e0f9fcaf32f37d2e Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 4 Dec 2026 12:23:39 +0000
+Subject: [PATCH] FFmpeg: deinterlace_v4l2m2m: add device, buffer count and
+ rate options
+
+Add options to the filter:
+
+- device: use the given V4L2 device node rather than probing every
+  /dev/video* node (default: autodetect, as before).
+- capture_buffers / output_buffers: number of V4L2 buffers for
+  deinterlaced and interlaced frames (default: 6, as before). Callers
+  that hold on to output frames, such as players with a video frame
+  queue, need more capture buffers than the filter's default to avoid
+  stalling the driver.
+- rate=field|frame: output one frame per field (double rate, the
+  default and previous behaviour) or one frame per input frame (single
+  rate).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../libavfilter/vf_deinterlace_v4l2m2m.c      | 72 +++++++++++++++++--
+ 1 file changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+index 1621e82..2034a11 100644
+--- a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
++++ b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+@@ -90,6 +90,10 @@ typedef struct DeintV4L2M2MContextShared {
+     uint64_t drm_in_modifier;
+     uint64_t drm_out_format;
+ 
++    /* options, copied from DeintV4L2M2MContext at init */
++    char *device;
++    int frame_rate_only;
++
+     /* set once the driver has returned its first deinterlaced frame */
+     int primed;
+ 
+@@ -114,8 +118,19 @@ typedef struct DeintV4L2M2MContext {
+     const AVClass *class;
+ 
+     DeintV4L2M2MContextShared *shared;
++
++    /* options */
++    char *device;
++    int capture_buffers;
++    int output_buffers;
++    int rate;
+ } DeintV4L2M2MContext;
+ 
++enum {
++    DEINT_V4L2M2M_RATE_FIELD = 0, /* one output frame per field (2x) */
++    DEINT_V4L2M2M_RATE_FRAME = 1, /* one output frame per input frame (1x) */
++};
++
+ /* Wait for the first output of an input frame once the driver is primed */
+ #define DEINT_V4L2M2M_TIMEOUT_MS        500
+ /* Wait while the driver may still be filling its reference pipeline */
+@@ -397,6 +412,19 @@ static int deint_v4l2m2m_find_device(DeintV4L2M2MContextShared *ctx)
+     char node[PATH_MAX];
+     DIR *dirp;
+ 
++    if (ctx->device && ctx->device[0]) {
++        av_log(NULL, AV_LOG_DEBUG, "probing requested device %s\n", ctx->device);
++        av_strlcpy(node, ctx->device, sizeof(node));
++        ret = deint_v4l2m2m_probe_device(ctx, node);
++        if (ret) {
++            av_log(NULL, AV_LOG_ERROR, "Device %s is not a usable deinterlacer\n", node);
++            ctx->fd = -1;
++            return ret;
++        }
++        av_log(NULL, AV_LOG_INFO, "Using device %s\n", node);
++        return 0;
++    }
++
+     dirp = opendir("/dev");
+     if (!dirp)
+         return AVERROR(errno);
+@@ -736,6 +764,7 @@ static void deint_v4l2m2m_destroy_context(DeintV4L2M2MContextShared *ctx)
+             ctx->fd = -1;
+         }
+ 
++        av_freep(&ctx->device);
+         av_free(ctx);
+     }
+ }
+@@ -887,6 +916,14 @@ static int deint_v4l2m2m_dequeue(AVFilterContext *avctx, AVFrame *input_frame)
+         out[0]->pts = pts[1];
+     }
+ 
++    /* single rate - keep the frame aligned with the input timestamp */
++    if (ctx->frame_rate_only && nb_out == 2) {
++        av_frame_free(&out[0]);
++        out[0] = out[1];
++        out[1] = NULL;
++        nb_out = 1;
++    }
++
+     for (i = 0; i < nb_out; i++) {
+         AVFrame *frame = out[i];
+         out[i] = NULL;
+@@ -918,8 +955,11 @@ static int deint_v4l2m2m_config_props(AVFilterLink *outlink)
+     ctx->height = avctx->inputs[0]->h;
+     ctx->width = avctx->inputs[0]->w;
+ 
+-    fl_outlink->frame_rate = av_mul_q(fl_inlink->frame_rate,
+-                                      (AVRational){ 2, 1 });
++    if (ctx->frame_rate_only)
++        fl_outlink->frame_rate = fl_inlink->frame_rate;
++    else
++        fl_outlink->frame_rate = av_mul_q(fl_inlink->frame_rate,
++                                          (AVRational){ 2, 1 });
+     outlink->time_base  = av_mul_q(inlink->time_base,
+                                    (AVRational){ 1, 2 });
+ 
+@@ -1053,12 +1093,21 @@ static av_cold int deint_v4l2m2m_init(AVFilterContext *avctx)
+     if (!ctx)
+         return AVERROR(ENOMEM);
+ 
++    if (priv->device && priv->device[0]) {
++        ctx->device = av_strdup(priv->device);
++        if (!ctx->device) {
++            av_free(ctx);
++            return AVERROR(ENOMEM);
++        }
++    }
++
+     priv->shared = ctx;
+     ctx->fd = -1;
++    ctx->frame_rate_only = priv->rate == DEINT_V4L2M2M_RATE_FRAME;
+     ctx->output.ctx = ctx;
+-    ctx->output.num_buffers = 6;
++    ctx->output.num_buffers = priv->output_buffers;
+     ctx->capture.ctx = ctx;
+-    ctx->capture.num_buffers = 6;
++    ctx->capture.num_buffers = priv->capture_buffers;
+     ctx->done = 0;
+     ctx->field_order = V4L2_FIELD_ANY;
+     ctx->cur_in_frame = NULL;
+@@ -1083,7 +1132,22 @@ static void deint_v4l2m2m_uninit(AVFilterContext *avctx)
+     priv->shared = NULL;
+ }
+ 
++#define OFFSET(x) offsetof(DeintV4L2M2MContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM)
+ static const AVOption deinterlace_v4l2m2m_options[] = {
++    { "device", "V4L2 M2M deinterlacer device node (default: autodetect)",
++      OFFSET(device), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, FLAGS },
++    { "capture_buffers", "Number of buffers for deinterlaced frames",
++      OFFSET(capture_buffers), AV_OPT_TYPE_INT, { .i64 = 6 }, 4, 32, FLAGS },
++    { "output_buffers", "Number of buffers for interlaced input frames",
++      OFFSET(output_buffers), AV_OPT_TYPE_INT, { .i64 = 6 }, 2, 32, FLAGS },
++    { "rate", "Generate output at frame rate or field rate",
++      OFFSET(rate), AV_OPT_TYPE_INT, { .i64 = DEINT_V4L2M2M_RATE_FIELD },
++      DEINT_V4L2M2M_RATE_FIELD, DEINT_V4L2M2M_RATE_FRAME, FLAGS, .unit = "rate" },
++    { "field", "Output at field rate (one frame of output for each field)",
++      0, AV_OPT_TYPE_CONST, { .i64 = DEINT_V4L2M2M_RATE_FIELD }, 0, 0, FLAGS, .unit = "rate" },
++    { "frame", "Output at frame rate (one frame of output for each field-pair)",
++      0, AV_OPT_TYPE_CONST, { .i64 = DEINT_V4L2M2M_RATE_FRAME }, 0, 0, FLAGS, .unit = "rate" },
+     { NULL },
+ };
+ 
+--
+
+MiniMyth2
+

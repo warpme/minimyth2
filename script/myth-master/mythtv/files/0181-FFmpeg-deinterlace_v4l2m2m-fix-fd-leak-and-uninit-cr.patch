@@ -1,0 +1,99 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 97798c1c3d1b9ff0f37f251bfb906bf843bbcf74 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 4 Dec 2026 12:23:39 +0000
+Subject: [PATCH] FFmpeg: deinterlace_v4l2m2m: fix fd leak and uninit crash
+
+- V4L2Buffer stored a single exported dmabuf fd, which was overwritten
+  for every plane of a multi-planar CAPTURE buffer. Only the fd of the
+  last plane was closed, leaking the others. Track one fd per plane and
+  close all of them on failure and on context destruction.
+
+- uninit dereferenced priv->shared unconditionally, which crashes if
+  init failed before the shared context was allocated. Check for it and
+  clear the pointer after the context has been released.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../libavfilter/vf_deinterlace_v4l2m2m.c      | 21 ++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+index 6f9f63f..c752852 100644
+--- a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
++++ b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+@@ -62,7 +62,7 @@ typedef struct V4L2PlaneInfo {
+ typedef struct V4L2Buffer {
+     int enqueued;
+     int reenqueue;
+-    int fd;
++    int fd[VIDEO_MAX_PLANES];
+     struct v4l2_buffer buffer;
+     struct v4l2_plane planes[VIDEO_MAX_PLANES];
+     int num_planes;
+@@ -421,7 +421,7 @@ static int v4l2_buffer_export_drm(V4L2Buffer* avbuf, uint64_t drm_format)
+         if (ret < 0)
+             return AVERROR(errno);
+ 
+-        avbuf->fd = expbuf.fd;
++        avbuf->fd[i] = expbuf.fd;
+ 
+         if (V4L2_TYPE_IS_MULTIPLANAR(avbuf->buffer.type)) {
+             /* drm frame */
+@@ -476,7 +476,8 @@ static int deint_v4l2m2m_allocate_buffers(V4L2Queue *queue)
+         V4L2Buffer *buf = &queue->buffers[i];
+ 
+         buf->enqueued = 0;
+-        buf->fd = -1;
++        for (j = 0; j < VIDEO_MAX_PLANES; j++)
++            buf->fd[j] = -1;
+         buf->q = queue;
+ 
+         buf->buffer.type = fmt->type;
+@@ -527,8 +528,9 @@ static int deint_v4l2m2m_allocate_buffers(V4L2Queue *queue)
+ 
+ fail:
+     for (i = 0; i < queue->num_buffers; i++)
+-        if (queue->buffers[i].fd >= 0)
+-            close(queue->buffers[i].fd);
++        for (j = 0; j < VIDEO_MAX_PLANES; j++)
++            if (queue->buffers[i].fd[j] >= 0)
++                close(queue->buffers[i].fd[j]);
+     av_free(queue->buffers);
+     queue->buffers = NULL;
+ 
+@@ -675,8 +677,9 @@ static void deint_v4l2m2m_destroy_context(DeintV4L2M2MContextShared *ctx)
+         if (capture->buffers)
+             for (i = 0; i < capture->num_buffers; i++) {
+                 capture->buffers[i].q = NULL;
+-                if (capture->buffers[i].fd >= 0)
+-                    close(capture->buffers[i].fd);
++                for (int j = 0; j < VIDEO_MAX_PLANES; j++)
++                    if (capture->buffers[i].fd[j] >= 0)
++                        close(capture->buffers[i].fd[j]);
+             }
+ 
+ 	if (ctx->cur_in_frame)
+@@ -1012,8 +1015,12 @@ static void deint_v4l2m2m_uninit(AVFilterContext *avctx)
+     DeintV4L2M2MContext *priv = avctx->priv;
+     DeintV4L2M2MContextShared *ctx = priv->shared;
+ 
++    if (!ctx)
++        return;
++
+     ctx->done = 1;
+     deint_v4l2m2m_destroy_context(ctx);
++    priv->shared = NULL;
+ }
+ 
+ static const AVOption deinterlace_v4l2m2m_options[] = {
+--
+
+MiniMyth2
+

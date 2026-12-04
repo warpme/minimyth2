@@ -100,6 +100,18 @@ PATCHFILES += 0173-ffmpeg-v4l2request-report-capture-errors.patch
 # myth egl dmabuff not supports afbc so commented: PATCHFILES += 0174-ffmpeg-v4l2request-add-amlogic-afbc-am21c-support.patch
 # fix for myth wrongly selects sw. libav1d instead of v4l2_reques hw av1 decoder
 PATCHFILES += 0175-libmythtv-decoders-use-native-av1-decoder-for-v4l2-request.patch
+# hardware DI support
+PATCHFILES += 0180-FFmpeg-configure-add-dependencies-for-deinterlace_v4.patch
+PATCHFILES += 0181-FFmpeg-deinterlace_v4l2m2m-fix-fd-leak-and-uninit-cr.patch
+PATCHFILES += 0182-FFmpeg-deinterlace_v4l2m2m-validate-input-layout-and.patch
+PATCHFILES += 0183-FFmpeg-deinterlace_v4l2m2m-tolerate-drivers-priming-.patch
+PATCHFILES += 0184-FFmpeg-deinterlace_v4l2m2m-add-device-buffer-count-a.patch
+PATCHFILES += 0185-MythTV-MythVideoFrame-add-buffer-generation-and-V4L2.patch
+PATCHFILES += 0186-MythTV-MythCodecContext-add-DecoderFlushed-hook.patch
+PATCHFILES += 0187-MythTV-add-MythV4L2Deinterlacer-helper.patch
+PATCHFILES += 0188-MythTV-MythDRMPRIMEContext-use-V4L2-M2M-deinterlacer.patch
+PATCHFILES += 0189-MythTV-VideoBuffers-allow-driver-deinterlacing-for-D.patch
+PATCHFILES += 0190-MythTV-MythDRMPRIMEInterop-clear-texture-cache-on-ne.patch
 endif
 # Mediamonitor patches
 PATCHFILES += 0200-Mediamonitor-Exclude-minimyth-from-mediamonitor-paths.patch
