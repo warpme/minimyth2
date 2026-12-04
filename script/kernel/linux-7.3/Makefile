@@ -118,6 +118,7 @@ PATCHFILES += 1301-arm64-dts-meson-gxl-disable-cvbs-on-meson-gx-p23x-q20x-boards
 PATCHFILES += 1302-arm64-dtsi-meson-add-support-for-GX-PM-and-Virtual-rtc.patch
 PATCHFILES += 1303-arm64-dtsi-meson-gx-increase-dma-pool-to-384MB.patch
 PATCHFILES += 1304-arm64-meson-add-Amlogic-Meson-GX-PM-Suspend.patch
+
 PATCHFILES += 1400-media-cec-platform-meson-ao-cec-g12a-fix-debu.patch
 PATCHFILES += 1406-media-v4l2-ctrls-add-VC-1-profile-and-level-controls.patch
 PATCHFILES += 1407-media-uapi-add-VC-1-stateless-decoder-pixel-format-a.patch
@@ -141,8 +142,14 @@ endif
 PATCHFILES += 1450-tee-optee-use-the-reserved-shared-memory-pool-on-Aml.patch
 PATCHFILES += 1451-tee-optee-send-the-Amlogic-boot-complete-notificatio.patch
 PATCHFILES += 1452-tee-optee-ignore-unimplemented-device-enumeration-co.patch
+# DI support
+PATCHFILES += 1458-dt-bindings-clock-g12a-clkc-add-VPU-clkb-clock-IDs.patch
+PATCHFILES += 1459-clk-meson-g12a-add-the-VPU-clkb-clock.patch
+PATCHFILES += 1460-media-amlogic-add-a-video-deinterlacer-driver.patch
 # g12/sm1 dtsi additions
 PATCHFILES += 1500-arm64-dtsi-meson-g12-increase-dma-pool-to-384MB.patch.patch
+PATCHFILES += 1501-arm64-dtsi-amlogic-g12-add-video-deinterlacer-nodes.patch
+PATCHFILES += 1502-arm64-dtsi-amlogic-sm1-add-video-deinterlacer-nodes.patch
 # g12/sm1 board dts additions
 PATCHFILES += 1550-arm64-dts-meson-sm1-add-support-for-TX5-plus.patch
 PATCHFILES += 1551-arm64-dts-meson-sm1-disable-cvbs-on-meson-sm1-ac2xx-boards.patch
@@ -264,6 +271,7 @@ PATCHFILES += 1807-arm64-dtsi-amlogic-s4-pwm-emmc-fixes.patch
 PATCHFILES += 1808-arm64-dtsi-amlogic-s4-add-video-decoder.patch
 PATCHFILES += 1809-arm64-dtsi-amlogic-meson-s4-add-AO-CEC-B-node.patch
 PATCHFILES += 1810-arm64-dtsi-amlogic-meson-s4-add-HDMI-TX-CEC-pinctrl-g.patch
+PATCHFILES += 1811-arm64-dtsi-amlogic-s4-add-video-deinterlacer-nodes.patch
 # sc2 dtsi additions
 PATCHFILES += 1830-arm64-dtsi-amlogic-sc2-add-initial-dtsi.patch
 # t7 dtsi additions
