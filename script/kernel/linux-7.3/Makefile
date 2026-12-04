@@ -244,6 +244,7 @@ PATCHFILES += 1710-cpufreq-amlogic-add-Amlogic-S6-support.patch
 PATCHFILES += 1711-phy-amlogic-add-Amlogic-S6-USB2-USB3-PHY-driver.patch
 PATCHFILES += 1712-usb-xhci-plat-add-Amlogic-S6-CRG-xHCI-support.patch
 PATCHFILES += 1713-tee-optee-use-the-reserved-shared-memory-pool-on-s6.patch
+PATCHFILES += 1715-media-meson-di-add-Amlogic-S6-support.patch
 # s7 drivers additions
 PATCHFILES += 1730-dt-bindings-clock-add-Amlogic-S7-PLL-clock-controlle.patch
 PATCHFILES += 1731-dt-bindings-clock-add-Amlogic-S7-peripherals-clock-c.patch
@@ -290,6 +291,8 @@ PATCHFILES += 1875-arm64-dtsi-amlogic-s6-add-audio-blocks-and-HDMI-audio.patch
 PATCHFILES += 1876-arm64-dtsi-amlogic-s6-add-temperature-sensors-thermal.patch
 PATCHFILES += 1877-arm64-dtsi-amlogic-s6-use-the-binned-CPU-OPP-driver.patch
 PATCHFILES += 1878-arm64-dtsi-amlogic-s6-add-USB-support.patch
+PATCHFILES += 1879-arm64-dts-amlogic-s6-add-the-hdmitx-sys-clock-to-the.patch
+PATCHFILES += 1880-arm64-dtsi-amlogic-s6-add-video-deinterlacer-nodes.patch
 # s7 dtsi additions
 PATCHFILES += 1885-arm64-dts-amlogic-s7-add-clock-controllers.patch
 PATCHFILES += 1886-arm64-dts-amlogic-s7-add-MMC-controllers.patch

@@ -1,0 +1,129 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 8a965733d13577855dadc961b76c1657d7734202 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 4 Dec 2026 20:08:00 +0000
+Subject: [PATCH] media: meson-di: add Amlogic S6 support
+
+The deinterlacer in the Amlogic S6 (S905X5) SoC is the same IP as the
+one in S7D ("dim-s7d" in the vendor BSP). It uses the v3 register
+layout, like S4 and SC2.
+
+Compared to S4, the BSP additionally programs the write arbiter AXI
+protection register (DI_WRARB_AXIWR_PROT) and sets the second
+write-done select bit in DI_CANVAS_URGENT0 for this IP. Do the same
+for S6.
+
+Add a SoC id and the "amlogic,s6-di" compatible, and update the
+Kconfig help text and the module description.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/amlogic/meson-di/Kconfig         | 2 +-
+ drivers/media/platform/amlogic/meson-di/meson-di-core.c | 8 +++++++-
+ drivers/media/platform/amlogic/meson-di/meson-di-hw.c   | 4 ++++
+ drivers/media/platform/amlogic/meson-di/meson-di-regs.h | 1 +
+ drivers/media/platform/amlogic/meson-di/meson-di.h      | 1 +
+ 5 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/Kconfig b/drivers/media/platform/amlogic/meson-di/Kconfig
+index 943272e..7f8b8ab 100644
+--- a/drivers/media/platform/amlogic/meson-di/Kconfig
++++ b/drivers/media/platform/amlogic/meson-di/Kconfig
+@@ -11,7 +11,7 @@ config VIDEO_MESON_DI
+ 	select V4L2_MEM2MEM_DEV
+ 	help
+ 	  Support for the video deinterlacer (DI) of the Amlogic G12A, G12B,
+-	  SM1, S4 and SC2 SoCs as a V4L2 memory-to-memory device.
++	  SM1, S4, SC2 and S6 SoCs as a V4L2 memory-to-memory device.
+ 
+ 	  To compile this driver as a module, choose M here: the module will
+ 	  be called meson-di.
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index abe007e..dc6d451 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -885,12 +885,18 @@ static const struct meson_di_data meson_di_sc2_data = {
+ 	.v3 = true,
+ };
+ 
++static const struct meson_di_data meson_di_s6_data = {
++	.soc = MESON_DI_S6,
++	.v3 = true,
++};
++
+ static const struct of_device_id meson_di_match[] = {
+ 	{ .compatible = "amlogic,g12a-di", .data = &meson_di_g12a_data },
+ 	{ .compatible = "amlogic,g12b-di", .data = &meson_di_g12b_data },
+ 	{ .compatible = "amlogic,sm1-di", .data = &meson_di_sm1_data },
+ 	{ .compatible = "amlogic,s4-di", .data = &meson_di_s4_data },
+ 	{ .compatible = "amlogic,sc2-di", .data = &meson_di_sc2_data },
++	{ .compatible = "amlogic,s6-di", .data = &meson_di_s6_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, meson_di_match);
+@@ -907,5 +913,5 @@ static struct platform_driver meson_di_driver = {
+ module_platform_driver(meson_di_driver);
+ 
+ MODULE_AUTHOR("Christian Hewitt <christianshewitt@gmail.com>");
+-MODULE_DESCRIPTION("Amlogic G12A/G12B/SM1/S4/SC2 video deinterlacer");
++MODULE_DESCRIPTION("Amlogic G12A/G12B/SM1/S4/SC2/S6 video deinterlacer");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+index d210527..6aa2af3 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+@@ -259,6 +259,8 @@ void meson_di_hw_init(struct meson_di *di)
+ 	di_write(di, l->if0.fifo, DI_FIFO_SIZE);
+ 
+ 	di_write(di, DI_ARB_CTRL, 0);
++	if (di->data->soc == MESON_DI_S6)
++		di_write(di, DI_WRARB_AXIWR_PROT, 0x80002);
+ 	di_write(di, DI_PRE_HOLD, 0);
+ 	di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
+ 	di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
+@@ -293,6 +295,8 @@ void meson_di_hw_init(struct meson_di *di)
+ 	if (!di->data->v3)
+ 		di_update(di, DI_NRWR_Y, BIT(15), BIT(15));
+ 	di_update(di, DI_CANVAS_URGENT0, BIT(8), BIT(8));
++	if (di->data->soc == MESON_DI_S6)
++		di_update(di, DI_CANVAS_URGENT0, BIT(24), BIT(24));
+ 
+ 	di_update(di, l->if0.gen3, BIT(11), BIT(11));
+ 	di_update(di, l->if1.gen3, BIT(11), BIT(11));
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+index 679f1bb..3e83ada 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+@@ -145,6 +145,7 @@
+ #define DI_IF0_GEN_REG3			0x2042
+ #define DI_RDARB_REQEN_SLV_L1C1		0x2051
+ #define DI_WRARB_REQEN_SLV_L1C1		0x2055
++#define DI_WRARB_AXIWR_PROT		0x205e
+ #define DI_ARB_DBG_STAT_L1C1		0x205a
+ #define DI_IF1_GEN_REG3			0x20a7
+ #define DI_INP_GEN_REG3			0x20a8
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di.h b/drivers/media/platform/amlogic/meson-di/meson-di.h
+index f44d6e7..661f028 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di.h
+@@ -32,6 +32,7 @@ enum meson_di_soc {
+ 	MESON_DI_SM1,
+ 	MESON_DI_S4,
+ 	MESON_DI_SC2,
++	MESON_DI_S6,
+ };
+ 
+ enum meson_di_canvas {
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+
