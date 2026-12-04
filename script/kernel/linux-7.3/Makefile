@@ -665,6 +665,9 @@ PATCHFILES += 3618-arm64-dts-rockchip-rk3528-Add-video-decoder-nodes.patch
 PATCHFILES += 3619-arm64-dts-rockchip-rk3528-Add-TSADC-and-thermal-zone.patch
 PATCHFILES += 3620-arm64-dts-rockchip-rk3528-Add-the-HEVC-CABAC-clock-t.patch
 PATCHFILES += 3621-arm64-dts-rockchip-rk3528-Add-the-FEPHY-trim-cells.patch
+PATCHFILES += 3622-arm64-dtsi-rockchip-rk3588-Add-IEP2-and-IOMMU-nodes.patch
+PATCHFILES += 3623-arm64-dtsi-rockchip-rk3576-Add-IEP2-and-IOMMU-nodes.patch
+PATCHFILES += 3624-arm64-dtsi-rockchip-rk356x-Add-IEP2-and-IOMMU-nodes.patch
 # rk3588 overlays
 PATCHFILES += 3650-arm64-dts-rockchip-rk3588-add-useful-overlays.patch
 # rk35xx board dts additions
