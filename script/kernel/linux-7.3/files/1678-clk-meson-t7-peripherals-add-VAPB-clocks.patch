@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sun, 6 Dec 2026 12:22:59 +0100
+Subject: [PATCH 1/2] clk: meson: t7-peripherals: add VAPB clocks
+
+Add the VPU APB (VAPB) clock: two composite branches (mux, divider,
+gate) and a glitch-free mux in CLKCTRL_VAPBCLK_CTRL, with the same
+parents and mux values as the vendor driver.
+
+The VPU node can then reference "vpu" and "vapb" like on S4, S6 and
+S7, so that the meson DRM driver keeps both enabled. Without an owner,
+the VPU clock is gated as soon as another VPU block, such as the
+deinterlacer, releases a clock derived from it (vpu_clkb), which
+blanks the display and hangs the next VPU register access.
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+---
+ drivers/clk/meson/t7-peripherals.c            | 45 +++++++++++++++++++
+ .../clock/amlogic,t7-peripherals-clkc.h       |  7 +++
+ 2 files changed, 52 insertions(+)
+
+diff --git a/drivers/clk/meson/t7-peripherals.c b/drivers/clk/meson/t7-peripherals.c
+index 9b153d2..dfbf3a9 100644
+--- a/drivers/clk/meson/t7-peripherals.c
++++ b/drivers/clk/meson/t7-peripherals.c
+@@ -30,6 +30,7 @@
+ #define ANAKIN_CLK_CTRL		0xac
+ #define VPU_CLK_CTRL		0xe8
+ #define VPU_CLKB_CTRL		0xec
++#define VAPBCLK_CTRL		0xfc
+ #define MIPI_CSI_PHY_CLK_CTRL	0x10c
+ #define MIPI_ISP_CLK_CTRL	0x110
+ #define VDEC_CLK_CTRL		0x140
+@@ -710,6 +711,43 @@ static struct clk_regmap t7_vpu_clkb = {
+ 	},
+ };
+ 
++static u32 t7_vapb_parents_val_table[] = { 0, 1, 2, 3, 7 };
++static const struct clk_parent_data t7_vapb_parents[] = {
++	{ .fw_name = "fdiv4", },
++	{ .fw_name = "fdiv3", },
++	{ .fw_name = "fdiv5", },
++	{ .fw_name = "fdiv7", },
++	{ .fw_name = "fdiv2p5", },
++};
++
++static MESON_COMP_SEL(t7_, vapb_0, VAPBCLK_CTRL, 9, 0x7,
++		      t7_vapb_parents, t7_vapb_parents_val_table, 0, 0);
++static T7_COMP_DIV(vapb_0, VAPBCLK_CTRL, 0, 7);
++static T7_COMP_GATE(vapb_0, VAPBCLK_CTRL, 8, CLK_IGNORE_UNUSED);
++
++static MESON_COMP_SEL(t7_, vapb_1, VAPBCLK_CTRL, 25, 0x7,
++		      t7_vapb_parents, t7_vapb_parents_val_table, 0, 0);
++static T7_COMP_DIV(vapb_1, VAPBCLK_CTRL, 16, 7);
++static T7_COMP_GATE(vapb_1, VAPBCLK_CTRL, 24, CLK_IGNORE_UNUSED);
++
++static struct clk_regmap t7_vapb = {
++	.data = &(struct clk_regmap_mux_data){
++		.offset = VAPBCLK_CTRL,
++		.mask = 0x1,
++		.shift = 31,
++	},
++	.hw.init = &(struct clk_init_data){
++		.name = "vapb",
++		.ops = &clk_regmap_mux_ops,
++		.parent_hws = (const struct clk_hw *[]) {
++			&t7_vapb_0.hw,
++			&t7_vapb_1.hw
++		},
++		.num_parents = 2,
++		.flags = CLK_SET_RATE_NO_REPARENT | CLK_OPS_PARENT_ENABLE,
++	},
++};
++
+ static const struct clk_parent_data t7_mipi_isp_parents[] = {
+ 	{ .fw_name = "xtal", },
+ 	{ .fw_name = "fdiv4", },
+@@ -1261,6 +1299,13 @@ static struct clk_hw *t7_peripherals_hw_clks[] = {
+ 	[CLKID_VPU_CLKB_TMP]		= &t7_vpu_clkb_tmp.hw,
+ 	[CLKID_VPU_CLKB_DIV]		= &t7_vpu_clkb_div.hw,
+ 	[CLKID_VPU_CLKB]		= &t7_vpu_clkb.hw,
++	[CLKID_VAPB_0_SEL]		= &t7_vapb_0_sel.hw,
++	[CLKID_VAPB_0_DIV]		= &t7_vapb_0_div.hw,
++	[CLKID_VAPB_0]			= &t7_vapb_0.hw,
++	[CLKID_VAPB_1_SEL]		= &t7_vapb_1_sel.hw,
++	[CLKID_VAPB_1_DIV]		= &t7_vapb_1_div.hw,
++	[CLKID_VAPB_1]			= &t7_vapb_1.hw,
++	[CLKID_VAPB]			= &t7_vapb.hw,
+ 	[CLKID_MIPI_ISP_SEL]		= &t7_mipi_isp_sel.hw,
+ 	[CLKID_MIPI_ISP_DIV]		= &t7_mipi_isp_div.hw,
+ 	[CLKID_MIPI_ISP]		= &t7_mipi_isp.hw,
+diff --git a/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h b/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h
+index 7f31e8d..e03296b 100644
+--- a/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h
++++ b/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h
+@@ -259,5 +259,12 @@
+ #define CLKID_VPU_CLKB_TMP	248
+ #define CLKID_VPU_CLKB_DIV	249
+ #define CLKID_VPU_CLKB		250
++#define CLKID_VAPB_0_SEL	251
++#define CLKID_VAPB_0_DIV	252
++#define CLKID_VAPB_0		253
++#define CLKID_VAPB_1_SEL	254
++#define CLKID_VAPB_1_DIV	255
++#define CLKID_VAPB_1		256
++#define CLKID_VAPB		257
+ 
+ #endif /* __T7_PERIPHERALS_CLKC_H */
