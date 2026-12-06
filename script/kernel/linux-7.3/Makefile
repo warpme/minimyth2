@@ -479,6 +479,8 @@ PATCHFILES += 2731-drm-sun4i-tcon-Don-t-set-HDMI-pad-select-on-A523-TCON-TV.patc
 PATCHFILES += 2732-drm-sun4i-mixer-Add-pixel-blend-mode-property.patch
 # var additions
 PATCHFILES += 2740-net-phy-Add-Maxio-MAE0621A-support.patch
+# di support
+PATCHFILES += 2741-media-sun50i-di300-Add-A523-support.patch
 # a523 dtsi additions
 PATCHFILES += 2800-arm64-dtsi-allwinner-add-gmac1-fixup-gmac0-in-a523.patch
 PATCHFILES += 2801-arm64-dtsi-allwinner-add-ths-support-v2.patch
@@ -489,6 +491,7 @@ PATCHFILES += 2805-arm64-dtsi-allwinner-a523-Add-video-engine.patch
 PATCHFILES += 2806-arm64-dtsi-allwinner-a523-fix-EPHY-25MHz-clock-fanout-pins.patch
 PATCHFILES += 2807-arm64-dtsi-allwinner-a523-add-gpu-dvfs.patch
 PATCHFILES += 2808-arm64-dtsi-allwinner-a523-add-cpu-dvfs-energy-models.patch
+PATCHFILES += 2809-arm64-dtsi-allwinner-a523-Add-deinterlacer.patch
 # a523 board dts additions
 PATCHFILES += 2900-arm64-dts-allwinner-h728-x96q-pro-plus-improvements.patch
 PATCHFILES += 2901-arm64-dts-allwinner-t527-orangepi-4a-dts-improvements.patch
