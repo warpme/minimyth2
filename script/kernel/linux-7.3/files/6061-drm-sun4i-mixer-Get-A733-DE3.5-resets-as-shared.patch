@@ -1,0 +1,53 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 8e68a895bfbf91323021c2e4a138b8178c6816b6 Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Sun, 6 Dec 2026 12:19:30 +0000
+Subject: [PATCH] drm/sun4i: mixer: Get A733 DE3.5 resets as shared
+
+The DE_SYS reset on A733 is not private to the display engine: the
+DI301 deinterlacer in the same DE_SYS domain needs it deasserted as
+well, and the vendor display and deinterlace drivers both get it as a
+shared reset. With the mixer holding it exclusively the deinterlacer
+fails to probe with -EBUSY.
+
+Get the DE3.5 mixer resets as shared. The mixer only deasserts them at
+bind and asserts them at unbind, so the reference counting of shared
+resets keeps it working the same way when it is the only user. Other
+mixers keep their exclusive reset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/sun4i/sun8i_mixer.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index cd38d89..58f3c2a 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -710,8 +710,11 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		if (ret < 0)
+ 			goto err_pm_disable;
+ 
+-		/* DE3.5 mixer has both DE0 and DE_SYS resets */
+-		mixer->reset = devm_reset_control_array_get_exclusive(dev);
++		/*
++		 * DE3.5 mixer has both DE0 and DE_SYS resets. DE_SYS is
++		 * also needed by the deinterlacer, so get them as shared.
++		 */
++		mixer->reset = devm_reset_control_array_get_shared(dev);
+ 	} else {
+ 		mixer->reset = devm_reset_control_get(dev, NULL);
+ 	}
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+
