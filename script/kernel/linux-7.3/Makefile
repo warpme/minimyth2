@@ -247,6 +247,7 @@ PATCHFILES += 1710-cpufreq-amlogic-add-Amlogic-S6-support.patch
 PATCHFILES += 1711-phy-amlogic-add-Amlogic-S6-USB2-USB3-PHY-driver.patch
 PATCHFILES += 1712-usb-xhci-plat-add-Amlogic-S6-CRG-xHCI-support.patch
 PATCHFILES += 1713-tee-optee-use-the-reserved-shared-memory-pool-on-s6.patch
+PATCHFILES += 1714-media-meson-di-add-Amlogic-S6-support.patch
 # s7 drivers additions
 PATCHFILES += 1730-dt-bindings-clock-add-Amlogic-S7-PLL-clock-controlle.patch
 PATCHFILES += 1731-dt-bindings-clock-add-Amlogic-S7-peripherals-clock-c.patch
@@ -264,6 +265,7 @@ PATCHFILES += 1744-phy-amlogic-s6-usb-do-not-claim-the-shared-trim-regi.patch
 PATCHFILES += 1745-usb-xhci-plat-add-Amlogic-S7-support.patch
 PATCHFILES += 1746-media-amvdec-s7-do-not-swap-the-AV1-RPM-block.patch
 PATCHFILES += 1747-net-stmmac-dwmac-meson8b-add-support-for-Amlogic-S7.patch
+PATCHFILES += 1748-media-meson-di-add-Amlogic-S7-support.patch
 # s4 dtsi additions
 PATCHFILES += 1800-arm64-dtsi-meson-s4-Add-USB2-support.patch
 PATCHFILES += 1801-arm64-dtsi-amlogic-Add-Amlogic-S4-Audio-v6.patch
@@ -311,6 +313,7 @@ PATCHFILES += 1894-arm64-dts-amlogic-s7-add-temperature-sensor-and-ther.patch
 PATCHFILES += 1895-arm64-dts-amlogic-s7-add-USB-controllers-and-PHYs.patch
 PATCHFILES += 1896-arm64-dts-amlogic-s7-add-IR-receiver.patch
 PATCHFILES += 1898-arm64-dts-amlogic-s7-use-the-S7-ethernet-glue-compat.patch
+PATCHFILES += 1899-arm64-dts-amlogic-s7-add-video-deinterlacer-node.patch
 # s4 board dts additions
 PATCHFILES += 1900-arm64-dts-amlogic-meson-s4-s805x2-aq222-add-audio.patch
 PATCHFILES += 1901-arm64-dts-amlogic-meson-s4-s805x2-aq222-add-drm.patch
