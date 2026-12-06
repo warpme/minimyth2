@@ -1,0 +1,719 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 5 Dec 2026 11:41:06 +0100
+Subject: [PATCH 1/3] media: meson-di: add Amlogic T7 support
+
+The deinterlacer of the Amlogic T7 (A311D2) is the v3 layout DI found
+in S4 and SC2, with two differences that the vendor driver handles
+from T7 on:
+
+ - The pre write MIF and arbiter are reset through DI_TOP_CTRL1 bit 22
+   instead of VIUB_SW_RESET bit 14 ("from t7 nr write mif reset bit
+   is 0x17d3 bit22").
+
+ - The DI MIFs no longer fetch through the canvas: the vendor driver
+   forces linear mode and its T7 DT notes "no canvas". With only
+   canvas indices programmed, the NR, DI and motion write MIFs DMA to
+   whatever base address happens to be in their linear address
+   registers, which gives a green picture, pre timeouts and random
+   memory corruption.
+
+Add a top_arb_rst flag for the reset and a linear flag that, when set,
+programs base address and stride (in 16 byte units) of every MIF the
+driver uses:
+
+ - INP/MEM/CHAN2/IF0/IF1/IF2 read MIFs: BADDR_Y/CB, STRIDE_0 and the
+   linear mode bit in STRIDE_1
+ - NRWR and DIWR write MIFs: BADDR0/1 and STRIDE0/1
+ - CONTRD/CONT2RD/MTNRD: linear mode bit in CTRL1, stride in CTRL2,
+   base address
+ - MTNWR/CONTWR: stride and base address
+
+As the vendor driver does, also clear the AFBC decoder select and 4K
+RAM bits in the AFBCDM CTRL0 register of each read MIF so that they
+fetch through the plain MIF.
+
+Both DI interrupt lines now run one handler that tests and acks the
+pre and post done status under intr_lock, so a completion is never
+signalled twice.
+
+On T7 the pre interrupt (GIC SPI 203) is never delivered, edge or
+level, although DI_INTR_CTRL reports NRWR done; the post interrupt
+works. When a pre timeout finds the stage done, warn once and from
+then on poll DI_INTR_CTRL for NRWR done instead of waiting for the
+interrupt. The poll goes through the same locked test-and-ack, so a
+late interrupt cannot finish the stage twice.
+
+Add the "amlogic,t7-di" compatible and update the Kconfig help text
+and the module description.
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+---
+ .../media/platform/amlogic/meson-di/Kconfig   |   2 +-
+ .../platform/amlogic/meson-di/meson-di-core.c |  81 ++++++--
+ .../platform/amlogic/meson-di/meson-di-hw.c   | 183 +++++++++++++++---
+ .../platform/amlogic/meson-di/meson-di-regs.h |  32 +++
+ .../platform/amlogic/meson-di/meson-di.h      |   4 +
+ 5 files changed, 258 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/Kconfig b/drivers/media/platform/amlogic/meson-di/Kconfig
+index 943272e..976e23c 100644
+--- a/drivers/media/platform/amlogic/meson-di/Kconfig
++++ b/drivers/media/platform/amlogic/meson-di/Kconfig
+@@ -11,7 +11,7 @@ config VIDEO_MESON_DI
+ 	select V4L2_MEM2MEM_DEV
+ 	help
+ 	  Support for the video deinterlacer (DI) of the Amlogic G12A, G12B,
+-	  SM1, S4 and SC2 SoCs as a V4L2 memory-to-memory device.
++	  SM1, S4, SC2 and T7 SoCs as a V4L2 memory-to-memory device.
+ 
+ 	  To compile this driver as a module, choose M here: the module will
+ 	  be called meson-di.
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index abe007e..244e6fa 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -145,17 +146,62 @@ static void meson_di_plane_addrs(struct vb2_buffer *vb,
+ 		*uv = *y + pix->plane_fmt[0].bytesperline * pix->height;
+ }
+ 
++/*
++ * Finish the pre stage from process context once the hardware reports
++ * NRWR done; the shared handler acks it under intr_lock, so a late
++ * interrupt cannot complete it a second time.
++ */
++static int meson_di_pre_poll(struct meson_di *di)
++{
++	u32 v;
++	int ret;
++
++	ret = read_poll_timeout(di_read, v, v & DI_INTR_NRWR_DONE, 200,
++				MESON_DI_TIMEOUT_MS * USEC_PER_MSEC, false,
++				di, DI_INTR_CTRL);
++	if (ret)
++		return ret;
++
++	meson_di_hw_pre_irq(di);
++
++	return wait_for_completion_timeout(&di->pre_done,
++					   msecs_to_jiffies(MESON_DI_TIMEOUT_MS)) ?
++		0 : -ETIMEDOUT;
++}
++
+ static int meson_di_wait(struct meson_di *di, struct completion *done,
+ 			 const char *stage)
+ {
++	bool pre = done == &di->pre_done;
++	u32 v;
++
++	if (pre && di->pre_poll && !meson_di_pre_poll(di))
++		return 0;
++
+ 	if (wait_for_completion_timeout(done,
+ 					msecs_to_jiffies(MESON_DI_TIMEOUT_MS)))
+ 		return 0;
+ 
++	v = di_read(di, DI_INTR_CTRL);
++
++	/*
++	 * On T7 the pre interrupt is never delivered even though the pre
++	 * stage completes; switch to polling for the NRWR done status.
++	 */
++	if (pre && (v & DI_INTR_NRWR_DONE)) {
++		dev_warn_once(di->dev,
++			      "pre interrupt not delivered, polling for pre done\n");
++		di->pre_poll = true;
++		meson_di_hw_pre_irq(di);
++		if (wait_for_completion_timeout(done,
++				msecs_to_jiffies(MESON_DI_TIMEOUT_MS)))
++			return 0;
++	}
++
+ 	dev_err(di->dev, "%s timeout: intr %08x pre %08x post %08x arb %08x\n",
+-		stage, di_read(di, DI_INTR_CTRL), di_read(di, DI_PRE_CTRL),
+-		di_read(di, DI_POST_CTRL), di_read(di, DI_ARB_DBG_STAT_L1C1));
+-	meson_di_hw_recover(di, done == &di->pre_done);
++		stage, v, di_read(di, DI_PRE_CTRL), di_read(di, DI_POST_CTRL),
++		di_read(di, DI_ARB_DBG_STAT_L1C1));
++	meson_di_hw_recover(di, pre);
+ 
+ 	return -ETIMEDOUT;
+ }
+@@ -659,14 +705,17 @@ static const struct v4l2_file_operations meson_di_fops = {
+ 	.mmap = v4l2_m2m_fop_mmap,
+ };
+ 
+-static irqreturn_t meson_di_pre_isr(int irq, void *priv)
++/*
++ * Both lines run the same handler, which checks the pre and post done
++ * status, so a swapped pre/post wiring cannot stall the pipeline.
++ */
++static irqreturn_t meson_di_isr(int irq, void *priv)
+ {
+-	return meson_di_hw_pre_irq(priv);
+-}
++	irqreturn_t pre = meson_di_hw_pre_irq(priv);
++	irqreturn_t post = meson_di_hw_post_irq(priv);
+ 
+-static irqreturn_t meson_di_post_isr(int irq, void *priv)
+-{
+-	return meson_di_hw_post_irq(priv);
++	return (pre == IRQ_HANDLED || post == IRQ_HANDLED) ?
++		IRQ_HANDLED : IRQ_NONE;
+ }
+ 
+ static int meson_di_runtime_resume(struct device *dev)
+@@ -791,7 +840,7 @@ static int meson_di_probe(struct platform_device *pdev)
+ 	di->irq_pre = platform_get_irq_byname(pdev, "pre");
+ 	if (di->irq_pre < 0)
+ 		return di->irq_pre;
+-	ret = devm_request_irq(dev, di->irq_pre, meson_di_pre_isr,
++	ret = devm_request_irq(dev, di->irq_pre, meson_di_isr,
+ 			       IRQF_NO_AUTOEN, "meson-di-pre", di);
+ 	if (ret)
+ 		return ret;
+@@ -799,7 +848,7 @@ static int meson_di_probe(struct platform_device *pdev)
+ 	di->irq_post = platform_get_irq_byname(pdev, "post");
+ 	if (di->irq_post < 0)
+ 		return di->irq_post;
+-	ret = devm_request_irq(dev, di->irq_post, meson_di_post_isr,
++	ret = devm_request_irq(dev, di->irq_post, meson_di_isr,
+ 			       IRQF_NO_AUTOEN, "meson-di-post", di);
+ 	if (ret)
+ 		return ret;
+@@ -885,12 +934,20 @@ static const struct meson_di_data meson_di_sc2_data = {
+ 	.v3 = true,
+ };
+ 
++static const struct meson_di_data meson_di_t7_data = {
++	.soc = MESON_DI_T7,
++	.v3 = true,
++	.top_arb_rst = true,
++	.linear = true,
++};
++
+ static const struct of_device_id meson_di_match[] = {
+ 	{ .compatible = "amlogic,g12a-di", .data = &meson_di_g12a_data },
+ 	{ .compatible = "amlogic,g12b-di", .data = &meson_di_g12b_data },
+ 	{ .compatible = "amlogic,sm1-di", .data = &meson_di_sm1_data },
+ 	{ .compatible = "amlogic,s4-di", .data = &meson_di_s4_data },
+ 	{ .compatible = "amlogic,sc2-di", .data = &meson_di_sc2_data },
++	{ .compatible = "amlogic,t7-di", .data = &meson_di_t7_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, meson_di_match);
+@@ -907,5 +964,5 @@ static struct platform_driver meson_di_driver = {
+ module_platform_driver(meson_di_driver);
+ 
+ MODULE_AUTHOR("Christian Hewitt <christianshewitt@gmail.com>");
+-MODULE_DESCRIPTION("Amlogic G12A/G12B/SM1/S4/SC2 video deinterlacer");
++MODULE_DESCRIPTION("Amlogic G12A/G12B/SM1/S4/SC2/T7 video deinterlacer");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+index d210527..461eddb 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+@@ -35,6 +35,7 @@ struct meson_di_rd_mif {
+ 	u32 fifo;
+ 	u32 fmt_ctrl;
+ 	u32 fmt_w;
++	u32 mif;
+ };
+ 
+ struct meson_di_wr_mif {
+@@ -75,6 +76,7 @@ struct meson_di_layout {
+ 	.fifo = (base) + 0x13,						\
+ 	.fmt_ctrl = (base) + 0x1d,					\
+ 	.fmt_w = (base) + 0x1e,						\
++	.mif = (base),							\
+ }
+ 
+ static const struct meson_di_layout meson_di_g12a_layout = {
+@@ -172,6 +174,47 @@ static u32 di_burst_len(unsigned int stride)
+ 	return 0;
+ }
+ 
++/* T7+: point a read MIF at a linear buffer instead of a canvas */
++static void meson_di_hw_rd_linear(struct meson_di *di,
++				  const struct meson_di_rd_mif *m,
++				  dma_addr_t y, dma_addr_t uv,
++				  unsigned int y_stride, unsigned int uv_stride)
++{
++	if (!di->data->linear)
++		return;
++
++	di_write(di, m->mif + DI_V3_MIF_BADDR_Y, y >> 4);
++	di_write(di, m->mif + DI_V3_MIF_BADDR_CB, uv >> 4);
++	di_write(di, m->mif + DI_V3_MIF_STRIDE0,
++		 (uv_stride >> 4) << 16 | (y_stride >> 4));
++	di_write(di, m->mif + DI_V3_MIF_STRIDE1, DI_V3_MIF_LINEAR);
++}
++
++/* T7+: linear buffer for the CONTRD/CONT2RD/MTNRD motion read MIFs */
++static void meson_di_hw_ma_rd_linear(struct meson_di *di, u32 ctrl1,
++				     u32 ctrl2, u32 baddr, dma_addr_t addr,
++				     unsigned int stride)
++{
++	if (!di->data->linear)
++		return;
++
++	di_update(di, ctrl1, DI_MA_RD_LINEAR, DI_MA_RD_LINEAR);
++	di_update(di, ctrl2, DI_MA_RD_STRIDE, stride >> 4);
++	di_write(di, baddr, addr >> 4);
++}
++
++/* T7+: linear buffer for the MTNWR/CONTWR motion write MIFs */
++static void meson_di_hw_ma_wr_linear(struct meson_di *di, u32 stride_reg,
++				     u32 baddr, dma_addr_t addr,
++				     unsigned int stride)
++{
++	if (!di->data->linear)
++		return;
++
++	di_write(di, stride_reg, stride >> 4);
++	di_write(di, baddr, addr >> 4);
++}
++
+ static void meson_di_hw_gates(struct meson_di *di)
+ {
+ 	unsigned int i;
+@@ -242,6 +285,19 @@ void meson_di_hw_init(struct meson_di *di)
+ 
+ 	if (di->data->v3) {
+ 		meson_di_hw_top_init(di);
++		if (di->data->linear) {
++			const struct meson_di_rd_mif *mifs[] = {
++				&l->inp, &l->mem, &l->chan2,
++				&l->if0, &l->if1, &l->if2,
++			};
++			unsigned int i;
++
++			/* read MIFs fetch through the MIF, not the AFBC decoder */
++			for (i = 0; i < ARRAY_SIZE(mifs); i++)
++				di_update(di, mifs[i]->mif + DI_V3_MIF_AFBC_CTRL0,
++					  DI_V3_AFBC_VD_SEL | DI_V3_AFBC_4K_RAM,
++					  0);
++		}
+ 	} else {
+ 		di_update(di, VPU_CLK_GATE, BIT(18), BIT(18));
+ 		regmap_update_bits(di->hhi, HHI_VPU_MEM_PD_REG0,
+@@ -368,7 +424,8 @@ void meson_di_hw_size(struct meson_di *di, unsigned int width,
+ static void meson_di_hw_rd_inp(struct meson_di *di,
+ 			       const struct meson_di_rd_mif *m, u32 canvas,
+ 			       unsigned int w, unsigned int h,
+-			       unsigned int stride, bool bottom, u32 fmt_ctrl)
++			       unsigned int stride, bool bottom, u32 fmt_ctrl,
++			       dma_addr_t y, dma_addr_t uv)
+ {
+ 	unsigned int start = bottom ? 1 : 0;
+ 
+@@ -387,11 +444,13 @@ static void meson_di_hw_rd_inp(struct meson_di *di,
+ 	di_write(di, m->dummy, 0x00808000);
+ 	di_write(di, m->fmt_ctrl, fmt_ctrl);
+ 	di_write(di, m->fmt_w, w << 16 | w / 2);
++	meson_di_hw_rd_linear(di, m, y, uv, stride, stride);
+ }
+ 
+ static void meson_di_hw_rd_local(struct meson_di *di,
+ 				 const struct meson_di_rd_mif *m, u32 canvas,
+-				 unsigned int w, unsigned int fh)
++				 unsigned int w, unsigned int fh,
++				 dma_addr_t addr, unsigned int stride)
+ {
+ 	di_write(di, m->gen, 0x22545700);
+ 	di_update(di, m->gen2, GENMASK(1, 0), 0);
+@@ -408,6 +467,7 @@ static void meson_di_hw_rd_local(struct meson_di *di,
+ 	di_write(di, m->dummy, 0x00808000);
+ 	di_write(di, m->fmt_ctrl, 0x00320020);
+ 	di_write(di, m->fmt_w, w << 16 | w / 2);
++	meson_di_hw_rd_linear(di, m, addr, 0, stride, 0);
+ }
+ 
+ static void meson_di_hw_pre_mifs(struct meson_di *di, bool enable)
+@@ -474,9 +534,13 @@ static int meson_di_hw_pre_canvases(struct meson_di *di,
+ 	return ret;
+ }
+ 
+-static void meson_di_hw_ma_pre(struct meson_di *di, unsigned int w,
++static void meson_di_hw_ma_pre(struct meson_di *di, struct meson_di_ctx *ctx,
++			       const struct meson_di_pre *p, unsigned int w,
+ 			       unsigned int fh)
+ {
++	const struct meson_di_local *p2 = p->mem ?: p->wr;
++	const struct meson_di_local *pr = p->chan2 ?: p->wr;
++	unsigned int ms = ctx->mtn_stride;
+ 	u32 rd = GENMASK(23, 16) | GENMASK(9, 8) | GENMASK(2, 0);
+ 
+ 	if (di->data->soc == MESON_DI_G12A || di->data->v3)
+@@ -501,6 +565,13 @@ static void meson_di_hw_ma_pre(struct meson_di *di, unsigned int w,
+ 	di_write(di, CONTWR_Y, fh - 1);
+ 	di_write(di, CONTWR_CTRL, di->cvs[MESON_DI_CVS_CONTWR]);
+ 	di_write(di, CONTWR_CAN_SIZE, (w - 1) << 16 | (fh - 1));
++
++	meson_di_hw_ma_rd_linear(di, CONTRD_CTRL1, CONTRD_CTRL2, CONTRD_BADDR,
++				 p2->cnt, ms);
++	meson_di_hw_ma_rd_linear(di, CONT2RD_CTRL1, CONT2RD_CTRL2,
++				 CONT2RD_BADDR, pr->cnt, ms);
++	meson_di_hw_ma_wr_linear(di, MTNWR_STRIDE, MTNWR_BADDR, p->wr->mtn, ms);
++	meson_di_hw_ma_wr_linear(di, CONTWR_STRIDE, CONTWR_BADDR, p->wr->cnt, ms);
+ }
+ 
+ static void meson_di_hw_pre_reset(struct meson_di *di)
+@@ -530,7 +601,8 @@ static void meson_di_hw_pre_reset(struct meson_di *di)
+ }
+ 
+ static void meson_di_hw_nrwr(struct meson_di *di, unsigned int w,
+-			     unsigned int fh)
++			     unsigned int fh, dma_addr_t addr,
++			     unsigned int stride)
+ {
+ 	const struct meson_di_wr_mif *m = &di_layout(di)->nrwr;
+ 	u8 cvs = di->cvs[MESON_DI_CVS_NRWR];
+@@ -542,6 +614,10 @@ static void meson_di_hw_nrwr(struct meson_di *di, unsigned int w,
+ 		di_write(di, m->ctrl, DI_S4_WR_EN | DI_S4_WR_WORD_LIMIT(5) |
+ 			 DI_S4_WR_RGB_MODE(0) | DI_S4_WR_BURST(2) |
+ 			 DI_S4_WR_SWAP64);
++		if (di->data->linear) {
++			di_write(di, DI_V3_NRWR_BADDR0, addr >> 4);
++			di_write(di, DI_V3_NRWR_STRIDE0, stride >> 4);
++		}
+ 		return;
+ 	}
+ 
+@@ -575,33 +651,35 @@ int meson_di_hw_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	di_update(di, VIUB_MISC_CTRL0, GENMASK(6, 5), 2 << 5);
+ 
+ 	meson_di_hw_rd_inp(di, &l->inp, inp, w, h, p->in_stride,
+-			   bottom, bottom ? 0x00310a11 : 0x00310e11);
++			   bottom, bottom ? 0x00310a11 : 0x00310e11,
++			   p->in_y, p->in_uv);
+ 
+ 	if (p->mem) {
+ 		meson_di_hw_rd_local(di, &l->mem, di->cvs[MESON_DI_CVS_MEM],
+-				     w, fh);
++				     w, fh, p->mem->nr, ctx->nr_stride);
+ 	} else {
+ 		meson_di_hw_rd_inp(di, &l->mem, inp, w, h, p->in_stride,
+-				   bottom, 0x00320011);
++				   bottom, 0x00320011, p->in_y, p->in_uv);
+ 		ctrl |= DI_PRE_CTRL_MEM_BYPASS;
+ 	}
+ 
+ 	if (p->chan2) {
+ 		meson_di_hw_rd_local(di, &l->chan2,
+-				     di->cvs[MESON_DI_CVS_CHAN2], w, fh);
++				     di->cvs[MESON_DI_CVS_CHAN2], w, fh,
++				     p->chan2->nr, ctx->nr_stride);
+ 		ctrl |= di->data->v3 ? DI_S4_PRE_CTRL_CHAN2 :
+ 				       DI_PRE_CTRL_CHAN2;
+ 		if (p->chan2->bottom)
+ 			ctrl |= DI_PRE_CTRL_FIELD;
+ 	} else {
+ 		meson_di_hw_rd_inp(di, &l->chan2, inp, w, h, p->in_stride,
+-				   bottom, 0x00320011);
++				   bottom, 0x00320011, p->in_y, p->in_uv);
+ 		ctrl |= DI_PRE_CTRL_FIELD;
+ 	}
+ 
+-	meson_di_hw_nrwr(di, w, fh);
++	meson_di_hw_nrwr(di, w, fh, p->wr->nr, ctx->nr_stride);
+ 
+-	meson_di_hw_ma_pre(di, w, fh);
++	meson_di_hw_ma_pre(di, ctx, p, w, fh);
+ 
+ 	di_update(di, l->pre_gl_thd, GENMASK(21, 16), DI_HOLD_LINES << 16);
+ 	di_write(di, DI_PRE_CTRL, ctrl);
+@@ -647,7 +725,10 @@ static void meson_di_hw_arb_reset(struct meson_di *di)
+ 		idle = meson_di_hw_arb_idle(di);
+ 	}
+ 
+-	if (idle) {
++	if (idle && di->data->top_arb_rst) {
++		di_update(di, DI_TOP_CTRL1, BIT(22), BIT(22));
++		di_update(di, DI_TOP_CTRL1, BIT(22), 0);
++	} else if (idle) {
+ 		di_update(di, VIUB_SW_RESET, BIT(14), BIT(14));
+ 		di_update(di, VIUB_SW_RESET, BIT(14), 0);
+ 	} else {
+@@ -658,18 +739,19 @@ static void meson_di_hw_arb_reset(struct meson_di *di)
+ 	di_write(di, DI_RDARB_REQEN_SLV_L1C1, 0xffff);
+ }
+ 
+-static void meson_di_hw_pre_finish(struct meson_di *di)
++/* stop pre and ack its interrupt status; called with intr_lock held */
++static void meson_di_hw_pre_ack(struct meson_di *di)
+ {
+ 	const struct meson_di_layout *l = di_layout(di);
+-	unsigned long flags;
+ 	u32 v;
+ 
+-	spin_lock_irqsave(&di->intr_lock, flags);
+ 	v = di_read(di, DI_INTR_CTRL);
+ 	di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
+ 	di_write(di, DI_INTR_CTRL, (v & 0x3ffffffb) | DI_INTR_MODE);
+-	spin_unlock_irqrestore(&di->intr_lock, flags);
++}
+ 
++static void meson_di_hw_pre_finish(struct meson_di *di)
++{
+ 	meson_di_hw_arb_reset(di);
+ 	meson_di_hw_ma_mifs(di, false);
+ 	di_update(di, DI_PRE_CTRL, BIT(0), 0);
+@@ -677,9 +759,22 @@ static void meson_di_hw_pre_finish(struct meson_di *di)
+ 	di_update(di, DI_PRE_CTRL, BIT(30), BIT(30));
+ }
+ 
++/*
++ * Test and ack under intr_lock: both DI interrupt lines are routed here,
++ * so a completion must only ever be signalled once per pass.
++ */
+ irqreturn_t meson_di_hw_pre_irq(struct meson_di *di)
+ {
+-	if (!(di_read(di, DI_INTR_CTRL) & DI_INTR_NRWR_DONE))
++	unsigned long flags;
++	bool done;
++
++	spin_lock_irqsave(&di->intr_lock, flags);
++	done = di_read(di, DI_INTR_CTRL) & DI_INTR_NRWR_DONE;
++	if (done)
++		meson_di_hw_pre_ack(di);
++	spin_unlock_irqrestore(&di->intr_lock, flags);
++
++	if (!done)
+ 		return IRQ_NONE;
+ 
+ 	meson_di_hw_pre_finish(di);
+@@ -691,7 +786,8 @@ irqreturn_t meson_di_hw_pre_irq(struct meson_di *di)
+ static void meson_di_hw_post_rd_mif(struct meson_di *di,
+ 				    const struct meson_di_rd_mif *m,
+ 				    u32 canvas, unsigned int w,
+-				    unsigned int fh)
++				    unsigned int fh, dma_addr_t addr,
++				    unsigned int stride)
+ {
+ 	di_write(di, m->gen, 0x22545701);
+ 	di_write(di, m->canvas, canvas);
+@@ -709,10 +805,11 @@ static void meson_di_hw_post_rd_mif(struct meson_di *di,
+ 	di_update(di, m->gen2, GENMASK(3, 0), 0);
+ 	di_update(di, m->gen3, BIT(0) | GENMASK(2, 1) | GENMASK(9, 8),
+ 		  BIT(0) | 2 << 1);
++	meson_di_hw_rd_linear(di, m, addr, 0, stride, 0);
+ }
+ 
+ static void meson_di_hw_diwr(struct meson_di *di, unsigned int w,
+-			     unsigned int h)
++			     unsigned int h, const struct meson_di_post *p)
+ {
+ 	const struct meson_di_wr_mif *m = &di_layout(di)->diwr;
+ 	u8 y = di->cvs[MESON_DI_CVS_WR_Y], uv = di->cvs[MESON_DI_CVS_WR_UV];
+@@ -726,6 +823,12 @@ static void meson_di_hw_diwr(struct meson_di *di, unsigned int w,
+ 			 DI_S4_WR_DATA_EXT | DI_S4_WR_WORD_LIMIT(3) |
+ 			 DI_S4_WR_URGENT | DI_S4_WR_RGB_MODE(2) |
+ 			 DI_S4_WR_BURST(2));
++		if (di->data->linear) {
++			di_write(di, DI_V3_DIWR_BADDR0, p->out_y >> 4);
++			di_write(di, DI_V3_DIWR_STRIDE0, p->out_stride >> 4);
++			di_write(di, DI_V3_DIWR_BADDR1, p->out_uv >> 4);
++			di_write(di, DI_V3_DIWR_STRIDE1, p->out_stride >> 4);
++		}
+ 		return;
+ 	}
+ 
+@@ -791,9 +894,11 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 		di_write(di, DI_POST_CTRL, DI_POST_CTRL_WR_BK |
+ 			 DI_HOLD_LINES << 16 | 3U << 30);
+ 
+-	meson_di_hw_post_rd_mif(di, &l->if0, if0, w, fh);
+-	meson_di_hw_post_rd_mif(di, &l->if1, if1, w, fh);
+-	meson_di_hw_post_rd_mif(di, &l->if2, if2, w, fh);
++	meson_di_hw_post_rd_mif(di, &l->if0, if0, w, fh, p->cur->nr, ns);
++	meson_di_hw_post_rd_mif(di, &l->if1, if1, w, fh,
++				normal ? p->prev->nr : p->cur->nr, ns);
++	meson_di_hw_post_rd_mif(di, &l->if2, if2, w, fh,
++				normal ? p->next->nr : p->cur->nr, ns);
+ 
+ 	if (normal) {
+ 		di_write(di, MTNRD_SCOPE_X, (w - 1) << 16);
+@@ -801,9 +906,12 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 		di_update(di, MTNRD_CTRL1,
+ 			  GENMASK(23, 16) | GENMASK(5, 4) | GENMASK(2, 0),
+ 			  di->cvs[MESON_DI_CVS_MTNRD] << 16);
++		meson_di_hw_ma_rd_linear(di, MTNRD_CTRL1, MTNRD_CTRL2,
++					 MTNRD_BADDR, p->next->mtn,
++					 ctx->mtn_stride);
+ 	}
+ 
+-	meson_di_hw_diwr(di, w, h);
++	meson_di_hw_diwr(di, w, h, p);
+ 
+ 	blend = normal ? 7 << 22 | 3 << 20 : 7 << 22 | 2 << 20;
+ 	if (normal && !di->data->v3)
+@@ -834,28 +942,34 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	return 0;
+ }
+ 
+-static void meson_di_hw_post_finish(struct meson_di *di)
++/* stop post and ack its interrupt status; called with intr_lock held */
++static void meson_di_hw_post_ack(struct meson_di *di)
+ {
+ 	const struct meson_di_layout *l = di_layout(di);
+-	unsigned long flags;
+ 	u32 v;
+ 
+-	spin_lock_irqsave(&di->intr_lock, flags);
+ 	v = di_read(di, DI_INTR_CTRL) & 0x3fffffff;
+ 	di_write(di, DI_INTR_CTRL, (v & 0xffff0004) | DI_INTR_MODE);
+ 	di_write(di, l->post_gl_ctrl, DI_POST_GL_DONE);
+ 	di_write(di, DI_POST_CTRL, di->data->v3 ? DI_S4_POST_CTRL_DONE :
+ 						  DI_POST_CTRL_DONE);
+ 	di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
+-	spin_unlock_irqrestore(&di->intr_lock, flags);
+ }
+ 
+ irqreturn_t meson_di_hw_post_irq(struct meson_di *di)
+ {
+-	if (!(di_read(di, DI_INTR_CTRL) & DI_INTR_DIWR_DONE))
++	unsigned long flags;
++	bool done;
++
++	spin_lock_irqsave(&di->intr_lock, flags);
++	done = di_read(di, DI_INTR_CTRL) & DI_INTR_DIWR_DONE;
++	if (done)
++		meson_di_hw_post_ack(di);
++	spin_unlock_irqrestore(&di->intr_lock, flags);
++
++	if (!done)
+ 		return IRQ_NONE;
+ 
+-	meson_di_hw_post_finish(di);
+ 	complete(&di->post_done);
+ 
+ 	return IRQ_HANDLED;
+@@ -863,10 +977,17 @@ irqreturn_t meson_di_hw_post_irq(struct meson_di *di)
+ 
+ void meson_di_hw_recover(struct meson_di *di, bool pre)
+ {
++	unsigned long flags;
++
++	spin_lock_irqsave(&di->intr_lock, flags);
+ 	if (pre)
+-		meson_di_hw_pre_finish(di);
++		meson_di_hw_pre_ack(di);
+ 	else
+-		meson_di_hw_post_finish(di);
++		meson_di_hw_post_ack(di);
++	spin_unlock_irqrestore(&di->intr_lock, flags);
++
++	if (pre)
++		meson_di_hw_pre_finish(di);
+ }
+ 
+ void meson_di_hw_stop(struct meson_di *di)
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+index 679f1bb..0148036 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+@@ -65,6 +65,7 @@
+ #define DI_INP_LUMA_Y0			0x17d1
+ #define DI_INP_CHROMA_X0		0x17d2
+ #define DI_INP_CHROMA_Y0		0x17d3
++#define DI_TOP_CTRL1			0x17d3	/* v3 layout, same address */
+ #define DI_INP_RPT_LOOP			0x17d4
+ #define DI_INP_LUMA0_RPT_PAT		0x17d5
+ #define DI_INP_CHROMA0_RPT_PAT		0x17d6
+@@ -172,6 +173,25 @@
+ #define DI_S4_DIWR_X			0x20f4
+ #define DI_S4_DIWR_Y			0x20f5
+ #define DI_S4_DIWR_CTRL			0x20f6
++/*
++ * T7 and later: the DI MIFs have no canvas, buffers are addressed by base
++ * address and stride (both in units of 16 bytes)
++ */
++#define DI_V3_NRWR_BADDR0		0x20a0
++#define DI_V3_NRWR_STRIDE0		0x20a1
++#define DI_V3_DIWR_BADDR0		0x20a8
++#define DI_V3_DIWR_STRIDE0		0x20a9
++#define DI_V3_DIWR_BADDR1		0x20aa
++#define DI_V3_DIWR_STRIDE1		0x20ab
++#define DI_V3_MIF_BADDR_Y		0x20	/* offsets in a read MIF */
++#define DI_V3_MIF_BADDR_CB		0x21
++#define DI_V3_MIF_STRIDE0		0x23
++#define DI_V3_MIF_STRIDE1		0x24
++#define DI_V3_MIF_LINEAR		BIT(16)	/* in STRIDE1 */
++#define DI_V3_MIF_AFBC_CTRL0		0x38
++#define DI_V3_AFBC_VD_SEL		BIT(13)
++#define DI_V3_AFBC_4K_RAM		BIT(14)
++
+ #define DI_S4_INP_MIF			0x5400
+ #define DI_S4_CHAN2_MIF			0x5480
+ #define DI_S4_MEM_MIF			0x5500
+@@ -199,6 +219,13 @@
+ #define NR3_SUREMOT_CGAIN		0x2ff6
+ #define LBUF_TOP_CTRL			0x2fff
+ 
++#define CONTRD_BADDR			0x3729
++#define CONT2RD_BADDR			0x372a
++#define MTNRD_BADDR			0x372b
++#define CONTWR_BADDR			0x3734
++#define CONTWR_STRIDE			0x3735
++#define MTNWR_BADDR			0x3736
++#define MTNWR_STRIDE			0x3737
+ #define NR4_NM_X_CFG			0x3713
+ #define NR4_NM_Y_CFG			0x3714
+ #define NR_DS_CTRL			0x3741
+@@ -212,6 +239,7 @@
+ #define CONT2RD_SCOPE_X			0x37d7
+ #define CONT2RD_SCOPE_Y			0x37d8
+ #define MTNRD_CTRL1			0x37da
++#define MTNRD_CTRL2			0x37db
+ #define MTNRD_SCOPE_X			0x37dc
+ #define MTNRD_SCOPE_Y			0x37dd
+ #define MCINFRD_CTRL2			0x37e5
+@@ -282,6 +310,10 @@
+ #define DI_S4_WR_BURST(x)		((x) << 26)
+ #define DI_S4_WR_SWAP64			BIT(30)
+ 
++/* CONTRD/CONT2RD/MTNRD_CTRL1 and CTRL2 */
++#define DI_MA_RD_LINEAR			BIT(3)
++#define DI_MA_RD_STRIDE			GENMASK(12, 0)
++
+ #define DI_PRE_GL_STOP			0xc0000000
+ #define DI_PRE_GL_START			0x80200005
+ #define DI_POST_GL_STOP			0xc0000001
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di.h b/drivers/media/platform/amlogic/meson-di/meson-di.h
+index f44d6e7..e49666a 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di.h
+@@ -32,6 +32,7 @@ enum meson_di_soc {
+ 	MESON_DI_SM1,
+ 	MESON_DI_S4,
+ 	MESON_DI_SC2,
++	MESON_DI_T7,
+ };
+ 
+ enum meson_di_canvas {
+@@ -56,6 +57,8 @@ enum meson_di_canvas {
+ struct meson_di_data {
+ 	enum meson_di_soc soc;
+ 	bool v3;
++	bool top_arb_rst;
++	bool linear;
+ };
+ 
+ struct meson_di_fmt {
+@@ -114,6 +117,7 @@ struct meson_di {
+ 	/* protects DI_INTR_CTRL, shared by the pre and post IRQs */
+ 	spinlock_t intr_lock;
+ 	struct completion pre_done;
++	bool pre_poll;
+ 	struct completion post_done;
+ 	struct work_struct work;
+ 	struct meson_di_ctx *cur_ctx;

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 5 Dec 2026 14:45:42 +0100
+Subject: [PATCH] clk: meson: t7-peripherals: keep the VPU clocks running
+
+The VPU clock and the VPU system clock gate (sys_vpu_intr) feed the
+whole display pipeline, but no driver holds them: the VPU is set up by
+the bootloader and the power domain is handled by the firmware.
+
+The deinterlacer takes vpu_clkb, whose parent chain goes through the
+VPU clock, and vpu_intr. When it releases them on runtime suspend the
+clock framework gates the VPU clock and the VPU system gate, the
+display turns to a blue screen and the next access to a VPU register
+hangs the system (hard lockup), e.g. when leaving playback on a Khadas
+VIM4.
+
+Mark the VPU clock mux and sys_vpu_intr critical so they stay enabled.
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+---
+ drivers/clk/meson/t7-peripherals.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/meson/t7-peripherals.c b/drivers/clk/meson/t7-peripherals.c
+index 9b153d2..33fba67 100644
+--- a/drivers/clk/meson/t7-peripherals.c
++++ b/drivers/clk/meson/t7-peripherals.c
+@@ -662,7 +662,13 @@ static struct clk_regmap t7_vpu = {
+ 			&t7_vpu_1.hw
+ 		},
+ 		.num_parents = 2,
+-		.flags = CLK_SET_RATE_NO_REPARENT | CLK_OPS_PARENT_ENABLE,
++		/*
++		 * The display pipeline runs from this clock but no driver
++		 * holds it; without this, a VPU_CLKB user (the deinterlacer)
++		 * would gate the whole VPU when it releases its clock.
++		 */
++		.flags = CLK_SET_RATE_NO_REPARENT | CLK_OPS_PARENT_ENABLE |
++			 CLK_IS_CRITICAL,
+ 	},
+ };
+ 
+@@ -1174,7 +1180,8 @@ static T7_SYS_PCLK(sys_pclk_sys_apb,	SYS_CLK_EN0_REG2, 19,	0);
+ static T7_SYS_PCLK(sys_a73pclk_apb,	SYS_CLK_EN0_REG2, 20,	0);
+ static T7_SYS_PCLK(sys_dspa,		SYS_CLK_EN0_REG2, 21,	0);
+ static T7_SYS_PCLK(sys_dspb,		SYS_CLK_EN0_REG2, 22,	0);
+-static T7_SYS_PCLK(sys_vpu_intr,	SYS_CLK_EN0_REG2, 25,	0);
++/* VPU register and interrupt access, needed by the display pipeline */
++static T7_SYS_PCLK(sys_vpu_intr,	SYS_CLK_EN0_REG2, 25,	CLK_IS_CRITICAL);
+ static T7_SYS_PCLK(sys_sar_adc,		SYS_CLK_EN0_REG2, 28,	0);
+ /*
+  * sys_gic provides the clock for GIC(Generic Interrupt Controller).

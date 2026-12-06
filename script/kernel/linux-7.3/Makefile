@@ -229,6 +229,9 @@ PATCHFILES += 1672-media-amvdec-t7-shadow-frames-with-byte-swap.patch
 PATCHFILES += 1673-media-amvdec-t7-byte-swap-MPEG-2-output.patch
 PATCHFILES += 1674-amvdec-av1-t7-program-parser-front-end-from-host.patch
 PATCHFILES += 1675-amvdec-av1-t7-rpm-word-order.patch
+PATCHFILES += 1676-clk-meson-t7-peripherals-add-VPU-and-VPU-CLKB-clocks.patch
+PATCHFILES += 1677-media-meson-di-add-Amlogic-T7-support.patch
+PATCHFILES += 1678-clk-meson-t7-peripherals-keep-the-VPU-clocks-running.patch
 # s6 drivers additions
 PATCHFILES += 1700-clk-amlogic-add-s6-clock-controllers.patch
 PATCHFILES += 1701-clk-amlogic-clk-measure-add-support-for-more-SoCs.patch
@@ -244,7 +247,6 @@ PATCHFILES += 1710-cpufreq-amlogic-add-Amlogic-S6-support.patch
 PATCHFILES += 1711-phy-amlogic-add-Amlogic-S6-USB2-USB3-PHY-driver.patch
 PATCHFILES += 1712-usb-xhci-plat-add-Amlogic-S6-CRG-xHCI-support.patch
 PATCHFILES += 1713-tee-optee-use-the-reserved-shared-memory-pool-on-s6.patch
-PATCHFILES += 1715-media-meson-di-add-Amlogic-S6-support.patch
 # s7 drivers additions
 PATCHFILES += 1730-dt-bindings-clock-add-Amlogic-S7-PLL-clock-controlle.patch
 PATCHFILES += 1731-dt-bindings-clock-add-Amlogic-S7-peripherals-clock-c.patch
@@ -281,6 +283,7 @@ PATCHFILES += 1831-arm64-dtsi-amlogic-meson-sc2-add-video-deinterlacer-nodes.pat
 PATCHFILES += 1850-arm64-dtsi-amlogic-t7-add-eth-usb-hdmi-audio-ths-dvfs.patch
 PATCHFILES += 1851-arm64-dtsi-amlogic-t7-add-vdec-nodes.patch
 PATCHFILES += 1852-arm64-dtsi-meson-t7-add-gpu-dfs.patch
+PATCHFILES += 1853-arm64-dtsi-amlogic-t7-add-video-deinterlacer-node.patch
 # s6 dtsi additions
 PATCHFILES += 1870-arm64-dtsi-amlogic-s6-add-clocks-reset-pinmux-and-per.patch
 PATCHFILES += 1871-arm64-dtsi-amlogic-s6-add-VPU-and-HDMI-TX.patch
