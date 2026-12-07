@@ -1,0 +1,227 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From d3a08a9da74c93a5f8f6d235e4bd061741313571 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sun, 6 Dec 2026 18:17:38 +0100
+Subject: [PATCH] media: meson-di: poll either stage and make the post
+ interrupt optional
+
+The pre stage already falls back to polling the NRWR done status when
+its interrupt is not delivered (T7). Generalise this to the post stage,
+polling the DIWR done status, and make the "post" interrupt optional:
+without it the post stage is polled from the start.
+
+The poll also finishes when the completion has already been signalled,
+so an interrupt that arrives on another line while polling does not
+leave the poll spinning until the timeout.
+
+Wrap the arbiter status read in meson_di_hw_arb_status() so the timeout
+report can use a SoC specific arbiter register later on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/amlogic/meson-di/meson-di-core.c | 77 +++++++++++++------
+ .../platform/amlogic/meson-di/meson-di-hw.c   |  8 +-
+ .../platform/amlogic/meson-di/meson-di.h      |  2 +
+ 3 files changed, 61 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index 2aaaa2a..95ac39d 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -146,25 +146,39 @@ static void meson_di_plane_addrs(struct vb2_buffer *vb,
+ 		*uv = *y + pix->plane_fmt[0].bytesperline * pix->height;
+ }
+ 
++static bool meson_di_stage_done(struct meson_di *di, bool pre)
++{
++	struct completion *done = pre ? &di->pre_done : &di->post_done;
++	u32 bit = pre ? DI_INTR_NRWR_DONE : DI_INTR_DIWR_DONE;
++
++	return completion_done(done) || (di_read(di, DI_INTR_CTRL) & bit);
++}
++
++static irqreturn_t meson_di_stage_irq(struct meson_di *di, bool pre)
++{
++	return pre ? meson_di_hw_pre_irq(di) : meson_di_hw_post_irq(di);
++}
++
+ /*
+- * Finish the pre stage from process context once the hardware reports
+- * NRWR done; the shared handler acks it under intr_lock, so a late
+- * interrupt cannot complete it a second time.
++ * Finish a stage from process context once the hardware reports its write
++ * done; the shared handler acks it under intr_lock, so a late interrupt
++ * cannot complete it a second time.
+  */
+-static int meson_di_pre_poll(struct meson_di *di)
++static int meson_di_poll(struct meson_di *di, bool pre)
+ {
+-	u32 v;
++	struct completion *done = pre ? &di->pre_done : &di->post_done;
++	bool ready;
+ 	int ret;
+ 
+-	ret = read_poll_timeout(di_read, v, v & DI_INTR_NRWR_DONE, 200,
++	ret = read_poll_timeout(meson_di_stage_done, ready, ready, 200,
+ 				MESON_DI_TIMEOUT_MS * USEC_PER_MSEC, false,
+-				di, DI_INTR_CTRL);
++				di, pre);
+ 	if (ret)
+ 		return ret;
+ 
+-	meson_di_hw_pre_irq(di);
++	meson_di_stage_irq(di, pre);
+ 
+-	return wait_for_completion_timeout(&di->pre_done,
++	return wait_for_completion_timeout(done,
+ 					   msecs_to_jiffies(MESON_DI_TIMEOUT_MS)) ?
+ 		0 : -ETIMEDOUT;
+ }
+@@ -173,9 +187,11 @@ static int meson_di_wait(struct meson_di *di, struct completion *done,
+ 			 const char *stage)
+ {
+ 	bool pre = done == &di->pre_done;
++	bool *poll = pre ? &di->pre_poll : &di->post_poll;
++	u32 bit = pre ? DI_INTR_NRWR_DONE : DI_INTR_DIWR_DONE;
+ 	u32 v;
+ 
+-	if (pre && di->pre_poll && !meson_di_pre_poll(di))
++	if (*poll && !meson_di_poll(di, pre))
+ 		return 0;
+ 
+ 	if (wait_for_completion_timeout(done,
+@@ -186,13 +202,15 @@ static int meson_di_wait(struct meson_di *di, struct completion *done,
+ 
+ 	/*
+ 	 * On T7 the pre interrupt is never delivered even though the pre
+-	 * stage completes; switch to polling for the NRWR done status.
++	 * stage completes, and some SoCs have no post interrupt line at all;
++	 * switch to polling for the write done status of that stage.
+ 	 */
+-	if (pre && (v & DI_INTR_NRWR_DONE)) {
++	if (v & bit) {
+ 		dev_warn_once(di->dev,
+-			      "pre interrupt not delivered, polling for pre done\n");
+-		di->pre_poll = true;
+-		meson_di_hw_pre_irq(di);
++			      "%s interrupt not delivered, polling for %s done\n",
++			      stage, stage);
++		*poll = true;
++		meson_di_stage_irq(di, pre);
+ 		if (wait_for_completion_timeout(done,
+ 				msecs_to_jiffies(MESON_DI_TIMEOUT_MS)))
+ 			return 0;
+@@ -200,7 +218,7 @@ static int meson_di_wait(struct meson_di *di, struct completion *done,
+ 
+ 	dev_err(di->dev, "%s timeout: intr %08x pre %08x post %08x arb %08x\n",
+ 		stage, v, di_read(di, DI_PRE_CTRL), di_read(di, DI_POST_CTRL),
+-		di_read(di, DI_ARB_DBG_STAT_L1C1));
++		meson_di_hw_arb_status(di));
+ 	meson_di_hw_recover(di, pre);
+ 
+ 	return -ETIMEDOUT;
+@@ -735,7 +753,8 @@ static int meson_di_runtime_resume(struct device *dev)
+ 
+ 	meson_di_hw_init(di);
+ 	enable_irq(di->irq_pre);
+-	enable_irq(di->irq_post);
++	if (di->irq_post > 0)
++		enable_irq(di->irq_post);
+ 
+ 	return 0;
+ }
+@@ -745,7 +764,8 @@ static int meson_di_runtime_suspend(struct device *dev)
+ 	struct meson_di *di = dev_get_drvdata(dev);
+ 
+ 	disable_irq(di->irq_pre);
+-	disable_irq(di->irq_post);
++	if (di->irq_post > 0)
++		disable_irq(di->irq_post);
+ 	meson_di_hw_stop(di);
+ 	clk_disable_unprepare(di->clkb);
+ 	clk_disable_unprepare(di->intr);
+@@ -845,13 +865,22 @@ static int meson_di_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	di->irq_post = platform_get_irq_byname(pdev, "post");
+-	if (di->irq_post < 0)
++	/*
++	 * Not every SoC routes the post stage to its own interrupt line;
++	 * without one the post done status is polled.
++	 */
++	di->irq_post = platform_get_irq_byname_optional(pdev, "post");
++	if (di->irq_post == -ENXIO) {
++		di->irq_post = 0;
++		di->post_poll = true;
++	} else if (di->irq_post < 0) {
+ 		return di->irq_post;
+-	ret = devm_request_irq(dev, di->irq_post, meson_di_isr,
+-			       IRQF_NO_AUTOEN, "meson-di-post", di);
+-	if (ret)
+-		return ret;
++	} else {
++		ret = devm_request_irq(dev, di->irq_post, meson_di_isr,
++				       IRQF_NO_AUTOEN, "meson-di-post", di);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+index 541442d..4ee220c 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+@@ -711,13 +711,17 @@ int meson_di_hw_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	return 0;
+ }
+ 
++u32 meson_di_hw_arb_status(struct meson_di *di)
++{
++	return di_read(di, DI_ARB_DBG_STAT_L1C1);
++}
++
+ static bool meson_di_hw_arb_idle(struct meson_di *di)
+ {
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < 100; i++)
+-		if ((di_read(di, DI_ARB_DBG_STAT_L1C1) & DI_ARB_IDLE) ==
+-		    DI_ARB_IDLE)
++		if ((meson_di_hw_arb_status(di) & DI_ARB_IDLE) == DI_ARB_IDLE)
+ 			return true;
+ 
+ 	return false;
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di.h b/drivers/media/platform/amlogic/meson-di/meson-di.h
+index e826487..096cfdb 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di.h
+@@ -121,6 +121,7 @@ struct meson_di {
+ 	spinlock_t intr_lock;
+ 	struct completion pre_done;
+ 	bool pre_poll;
++	bool post_poll;
+ 	struct completion post_done;
+ 	struct work_struct work;
+ 	struct meson_di_ctx *cur_ctx;
+@@ -171,5 +172,6 @@ irqreturn_t meson_di_hw_pre_irq(struct meson_di *di);
+ irqreturn_t meson_di_hw_post_irq(struct meson_di *di);
+ void meson_di_hw_stop(struct meson_di *di);
+ void meson_di_hw_recover(struct meson_di *di, bool pre);
++u32 meson_di_hw_arb_status(struct meson_di *di);
+ 
+ #endif
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

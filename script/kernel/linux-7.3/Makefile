@@ -112,6 +112,8 @@ ifeq (1,1)
 #-- Amlogic patches -----------------------------------------
 # gxl/gxm drivers additions
 PATCHFILES += 1001-drm-panfrost-reset-the-Amlogic-GXM-GPU-on-runtime-resume.patch
+PATCHFILES += 1005-arm64-dts-amlogic-meson-gxl-add-video-deinterlacer-n.patch
+PATCHFILES += 1006-arm64-dts-amlogic-meson-gxm-add-video-deinterlacer-c.patch
 # board dts additions
 PATCHFILES += 1300-arm64-dts-meson-gxm-add-beelink-gt1.patch
 PATCHFILES += 1301-arm64-dts-meson-gxl-disable-cvbs-on-meson-gx-p23x-q20x-boards.patch
@@ -266,6 +268,12 @@ PATCHFILES += 1745-usb-xhci-plat-add-Amlogic-S7-support.patch
 PATCHFILES += 1746-media-amvdec-s7-do-not-swap-the-AV1-RPM-block.patch
 PATCHFILES += 1747-net-stmmac-dwmac-meson8b-add-support-for-Amlogic-S7.patch
 PATCHFILES += 1748-media-meson-di-add-Amlogic-S7-support.patch
+# di for gxkl/gxm
+PATCHFILES += 1780-dt-bindings-clock-gxbb-clkc-add-VPU-CLKB-clock-IDs.patch
+PATCHFILES += 1781-clk-meson-gxbb-add-VPU-CLKB-clocks.patch
+PATCHFILES += 1782-media-meson-di-poll-either-stage-and-make-the-post-i.patch
+PATCHFILES += 1783-media-meson-di-keep-the-VPU-interrupt-clock-running.patch
+PATCHFILES += 1784-media-meson-di-add-Amlogic-GXL-and-GXM-support.patch
 # s4 dtsi additions
 PATCHFILES += 1800-arm64-dtsi-meson-s4-Add-USB2-support.patch
 PATCHFILES += 1801-arm64-dtsi-amlogic-Add-Amlogic-S4-Audio-v6.patch

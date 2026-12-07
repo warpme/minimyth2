@@ -1,0 +1,78 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 99b638f7ed008ac84cb1c24e096f9bbd088266a3 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sun, 6 Dec 2026 19:47:45 +0100
+Subject: [PATCH] media: meson-di: keep the VPU interrupt clock running
+
+vpu_intr gates the interrupts of the whole VPU, the display included.
+The driver enabled it on runtime resume and gated it again on runtime
+suspend; when nothing else holds the clock, the first suspend after a
+playback stops the vsync interrupt and meson-drm reports
+
+  [CRTC:45:meson_crtc] vblank wait timed out
+
+Enable vpu_intr once at probe and keep it running while the driver is
+bound.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/amlogic/meson-di/meson-di-core.c    | 16 +++++++---------
+ 1 file changed, 7 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index 95ac39d..cc12ba1 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -741,16 +741,10 @@ static int meson_di_runtime_resume(struct device *dev)
+ 	struct meson_di *di = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = clk_prepare_enable(di->intr);
++	ret = clk_prepare_enable(di->clkb);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = clk_prepare_enable(di->clkb);
+-	if (ret) {
+-		clk_disable_unprepare(di->intr);
+-		return ret;
+-	}
+-
+ 	meson_di_hw_init(di);
+ 	enable_irq(di->irq_pre);
+ 	if (di->irq_post > 0)
+@@ -768,7 +762,6 @@ static int meson_di_runtime_suspend(struct device *dev)
+ 		disable_irq(di->irq_post);
+ 	meson_di_hw_stop(di);
+ 	clk_disable_unprepare(di->clkb);
+-	clk_disable_unprepare(di->intr);
+ 
+ 	return 0;
+ }
+@@ -848,7 +841,12 @@ static int meson_di_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(di->clkb),
+ 				     "failed to get vpu_clkb\n");
+ 
+-	di->intr = devm_clk_get(dev, "vpu_intr");
++	/*
++	 * vpu_intr gates the interrupts of the whole VPU, the display
++	 * included: gating it when the DI suspends stops the vsync
++	 * interrupt. Keep it running while the driver is bound.
++	 */
++	di->intr = devm_clk_get_enabled(dev, "vpu_intr");
+ 	if (IS_ERR(di->intr))
+ 		return dev_err_probe(dev, PTR_ERR(di->intr),
+ 				     "failed to get vpu_intr\n");
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

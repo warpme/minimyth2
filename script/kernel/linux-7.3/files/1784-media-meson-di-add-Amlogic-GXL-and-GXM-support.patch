@@ -1,0 +1,1232 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 278ce24fd9022599d69e2aff7eda53858404c25f Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sun, 6 Dec 2026 19:47:57 +0100
+Subject: [PATCH] media: meson-di: add Amlogic GXL and GXM support
+
+The GXL (S905X/S905W/S905D) and GXM (S912) deinterlacer is the older DI
+generation that predates the G12A rework. Its programming follows the
+Amlogic vendor drivers for these SoCs (the 3.14 and 4.9 deinterlace
+drivers):
+
+- There is no DI_IF0 and no DI_IF2: the post stage reads the current
+  field through the VPP VD1 read MIF, routed to the DI in VIU_MISC_CTRL0.
+  The VD1 registers are saved before each post pass and handed back to
+  the display as soon as the pass is done. VD1 cannot show video while
+  the post stage owns it, so the output is best displayed through an OSD
+  plane or the GPU; a warning is printed once if the VD1 plane is active.
+- The normal post blend is mode 3 as on later SoCs, here with the
+  previous field in IF1 and the motion of the next field.
+- There is no go-line control: the pre and post stages are started by a
+  frame reset in DI_PRE_CTRL and DI_POST_CTRL, which is dropped again
+  when the pass is acked, and the hold lines live in those registers.
+- The motion write/read MIFs (MTNWR, CONTWR, CONTPRD, CONTP2RD, MTNPRD)
+  use the old register layout.
+- The clock gates are in DI_CLKG_CTRL, VPU CLKB is gated by bits 17:16
+  of VPU_CLK_GATE, the DI requests go through the VPU arbiter, the chan2
+  field number is inverted in DI_MTN_CTRL1 and the NRWR clock is kept
+  ungated.
+- NR is DNR plus the old NR2 (NR2_FRM_SIZE/NR2_SW_EN); there is no CUE,
+  NR4, MCDI or NR downscaler, and 0x1778-0x177d is the EI DRT block.
+- The VD1 and DI post memories are powered once, not cycled per pass:
+  they sit in the VD1 path of the VPP.
+- VPU CLKB runs at 333 MHz and stays enabled while the driver is bound,
+  like in the vendor kernel. At 666 MHz writes to the DI registers lose
+  bits on S912, which corrupts canvas indexes and lets the DI write into
+  foreign buffers.
+- The interrupt mode bits of DI_INTR_CTRL stay 0. There is only one DI
+  interrupt line and on S912 not even the pre interrupt is delivered,
+  so both stages are polled.
+
+DIWR has a chroma canvas, so NV12 output is kept as on G12A. YUYV
+(4:2:2 to one canvas) is offered as an extra capture format.
+
+Tested on S912 (Beelink GT1) with 1080i50 playback in MythTV.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/amlogic/meson-di/Kconfig   |   5 +-
+ .../platform/amlogic/meson-di/meson-di-core.c |  99 +++-
+ .../platform/amlogic/meson-di/meson-di-hw.c   | 451 ++++++++++++++----
+ .../platform/amlogic/meson-di/meson-di-regs.h |  92 ++++
+ .../platform/amlogic/meson-di/meson-di.h      |  11 +
+ 5 files changed, 551 insertions(+), 107 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/Kconfig b/drivers/media/platform/amlogic/meson-di/Kconfig
+index 77cdc6f..942a867 100644
+--- a/drivers/media/platform/amlogic/meson-di/Kconfig
++++ b/drivers/media/platform/amlogic/meson-di/Kconfig
+@@ -10,8 +10,9 @@ config VIDEO_MESON_DI
+ 	select VIDEOBUF2_DMA_CONTIG
+ 	select V4L2_MEM2MEM_DEV
+ 	help
+-	  Support for the video deinterlacer (DI) of the Amlogic G12A, G12B,
+-	  SM1, S4, SC2, T7, S6 and S7 SoCs as a V4L2 memory-to-memory device.
++	  Support for the video deinterlacer (DI) of the Amlogic GXL, GXM,
++	  G12A, G12B, SM1, S4, SC2, T7, S6 and S7 SoCs as a V4L2
++	  memory-to-memory device.
+ 
+ 	  To compile this driver as a module, choose M here: the module will
+ 	  be called meson-di.
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index cc12ba1..6239c5b 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -20,18 +20,31 @@
+ 
+ #define MESON_DI_NAME		"meson-di"
+ #define MESON_DI_CLKB_RATE	666666666
++/*
++ * GXL/GXM: at 666 MHz writes to the DI registers lose bits (seen on S912),
++ * at VPU/2 they are reliable.
++ */
++#define MESON_DI_GX_CLKB_RATE	333333333
+ #define MESON_DI_TIMEOUT_MS	100
+ 
++/* the packed formats are only written by the post stage of GXL/GXM */
+ static const struct meson_di_fmt meson_di_formats[] = {
+ 	{ .fourcc = V4L2_PIX_FMT_NV12, .num_planes = 1 },
+ 	{ .fourcc = V4L2_PIX_FMT_NV12M, .num_planes = 2 },
++	{ .fourcc = V4L2_PIX_FMT_YUYV, .num_planes = 1, .packed = true },
+ };
+ 
+-static const struct meson_di_fmt *meson_di_find_fmt(u32 fourcc)
++static unsigned int meson_di_num_fmts(struct meson_di *di, bool capture)
++{
++	return capture && di->data->gx ? ARRAY_SIZE(meson_di_formats) : 2;
++}
++
++static const struct meson_di_fmt *meson_di_find_fmt(struct meson_di *di,
++						    u32 fourcc, bool capture)
+ {
+ 	unsigned int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(meson_di_formats); i++)
++	for (i = 0; i < meson_di_num_fmts(di, capture); i++)
+ 		if (meson_di_formats[i].fourcc == fourcc)
+ 			return &meson_di_formats[i];
+ 
+@@ -62,7 +75,7 @@ static bool meson_di_bottom_first(enum v4l2_field field, unsigned int height)
+ static void meson_di_fill_pix(struct v4l2_pix_format_mplane *pix,
+ 			      const struct meson_di_fmt *fmt, bool capture)
+ {
+-	unsigned int bpl;
++	unsigned int bpl, min;
+ 
+ 	pix->width = clamp(ALIGN(pix->width, 2), MESON_DI_MIN_WIDTH,
+ 			   MESON_DI_MAX_WIDTH);
+@@ -71,15 +84,18 @@ static void meson_di_fill_pix(struct v4l2_pix_format_mplane *pix,
+ 	pix->pixelformat = fmt->fourcc;
+ 	pix->num_planes = fmt->num_planes;
+ 
++	min = fmt->packed ? pix->width * 2 : pix->width;
+ 	bpl = pix->plane_fmt[0].bytesperline;
+-	if (capture || bpl < pix->width || bpl > MESON_DI_MAX_STRIDE)
+-		bpl = ALIGN(pix->width, 64);
++	if (capture || bpl < min || bpl > MESON_DI_MAX_STRIDE)
++		bpl = ALIGN(min, 64);
+ 	else
+ 		bpl = ALIGN(bpl, 32);
+ 
+ 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
+ 	pix->plane_fmt[0].bytesperline = bpl;
+-	if (fmt->num_planes == 1) {
++	if (fmt->packed) {
++		pix->plane_fmt[0].sizeimage = bpl * pix->height;
++	} else if (fmt->num_planes == 1) {
+ 		pix->plane_fmt[0].sizeimage = bpl * pix->height * 3 / 2;
+ 	} else {
+ 		pix->plane_fmt[0].sizeimage = bpl * pix->height;
+@@ -307,6 +323,7 @@ static void meson_di_work(struct work_struct *work)
+ 		meson_di_loc(ctx, t)->bottom = bottom_first ^ i;
+ 
+ 		post[i].out_stride = ctx->cap.pix.plane_fmt[0].bytesperline;
++		post[i].out_packed = ctx->cap.fmt->packed;
+ 		meson_di_plane_addrs(&dst[i]->vb2_buf, &ctx->cap.pix,
+ 				     &post[i].out_y, &post[i].out_uv);
+ 	}
+@@ -519,7 +536,9 @@ static int meson_di_querycap(struct file *file, void *priv,
+ static int meson_di_enum_fmt(struct file *file, void *priv,
+ 			     struct v4l2_fmtdesc *f)
+ {
+-	if (f->index >= ARRAY_SIZE(meson_di_formats))
++	struct meson_di *di = video_drvdata(file);
++
++	if (f->index >= meson_di_num_fmts(di, !V4L2_TYPE_IS_OUTPUT(f->type)))
+ 		return -EINVAL;
+ 
+ 	f->pixelformat = meson_di_formats[f->index].fourcc;
+@@ -530,7 +549,9 @@ static int meson_di_enum_fmt(struct file *file, void *priv,
+ static int meson_di_enum_framesizes(struct file *file, void *priv,
+ 				    struct v4l2_frmsizeenum *fsize)
+ {
+-	if (fsize->index || !meson_di_find_fmt(fsize->pixel_format))
++	struct meson_di *di = video_drvdata(file);
++
++	if (fsize->index || !meson_di_find_fmt(di, fsize->pixel_format, true))
+ 		return -EINVAL;
+ 
+ 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+@@ -564,8 +585,10 @@ static int meson_di_try_fmt(struct file *file, void *priv,
+ {
+ 	struct meson_di_ctx *ctx = file_to_ctx(file);
+ 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+-	const struct meson_di_fmt *fmt = meson_di_find_fmt(pix->pixelformat);
+ 	bool out = V4L2_TYPE_IS_OUTPUT(f->type);
++	const struct meson_di_fmt *fmt = meson_di_find_fmt(ctx->di,
++							   pix->pixelformat,
++							   !out);
+ 
+ 	if (!fmt)
+ 		fmt = &meson_di_formats[0];
+@@ -603,7 +626,8 @@ static int meson_di_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 
+ 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+ 		ctx->out.pix = *pix;
+-		ctx->out.fmt = meson_di_find_fmt(pix->pixelformat);
++		ctx->out.fmt = meson_di_find_fmt(ctx->di, pix->pixelformat,
++						 false);
+ 		ctx->field = pix->field;
+ 		ctx->colorspace = pix->colorspace;
+ 		ctx->ycbcr_enc = pix->ycbcr_enc;
+@@ -615,7 +639,8 @@ static int meson_di_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 		meson_di_fill_pix(&ctx->cap.pix, ctx->cap.fmt, true);
+ 	} else {
+ 		ctx->cap.pix = *pix;
+-		ctx->cap.fmt = meson_di_find_fmt(pix->pixelformat);
++		ctx->cap.fmt = meson_di_find_fmt(ctx->di, pix->pixelformat,
++						 true);
+ 	}
+ 
+ 	return 0;
+@@ -741,9 +766,11 @@ static int meson_di_runtime_resume(struct device *dev)
+ 	struct meson_di *di = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = clk_prepare_enable(di->clkb);
+-	if (ret)
+-		return ret;
++	if (!di->data->gx) {
++		ret = clk_prepare_enable(di->clkb);
++		if (ret)
++			return ret;
++	}
+ 
+ 	meson_di_hw_init(di);
+ 	enable_irq(di->irq_pre);
+@@ -761,7 +788,8 @@ static int meson_di_runtime_suspend(struct device *dev)
+ 	if (di->irq_post > 0)
+ 		disable_irq(di->irq_post);
+ 	meson_di_hw_stop(di);
+-	clk_disable_unprepare(di->clkb);
++	if (!di->data->gx)
++		clk_disable_unprepare(di->clkb);
+ 
+ 	return 0;
+ }
+@@ -800,6 +828,11 @@ static void meson_di_canvases_free(struct meson_di *di)
+ 		meson_canvas_free(di->canvas, di->cvs[i]);
+ }
+ 
++static void meson_di_clk_disable(void *clk)
++{
++	clk_disable_unprepare(clk);
++}
++
+ static int meson_di_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -851,10 +884,28 @@ static int meson_di_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(di->intr),
+ 				     "failed to get vpu_intr\n");
+ 
+-	ret = clk_set_rate(di->clkb, MESON_DI_CLKB_RATE);
++	ret = clk_set_rate(di->clkb, di->data->clkb_rate ?: MESON_DI_CLKB_RATE);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to set vpu_clkb rate\n");
+ 
++	/*
++	 * GXL/GXM: the vendor kernel never gates VPU CLKB once it is set up,
++	 * do the same rather than gate a clock the VPU may share.
++	 */
++	if (di->data->gx) {
++		ret = clk_prepare_enable(di->clkb);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to enable vpu_clkb\n");
++		ret = devm_add_action_or_reset(dev, meson_di_clk_disable,
++					       di->clkb);
++		if (ret)
++			return ret;
++	}
++
++	/* GXM (S912) does not deliver the pre interrupt, poll from the start */
++	di->pre_poll = di->data->gx;
++
+ 	di->irq_pre = platform_get_irq_byname(pdev, "pre");
+ 	if (di->irq_pre < 0)
+ 		return di->irq_pre;
+@@ -939,6 +990,18 @@ static void meson_di_remove(struct platform_device *pdev)
+ 	meson_di_canvases_free(di);
+ }
+ 
++static const struct meson_di_data meson_di_gxl_data = {
++	.soc = MESON_DI_GXL,
++	.gx = true,
++	.clkb_rate = MESON_DI_GX_CLKB_RATE,
++};
++
++static const struct meson_di_data meson_di_gxm_data = {
++	.soc = MESON_DI_GXM,
++	.gx = true,
++	.clkb_rate = MESON_DI_GX_CLKB_RATE,
++};
++
+ static const struct meson_di_data meson_di_g12a_data = {
+ 	.soc = MESON_DI_G12A,
+ };
+@@ -985,6 +1048,8 @@ static const struct meson_di_data meson_di_s7_data = {
+ };
+ 
+ static const struct of_device_id meson_di_match[] = {
++	{ .compatible = "amlogic,gxl-di", .data = &meson_di_gxl_data },
++	{ .compatible = "amlogic,gxm-di", .data = &meson_di_gxm_data },
+ 	{ .compatible = "amlogic,g12a-di", .data = &meson_di_g12a_data },
+ 	{ .compatible = "amlogic,g12b-di", .data = &meson_di_g12b_data },
+ 	{ .compatible = "amlogic,sm1-di", .data = &meson_di_sm1_data },
+@@ -1009,5 +1074,5 @@ static struct platform_driver meson_di_driver = {
+ module_platform_driver(meson_di_driver);
+ 
+ MODULE_AUTHOR("Christian Hewitt <christianshewitt@gmail.com>");
+-MODULE_DESCRIPTION("Amlogic G12A/G12B/SM1/S4/SC2/T7/S6/S7 video deinterlacer");
++MODULE_DESCRIPTION("Amlogic GXL/GXM/G12A/G12B/SM1/S4/SC2/T7/S6/S7 video deinterlacer");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+index 4ee220c..4f448d0 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw.c
+@@ -11,6 +11,7 @@
+ #include "meson-di.h"
+ 
+ #define DI_FIFO_SIZE		0x120
++#define DI_GX_FIFO_SIZE		0xc0
+ #define DI_HOLD_LINES		10
+ #define DI_ARB_IDLE		0x14500
+ 
+@@ -79,31 +80,66 @@ struct meson_di_layout {
+ 	.mif = (base),							\
+ }
+ 
+-static const struct meson_di_layout meson_di_g12a_layout = {
+-	.inp = {
+-		DI_INP_GEN_REG, DI_INP_GEN_REG2, DI_INP_GEN_REG3,
+-		DI_INP_CANVAS0, DI_INP_LUMA_X0, DI_INP_LUMA_Y0,
+-		DI_INP_CHROMA_X0, DI_INP_CHROMA_Y0, DI_INP_RPT_LOOP,
+-		DI_INP_LUMA0_RPT_PAT, DI_INP_CHROMA0_RPT_PAT,
+-		DI_INP_DUMMY_PIXEL, DI_INP_LUMA_FIFO_SIZE, DI_INP_FMT_CTRL,
+-		DI_INP_FMT_W,
+-	},
+-	.mem = {
+-		DI_MEM_GEN_REG, DI_MEM_GEN_REG2, DI_MEM_GEN_REG3,
+-		DI_MEM_CANVAS0, DI_MEM_LUMA_X0, DI_MEM_LUMA_Y0,
+-		DI_MEM_CHROMA_X0, DI_MEM_CHROMA_Y0, DI_MEM_RPT_LOOP,
+-		DI_MEM_LUMA0_RPT_PAT, DI_MEM_CHROMA0_RPT_PAT,
+-		DI_MEM_DUMMY_PIXEL, DI_MEM_LUMA_FIFO_SIZE, DI_MEM_FMT_CTRL,
+-		DI_MEM_FMT_W,
+-	},
+-	.chan2 = {
+-		DI_CHAN2_GEN_REG, DI_CHAN2_GEN_REG2, DI_CHAN2_GEN_REG3,
+-		DI_CHAN2_CANVAS0, DI_CHAN2_LUMA_X0, DI_CHAN2_LUMA_Y0,
+-		DI_CHAN2_CHROMA_X0, DI_CHAN2_CHROMA_Y0, DI_CHAN2_RPT_LOOP,
+-		DI_CHAN2_LUMA0_RPT_PAT, DI_CHAN2_CHROMA0_RPT_PAT,
+-		DI_CHAN2_DUMMY_PIXEL, DI_CHAN2_LUMA_FIFO_SIZE,
+-		DI_CHAN2_FMT_CTRL, DI_CHAN2_FMT_W,
++#define DI_INP_RD_MIF {						\
++	DI_INP_GEN_REG, DI_INP_GEN_REG2, DI_INP_GEN_REG3,		\
++	DI_INP_CANVAS0, DI_INP_LUMA_X0, DI_INP_LUMA_Y0,			\
++	DI_INP_CHROMA_X0, DI_INP_CHROMA_Y0, DI_INP_RPT_LOOP,		\
++	DI_INP_LUMA0_RPT_PAT, DI_INP_CHROMA0_RPT_PAT,			\
++	DI_INP_DUMMY_PIXEL, DI_INP_LUMA_FIFO_SIZE, DI_INP_FMT_CTRL,	\
++	DI_INP_FMT_W,							\
++}
++
++#define DI_MEM_RD_MIF {						\
++	DI_MEM_GEN_REG, DI_MEM_GEN_REG2, DI_MEM_GEN_REG3,		\
++	DI_MEM_CANVAS0, DI_MEM_LUMA_X0, DI_MEM_LUMA_Y0,			\
++	DI_MEM_CHROMA_X0, DI_MEM_CHROMA_Y0, DI_MEM_RPT_LOOP,		\
++	DI_MEM_LUMA0_RPT_PAT, DI_MEM_CHROMA0_RPT_PAT,			\
++	DI_MEM_DUMMY_PIXEL, DI_MEM_LUMA_FIFO_SIZE, DI_MEM_FMT_CTRL,	\
++	DI_MEM_FMT_W,							\
++}
++
++#define DI_CHAN2_RD_MIF {						\
++	DI_CHAN2_GEN_REG, DI_CHAN2_GEN_REG2, DI_CHAN2_GEN_REG3,		\
++	DI_CHAN2_CANVAS0, DI_CHAN2_LUMA_X0, DI_CHAN2_LUMA_Y0,		\
++	DI_CHAN2_CHROMA_X0, DI_CHAN2_CHROMA_Y0, DI_CHAN2_RPT_LOOP,	\
++	DI_CHAN2_LUMA0_RPT_PAT, DI_CHAN2_CHROMA0_RPT_PAT,		\
++	DI_CHAN2_DUMMY_PIXEL, DI_CHAN2_LUMA_FIFO_SIZE,			\
++	DI_CHAN2_FMT_CTRL, DI_CHAN2_FMT_W,				\
++}
++
++#define DI_IF1_RD_MIF {						\
++	DI_IF1_GEN_REG, DI_IF1_GEN_REG2, DI_IF1_GEN_REG3,		\
++	DI_IF1_CANVAS0, DI_IF1_LUMA_X0, DI_IF1_LUMA_Y0,			\
++	DI_IF1_CHROMA_X0, DI_IF1_CHROMA_Y0, DI_IF1_RPT_LOOP,		\
++	DI_IF1_LUMA0_RPT_PAT, DI_IF1_CHROMA0_RPT_PAT,			\
++	DI_IF1_DUMMY_PIXEL, DI_IF1_LUMA_FIFO_SIZE, DI_IF1_FMT_CTRL,	\
++	DI_IF1_FMT_W,							\
++}
++
++static const struct meson_di_layout meson_di_gx_layout = {
++	.inp = DI_INP_RD_MIF,
++	.mem = DI_MEM_RD_MIF,
++	.chan2 = DI_CHAN2_RD_MIF,
++	/* the post stage reads its current field through VPP VD1 */
++	.if0 = {
++		VD1_IF0_GEN_REG, VD1_IF0_GEN_REG2, VD1_IF0_GEN_REG3,
++		VD1_IF0_CANVAS0, VD1_IF0_LUMA_X0, VD1_IF0_LUMA_Y0,
++		VD1_IF0_CHROMA_X0, VD1_IF0_CHROMA_Y0, VD1_IF0_RPT_LOOP,
++		VD1_IF0_LUMA0_RPT_PAT, VD1_IF0_CHROMA0_RPT_PAT,
++		VD1_IF0_DUMMY_PIXEL, VD1_IF0_LUMA_FIFO_SIZE, VIU_VD1_FMT_CTRL,
++		VIU_VD1_FMT_W,
+ 	},
++	.if1 = DI_IF1_RD_MIF,
++	/* no IF2 */
++	.nrwr = { DI_NRWR_X, DI_NRWR_Y, DI_NRWR_CTRL, 0 },
++	.diwr = { DI_DIWR_X, DI_DIWR_Y, DI_DIWR_CTRL, 0 },
++	/* no go-line control, pre and post start on a frame reset */
++};
++
++static const struct meson_di_layout meson_di_g12a_layout = {
++	.inp = DI_INP_RD_MIF,
++	.mem = DI_MEM_RD_MIF,
++	.chan2 = DI_CHAN2_RD_MIF,
+ 	.if0 = {
+ 		DI_IF0_GEN_REG, DI_IF0_GEN_REG2, DI_IF0_GEN_REG3,
+ 		DI_IF0_CANVAS0, DI_IF0_LUMA_X0, DI_IF0_LUMA_Y0,
+@@ -112,14 +148,7 @@ static const struct meson_di_layout meson_di_g12a_layout = {
+ 		DI_IF0_DUMMY_PIXEL, DI_IF0_LUMA_FIFO_SIZE, DI_IF0_FMT_CTRL,
+ 		DI_IF0_FMT_W,
+ 	},
+-	.if1 = {
+-		DI_IF1_GEN_REG, DI_IF1_GEN_REG2, DI_IF1_GEN_REG3,
+-		DI_IF1_CANVAS0, DI_IF1_LUMA_X0, DI_IF1_LUMA_Y0,
+-		DI_IF1_CHROMA_X0, DI_IF1_CHROMA_Y0, DI_IF1_RPT_LOOP,
+-		DI_IF1_LUMA0_RPT_PAT, DI_IF1_CHROMA0_RPT_PAT,
+-		DI_IF1_DUMMY_PIXEL, DI_IF1_LUMA_FIFO_SIZE, DI_IF1_FMT_CTRL,
+-		DI_IF1_FMT_W,
+-	},
++	.if1 = DI_IF1_RD_MIF,
+ 	.if2 = {
+ 		DI_IF2_GEN_REG, DI_IF2_GEN_REG2, DI_IF2_GEN_REG3,
+ 		DI_IF2_CANVAS0, DI_IF2_LUMA_X0, DI_IF2_LUMA_Y0,
+@@ -157,7 +186,16 @@ static const struct meson_di_layout meson_di_v3_layout = {
+ 
+ static const struct meson_di_layout *di_layout(struct meson_di *di)
+ {
+-	return di->data->v3 ? &meson_di_v3_layout : &meson_di_g12a_layout;
++	if (di->data->v3)
++		return &meson_di_v3_layout;
++	if (di->data->gx)
++		return &meson_di_gx_layout;
++	return &meson_di_g12a_layout;
++}
++
++static u32 di_intr_mode(struct meson_di *di)
++{
++	return di->data->gx ? 0 : DI_INTR_MODE;
+ }
+ 
+ static void di_field(struct meson_di *di, u32 reg, unsigned int lsb, u32 val)
+@@ -219,6 +257,11 @@ static void meson_di_hw_gates(struct meson_di *di)
+ {
+ 	unsigned int i;
+ 
++	if (di->data->gx) {
++		di_write(di, DI_CLKG_CTRL, DI_GX_CLKG_ON);
++		return;
++	}
++
+ 	if (di->data->v3) {
+ 		di_update(di, VIUB_GCLK_CTRL0, BIT(8) | BIT(9) | BIT(15),
+ 			  BIT(8) | BIT(9) | BIT(15));
+@@ -256,7 +299,7 @@ static void meson_di_hw_mtn_init(struct meson_di *di)
+ 	di_write(di, DI_MTN_1_CTRL4, 0x01800880);
+ 	di_write(di, DI_MTN_1_CTRL7, 0x0a800480);
+ 
+-	if (di->data->soc == MESON_DI_G12A) {
++	if (di->data->soc == MESON_DI_G12A || di->data->gx) {
+ 		di_write(di, DI_MTN_1_CTRL1, 0xa0202015);
+ 	} else if (di->data->v3) {
+ 		di_write(di, DI_MTN_1_CTRL1, 0x00202015);
+@@ -266,7 +309,9 @@ static void meson_di_hw_mtn_init(struct meson_di *di)
+ 		di_write(di, DI_MTN_1_CTRL1, 0x00202015);
+ 	}
+ 
+-	di_write(di, DI_MTN_CTRL1, 2);
++	/* GXL/GXM count the chan2 field the other way round */
++	di_write(di, DI_MTN_CTRL1, di->data->gx ?
++		 DI_GX_MTN_CTRL1_INV_CHAN2 | 2 : 2);
+ }
+ 
+ static void meson_di_hw_top_init(struct meson_di *di)
+@@ -282,6 +327,7 @@ static void meson_di_hw_top_init(struct meson_di *di)
+ void meson_di_hw_init(struct meson_di *di)
+ {
+ 	const struct meson_di_layout *l = di_layout(di);
++	u32 fifo;
+ 
+ 	if (di->data->v3) {
+ 		meson_di_hw_top_init(di);
+@@ -298,8 +344,15 @@ void meson_di_hw_init(struct meson_di *di)
+ 					  DI_V3_AFBC_VD_SEL | DI_V3_AFBC_4K_RAM,
+ 					  0);
+ 		}
++	} else if (di->data->gx) {
++		di_update(di, VPU_CLK_GATE, VPU_CLK_GATE_GX_CLKB,
++			  VPU_CLK_GATE_GX_CLKB);
++		regmap_update_bits(di->hhi, HHI_VPU_MEM_PD_REG0,
++				   HHI_VPU_MEM_PD_VD1 | HHI_VPU_MEM_PD_DI_PRE |
++				   HHI_VPU_MEM_PD_DI_POST, 0);
+ 	} else {
+-		di_update(di, VPU_CLK_GATE, BIT(18), BIT(18));
++		di_update(di, VPU_CLK_GATE, VPU_CLK_GATE_CLKB,
++			  VPU_CLK_GATE_CLKB);
+ 		regmap_update_bits(di->hhi, HHI_VPU_MEM_PD_REG0,
+ 				   HHI_VPU_MEM_PD_VD1 | HHI_VPU_MEM_PD_DI_POST,
+ 				   0);
+@@ -307,19 +360,28 @@ void meson_di_hw_init(struct meson_di *di)
+ 
+ 	meson_di_hw_gates(di);
+ 
+-	di_write(di, l->inp.fifo, DI_FIFO_SIZE);
+-	di_write(di, l->mem.fifo, DI_FIFO_SIZE);
+-	di_write(di, l->if1.fifo, DI_FIFO_SIZE);
+-	di_write(di, l->if2.fifo, DI_FIFO_SIZE);
+-	di_write(di, l->chan2.fifo, DI_FIFO_SIZE);
+-	di_write(di, l->if0.fifo, DI_FIFO_SIZE);
+-
+-	di_write(di, DI_ARB_CTRL, 0);
+-	if (di->data->axiwr_prot)
+-		di_write(di, DI_WRARB_AXIWR_PROT, 0x80002);
+-	di_write(di, DI_PRE_HOLD, 0);
+-	di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
+-	di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
++	fifo = di->data->gx ? DI_GX_FIFO_SIZE : DI_FIFO_SIZE;
++	di_write(di, l->inp.fifo, fifo);
++	di_write(di, l->mem.fifo, fifo);
++	di_write(di, l->if1.fifo, fifo);
++	if (l->if2.gen)
++		di_write(di, l->if2.fifo, fifo);
++	di_write(di, l->chan2.fifo, fifo);
++	/* on GXL/GXM if0 is VPP VD1, its FIFO belongs to the display */
++	if (!di->data->gx)
++		di_write(di, l->if0.fifo, fifo);
++
++	if (di->data->gx) {
++		di_update(di, DI_ARB_CTRL, GENMASK(15, 0), 0xf0f);
++		di_write(di, DI_PRE_HOLD, DI_GX_PRE_HOLD);
++	} else {
++		di_write(di, DI_ARB_CTRL, 0);
++		if (di->data->axiwr_prot)
++			di_write(di, DI_WRARB_AXIWR_PROT, 0x80002);
++		di_write(di, DI_PRE_HOLD, 0);
++		di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
++		di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
++	}
+ 
+ 	meson_di_hw_mtn_init(di);
+ 
+@@ -327,7 +389,9 @@ void meson_di_hw_init(struct meson_di *di)
+ 	di_write(di, DI_EI_CTRL1, 0x5a0a0f2d);
+ 	di_write(di, DI_EI_CTRL2, 0x050a0a5d);
+ 	di_write(di, DI_EI_CTRL3, 0x80000013);
+-	di_update(di, DI_EI_DRT_CTRL, GENMASK(31, 30), GENMASK(31, 30));
++	if (!di->data->gx)
++		di_update(di, DI_EI_DRT_CTRL, GENMASK(31, 30),
++			  GENMASK(31, 30));
+ 
+ 	di_write(di, DNR_CTRL, di->data->v3 ? 0xddf00 : 0x1df00);
+ 	di_write(di, NR3_MODE, 3);
+@@ -338,6 +402,19 @@ void meson_di_hw_init(struct meson_di *di)
+ 	di_write(di, NR3_SUREMOT_YGAIN, 0x100c4014);
+ 	di_write(di, NR3_SUREMOT_CGAIN, 0x22264014);
+ 
++	/*
++	 * GXL/GXM have no CUE (0x1778-0x177d is the EI DRT block there),
++	 * no NR4, no MCDI and no NR downscaler.
++	 */
++	if (di->data->gx) {
++		di_update(di, DI_NRWR_Y, BIT(15), BIT(15));
++		/* DI input from memory */
++		di_update(di, VIUB_MISC_CTRL0, BIT(16), 0);
++		di_write(di, DI_INTR_CTRL, di_intr_mode(di) | DI_INTR_MASKS |
++			 0xffff);
++		return;
++	}
++
+ 	di_write(di, NR2_CUE_CON_DIF0, 0x1400);
+ 	di_write(di, NR2_CUE_CON_DIF1, 0x80064);
+ 	di_write(di, NR2_CUE_CON_DIF2, 0x80064);
+@@ -365,7 +442,7 @@ void meson_di_hw_init(struct meson_di *di)
+ 	di_update(di, NR4_TOP_CTRL, BIT(12), 0);
+ 	di_update(di, NR2_CFR_PARA_CFG0, GENMASK(3, 2), 2 << 2);
+ 
+-	di_write(di, DI_INTR_CTRL, DI_INTR_MODE | DI_INTR_MASKS | 0xffff);
++	di_write(di, DI_INTR_CTRL, di_intr_mode(di) | DI_INTR_MASKS | 0xffff);
+ }
+ 
+ static u32 meson_di_hw_lbuf(struct meson_di *di, unsigned int width)
+@@ -381,11 +458,38 @@ static u32 meson_di_hw_lbuf(struct meson_di *di, unsigned int width)
+ 	return 0;
+ }
+ 
++/* GXL/GXM: DNR and the old NR2, no NR4, CUE or line buffer control */
++static void meson_di_hw_size_gx(struct meson_di *di, unsigned int width,
++				unsigned int fh)
++{
++	u32 dm = BIT(11);
++
++	/* the detail map makes the pre stage time out above 720p */
++	if (width <= 1280)
++		dm |= BIT(8) | BIT(9);
++
++	di_write(di, DNR_HVSIZE, width << 16 | fh);
++	di_write(di, DNR_STAT_X_START_END, 24 << 16 | (width - 25));
++	di_write(di, DNR_STAT_Y_START_END, 24 << 16 | (fh - 25));
++	di_update(di, DNR_DM_CTRL, BIT(8) | BIT(9) | BIT(11), dm);
++	di_write(di, DNR_CTRL, 0x1df00);
++
++	di_write(di, NR2_FRM_SIZE, fh << 16 | width);
++	di_update(di, NR2_SW_EN, BIT(4), BIT(4));
++
++	di_write(di, DI_PRE_SIZE, (width - 1) | (fh - 1) << 16);
++}
++
+ void meson_di_hw_size(struct meson_di *di, unsigned int width,
+ 		      unsigned int height)
+ {
+ 	unsigned int fh = height / 2;
+ 
++	if (di->data->gx) {
++		meson_di_hw_size_gx(di, width, fh);
++		return;
++	}
++
+ 	di_update(di, NR4_TOP_CTRL, BIT(2) | BIT(15) | BIT(17),
+ 		  BIT(2) | BIT(15) | BIT(17));
+ 	di_write(di, DNR_HVSIZE, width << 16 | fh);
+@@ -488,6 +592,16 @@ static void meson_di_hw_ma_mifs(struct meson_di *di, bool enable)
+ {
+ 	u32 v = enable ? BIT(12) : 0;
+ 
++	/* GXL/GXM: the motion MIFs follow DI_PRE_CTRL and DI_MTN_1_CTRL1 */
++	if (di->data->gx) {
++		if (!enable) {
++			di_update(di, DI_PRE_CTRL, DI_GX_PRE_CTRL_MTN_EN |
++				  DI_PRE_CTRL_CONT_RD, 0);
++			di_update(di, DI_MTN_1_CTRL1, BIT(31), 0);
++		}
++		return;
++	}
++
+ 	di_update(di, CONTWR_CTRL, BIT(12), v);
+ 	di_update(di, MTNWR_CTRL, BIT(12), v);
+ 	if (!enable)
+@@ -547,11 +661,28 @@ static void meson_di_hw_ma_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	unsigned int ms = ctx->mtn_stride;
+ 	u32 rd = GENMASK(23, 16) | GENMASK(9, 8) | GENMASK(2, 0);
+ 
+-	if (di->data->soc == MESON_DI_G12A || di->data->v3)
++	if (di->data->soc == MESON_DI_G12A || di->data->v3 || di->data->gx)
+ 		di_update(di, DI_MTN_1_CTRL1, GENMASK(31, 29), 5 << 29);
+ 	else
+ 		di_update(di, DI_MTN_CTRL, BIT(29) | BIT(31), BIT(29) | BIT(31));
+ 
++	if (di->data->gx) {
++		di_write(di, DI_GX_MTNWR_X, w - 1);
++		di_write(di, DI_GX_MTNWR_Y, fh - 1);
++		di_write(di, DI_GX_MTNWR_CTRL, di->cvs[MESON_DI_CVS_MTNWR]);
++		di_write(di, DI_GX_CONTPRD_X, w - 1);
++		di_write(di, DI_GX_CONTPRD_Y, fh - 1);
++		di_write(di, DI_GX_CONTP2RD_X, w - 1);
++		di_write(di, DI_GX_CONTP2RD_Y, fh - 1);
++		di_write(di, DI_GX_CONTRD_CTRL,
++			 di->cvs[MESON_DI_CVS_CONTPRD] << 8 |
++			 di->cvs[MESON_DI_CVS_CONTP2RD]);
++		di_write(di, DI_GX_CONTWR_X, w - 1);
++		di_write(di, DI_GX_CONTWR_Y, fh - 1);
++		di_write(di, DI_GX_CONTWR_CTRL, di->cvs[MESON_DI_CVS_CONTWR]);
++		return;
++	}
++
+ 	di_write(di, CONTRD_SCOPE_X, (w - 1) << 16);
+ 	di_write(di, CONTRD_SCOPE_Y, (fh - 1) << 16);
+ 	di_update(di, CONTRD_CTRL1, rd,
+@@ -635,7 +766,9 @@ static void meson_di_hw_nrwr(struct meson_di *di, unsigned int w,
+ 
+ 	di_write(di, m->x, w - 1);
+ 	di_write(di, m->y, 3U << 30 | BIT(15) | (fh - 1));
+-	di_write(di, m->ctrl, 2 << 26 | BIT(30) | cvs);
++	/* GXL/GXM: the vendor driver keeps the NRWR clock ungated */
++	di_write(di, m->ctrl, 2 << 26 | BIT(30) |
++		 (di->data->gx ? BIT(24) : 0) | cvs);
+ }
+ 
+ int meson_di_hw_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+@@ -657,10 +790,13 @@ int meson_di_hw_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 
+ 	if (di->data->v3)
+ 		ctrl = DI_S4_PRE_CTRL_BASE | DI_PRE_CTRL_MADI;
++	else if (di->data->gx)
++		ctrl = DI_GX_PRE_CTRL_MADI | DI_GX_PRE_CTRL_HOLD(DI_HOLD_LINES);
+ 	else
+ 		ctrl = DI_PRE_CTRL_BASE | DI_PRE_CTRL_MADI;
+ 
+-	di_update(di, VIUB_MISC_CTRL0, GENMASK(6, 5), 2 << 5);
++	if (!di->data->gx)
++		di_update(di, VIUB_MISC_CTRL0, GENMASK(6, 5), 2 << 5);
+ 
+ 	meson_di_hw_rd_inp(di, &l->inp, inp, w, h, p->in_stride,
+ 			   bottom, bottom ? 0x00310a11 : 0x00310e11,
+@@ -672,7 +808,8 @@ int meson_di_hw_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	} else {
+ 		meson_di_hw_rd_inp(di, &l->mem, inp, w, h, p->in_stride,
+ 				   bottom, 0x00320011, p->in_y, p->in_uv);
+-		ctrl |= DI_PRE_CTRL_MEM_BYPASS;
++		if (!di->data->gx)
++			ctrl |= DI_PRE_CTRL_MEM_BYPASS;
+ 	}
+ 
+ 	if (p->chan2) {
+@@ -693,15 +830,27 @@ int meson_di_hw_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 
+ 	meson_di_hw_ma_pre(di, ctx, p, w, fh);
+ 
+-	di_update(di, l->pre_gl_thd, GENMASK(21, 16), DI_HOLD_LINES << 16);
++	if (l->pre_gl_thd)
++		di_update(di, l->pre_gl_thd, GENMASK(21, 16),
++			  DI_HOLD_LINES << 16);
+ 	di_write(di, DI_PRE_CTRL, ctrl);
+ 
+-	if (!p->seq && di->data->soc != MESON_DI_G12A && !di->data->v3)
++	if (!p->seq && di->data->soc != MESON_DI_G12A && !di->data->v3 &&
++	    !di->data->gx)
+ 		di_update(di, DI_MTN_CTRL, BIT(30), BIT(30));
+ 	else if (p->seq >= 4)
+ 		di_update(di, DI_MTN_CTRL, BIT(30), 0);
+ 
+ 	reinit_completion(&di->pre_done);
++
++	/* GXL/GXM: a pre frame reset starts the pre stage, then the MIFs */
++	if (di->data->gx) {
++		di_update(di, DI_PRE_CTRL, DI_CTRL_FRAME_RST,
++			  DI_CTRL_FRAME_RST);
++		meson_di_hw_pre_mifs(di, true);
++		return 0;
++	}
++
+ 	meson_di_hw_ma_mifs(di, true);
+ 	meson_di_hw_pre_mifs(di, true);
+ 	meson_di_hw_pre_reset(di);
+@@ -713,15 +862,17 @@ int meson_di_hw_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 
+ u32 meson_di_hw_arb_status(struct meson_di *di)
+ {
+-	return di_read(di, DI_ARB_DBG_STAT_L1C1);
++	return di_read(di, di->data->gx ? DI_GX_ARB_DBG_STAT_L1C1 :
++					  DI_ARB_DBG_STAT_L1C1);
+ }
+ 
+ static bool meson_di_hw_arb_idle(struct meson_di *di)
+ {
++	u32 mask = di->data->gx ? DI_GX_ARB_IDLE : DI_ARB_IDLE;
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < 100; i++)
+-		if ((meson_di_hw_arb_status(di) & DI_ARB_IDLE) == DI_ARB_IDLE)
++		if ((meson_di_hw_arb_status(di) & mask) == mask)
+ 			return true;
+ 
+ 	return false;
+@@ -729,10 +880,15 @@ static bool meson_di_hw_arb_idle(struct meson_di *di)
+ 
+ static void meson_di_hw_arb_reset(struct meson_di *di)
+ {
++	/* GXL/GXM: the DI requests go through the VPU arbiter */
++	u32 wr = di->data->gx ? DI_GX_WRARB_REQEN_SLV_L1C1 :
++				DI_WRARB_REQEN_SLV_L1C1;
++	u32 rd = di->data->gx ? DI_GX_RDARB_REQEN_SLV_L1C1 :
++				DI_RDARB_REQEN_SLV_L1C1;
+ 	bool idle;
+ 
+-	di_write(di, DI_WRARB_REQEN_SLV_L1C1, 0x3e);
+-	di_write(di, DI_RDARB_REQEN_SLV_L1C1, 0xf1f1);
++	di_write(di, wr, di->data->gx ? DI_GX_WRARB_OFF : 0x3e);
++	di_write(di, rd, 0xf1f1);
+ 	di_update(di, DI_PRE_CTRL, BIT(0), 0);
+ 
+ 	idle = meson_di_hw_arb_idle(di);
+@@ -751,8 +907,8 @@ static void meson_di_hw_arb_reset(struct meson_di *di)
+ 		dev_warn_ratelimited(di->dev, "arbiter not idle\n");
+ 	}
+ 
+-	di_write(di, DI_WRARB_REQEN_SLV_L1C1, 0x3f);
+-	di_write(di, DI_RDARB_REQEN_SLV_L1C1, 0xffff);
++	di_write(di, wr, 0x3f);
++	di_write(di, rd, 0xffff);
+ }
+ 
+ /* stop pre and ack its interrupt status; called with intr_lock held */
+@@ -762,8 +918,12 @@ static void meson_di_hw_pre_ack(struct meson_di *di)
+ 	u32 v;
+ 
+ 	v = di_read(di, DI_INTR_CTRL);
+-	di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
+-	di_write(di, DI_INTR_CTRL, (v & 0x3ffffffb) | DI_INTR_MODE);
++	if (l->pre_gl_ctrl)
++		di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
++	else
++		/* GXL/GXM: drop the reset that started the pass */
++		di_update(di, DI_PRE_CTRL, DI_CTRL_FRAME_RST, 0);
++	di_write(di, DI_INTR_CTRL, (v & 0x3ffffffb) | di_intr_mode(di));
+ }
+ 
+ static void meson_di_hw_pre_finish(struct meson_di *di)
+@@ -772,7 +932,8 @@ static void meson_di_hw_pre_finish(struct meson_di *di)
+ 	meson_di_hw_ma_mifs(di, false);
+ 	di_update(di, DI_PRE_CTRL, BIT(0), 0);
+ 	meson_di_hw_pre_mifs(di, false);
+-	di_update(di, DI_PRE_CTRL, BIT(30), BIT(30));
++	if (!di->data->gx)
++		di_update(di, DI_PRE_CTRL, BIT(30), BIT(30));
+ }
+ 
+ /*
+@@ -799,6 +960,59 @@ irqreturn_t meson_di_hw_pre_irq(struct meson_di *di)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * GXL/GXM have no DI_IF0: the post stage reads its current field through the
++ * VPP VD1 read MIF. Save what the display programmed there, route the MIF to
++ * the DI for one post pass and give it back as soon as the pass is done.
++ * GEN_REG is last so the MIF is only re-enabled once it is set up again.
++ */
++static const u32 meson_di_vd1_regs[] = {
++	VD1_IF0_CANVAS0, VD1_IF0_LUMA_X0, VD1_IF0_LUMA_Y0, VD1_IF0_CHROMA_X0,
++	VD1_IF0_CHROMA_Y0, VD1_IF0_RPT_LOOP, VD1_IF0_LUMA0_RPT_PAT,
++	VD1_IF0_CHROMA0_RPT_PAT, VD1_IF0_LUMA_PSEL, VD1_IF0_CHROMA_PSEL,
++	VD1_IF0_DUMMY_PIXEL, VIU_VD1_FMT_CTRL, VIU_VD1_FMT_W,
++	VD1_IF0_GEN_REG2, VD1_IF0_GEN_REG3, VD1_IF0_GEN_REG,
++};
++
++static_assert(ARRAY_SIZE(meson_di_vd1_regs) == MESON_DI_VD1_REGS);
++
++static void meson_di_hw_vd1_borrow(struct meson_di *di)
++{
++	unsigned int i;
++
++	if (di_read(di, VPP_MISC) & VPP_MISC_VD1_POSTBLEND)
++		dev_warn_once(di->dev,
++			      "VD1 video plane in use, the post stage shares its read MIF\n");
++
++	if (!di->vd1_borrowed) {
++		for (i = 0; i < MESON_DI_VD1_REGS; i++)
++			di->vd1_save[i] = di_read(di, meson_di_vd1_regs[i]);
++		di->viu_misc_save = di_read(di, VIU_MISC_CTRL0);
++		di->vd1_borrowed = true;
++	}
++
++	/* VD1 MIF to the DI post, not to the VPP; MA and write back on */
++	di_update(di, VIU_MISC_CTRL0, VIU_MISC_DI_MASK,
++		  VIU_MISC_DI_MIF0_EN | VIU_MISC_DI_MAD_EN |
++		  VIU_MISC_DI_POST_WR);
++	di_write(di, VD1_IF0_LUMA_PSEL, 0);
++	di_write(di, VD1_IF0_CHROMA_PSEL, 0);
++}
++
++/* called with intr_lock held, or with the interrupts disabled */
++static void meson_di_hw_vd1_return(struct meson_di *di)
++{
++	unsigned int i;
++
++	if (!di->vd1_borrowed)
++		return;
++
++	for (i = 0; i < MESON_DI_VD1_REGS; i++)
++		di_write(di, meson_di_vd1_regs[i], di->vd1_save[i]);
++	di_update(di, VIU_MISC_CTRL0, VIU_MISC_DI_MASK, di->viu_misc_save);
++	di->vd1_borrowed = false;
++}
++
+ static void meson_di_hw_post_rd_mif(struct meson_di *di,
+ 				    const struct meson_di_rd_mif *m,
+ 				    u32 canvas, unsigned int w,
+@@ -850,8 +1064,10 @@ static void meson_di_hw_diwr(struct meson_di *di, unsigned int w,
+ 
+ 	di_write(di, m->x, (out_endian ? BIT(31) : 0) | (w - 1));
+ 	di_write(di, m->y, 3U << 30 | BIT(15) | (h - 1));
+-	di_write(di, m->ctrl, (out_endian ? 0 : BIT(30)) | 2 << 26 | 2 << 22 |
+-		 BIT(16) | uv << 8 | y);
++	/* packed 4:2:2 to one canvas or 4:2:0 to two */
++	di_write(di, m->ctrl, (out_endian ? 0 : BIT(30)) | 2 << 26 |
++		 (p->out_packed ? DI_WR_FMT_422 : DI_WR_FMT_NV12 | uv << 8) |
++		 BIT(16) | y);
+ }
+ 
+ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+@@ -870,8 +1086,9 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 
+ 	ret = meson_di_hw_canvas(di, MESON_DI_CVS_WR_Y, p->out_y,
+ 				 p->out_stride, h, out_endian);
+-	ret = ret ?: meson_di_hw_canvas(di, MESON_DI_CVS_WR_UV, p->out_uv,
+-					p->out_stride, h / 2, out_endian);
++	if (!ret && !p->out_packed)
++		ret = meson_di_hw_canvas(di, MESON_DI_CVS_WR_UV, p->out_uv,
++					 p->out_stride, h / 2, out_endian);
+ 	ret = ret ?: meson_di_hw_canvas(di, MESON_DI_CVS_IF0, p->cur->nr, ns,
+ 					fh, 0);
+ 	if (!ret && normal) {
+@@ -886,7 +1103,11 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (!di->data->v3) {
++	/*
++	 * GXL/GXM: the DI post memories sit in the VD1 path of the VPP, the
++	 * vendor driver powers them once and never cycles them per pass.
++	 */
++	if (!di->data->v3 && !di->data->gx) {
+ 		regmap_update_bits(di->hhi, HHI_VPU_MEM_PD_REG0,
+ 				   HHI_VPU_MEM_PD_DI_POST,
+ 				   HHI_VPU_MEM_PD_DI_POST);
+@@ -894,7 +1115,8 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 				   HHI_VPU_MEM_PD_DI_POST, 0);
+ 	}
+ 
+-	di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
++	if (l->post_gl_ctrl)
++		di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
+ 	di_write(di, DI_POST_SIZE, (w - 1) | (h - 1) << 16);
+ 	di_update(di, DI_EI_CTRL3, BIT(31), BIT(31));
+ 	di_write(di, DI_BLEND_REG0_X, w - 1);
+@@ -905,18 +1127,29 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	di_write(di, DI_BLEND_REG2_Y, (2 * q) << 16 | (3 * q - 1));
+ 	di_write(di, DI_BLEND_REG3_X, w - 1);
+ 	di_write(di, DI_BLEND_REG3_Y, (3 * q) << 16 | (h - 1));
+-	di_update(di, VIUB_MISC_CTRL0, BIT(4), 0);
+-	if (!di->data->v3)
+-		di_write(di, DI_POST_CTRL, DI_POST_CTRL_WR_BK |
+-			 DI_HOLD_LINES << 16 | 3U << 30);
++	if (di->data->gx) {
++		/* take VD1 before its MIF is set up, DI_POST_CTRL goes last */
++		meson_di_hw_vd1_borrow(di);
++	} else {
++		di_update(di, VIUB_MISC_CTRL0, BIT(4), 0);
++		if (!di->data->v3)
++			di_write(di, DI_POST_CTRL, DI_POST_CTRL_WR_BK |
++				 DI_HOLD_LINES << 16 | 3U << 30);
++	}
+ 
+ 	meson_di_hw_post_rd_mif(di, &l->if0, if0, w, fh, p->cur->nr, ns);
+ 	meson_di_hw_post_rd_mif(di, &l->if1, if1, w, fh,
+ 				normal ? p->prev->nr : p->cur->nr, ns);
+-	meson_di_hw_post_rd_mif(di, &l->if2, if2, w, fh,
+-				normal ? p->next->nr : p->cur->nr, ns);
+-
+-	if (normal) {
++	if (l->if2.gen)
++		meson_di_hw_post_rd_mif(di, &l->if2, if2, w, fh,
++					normal ? p->next->nr : p->cur->nr, ns);
++
++	if (normal && di->data->gx) {
++		di_write(di, DI_GX_MTNPRD_X, w - 1);
++		di_write(di, DI_GX_MTNPRD_Y, fh - 1);
++		di_write(di, DI_GX_MTNRD_CTRL,
++			 di->cvs[MESON_DI_CVS_MTNRD] << 8);
++	} else if (normal) {
+ 		di_write(di, MTNRD_SCOPE_X, (w - 1) << 16);
+ 		di_write(di, MTNRD_SCOPE_Y, (fh - 1) << 16);
+ 		di_update(di, MTNRD_CTRL1,
+@@ -929,11 +1162,18 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 
+ 	meson_di_hw_diwr(di, w, h, p);
+ 
++	/*
++	 * Normal motion adaptive blend is mode 3 on every SoC; GXL/GXM have
++	 * no IF2 and blend the current field with prev (IF1) there, as the
++	 * vendor driver does for PULL_DOWN_NORMAL.
++	 */
+ 	blend = normal ? 7 << 22 | 3 << 20 : 7 << 22 | 2 << 20;
+ 	if (normal && !di->data->v3)
+ 		blend |= BIT(31);
+ 	di_write(di, DI_BLEND_CTRL, blend);
+-	di_update(di, l->post_gl_thd, GENMASK(20, 16), DI_HOLD_LINES << 16);
++	if (l->post_gl_thd)
++		di_update(di, l->post_gl_thd, GENMASK(20, 16),
++			  DI_HOLD_LINES << 16);
+ 
+ 	if (di->data->v3)
+ 		ctrl = normal ? DI_S4_POST_CTRL_NORMAL : DI_S4_POST_CTRL_EI;
+@@ -941,12 +1181,28 @@ int meson_di_hw_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 		ctrl = normal ? DI_POST_CTRL_NORMAL : DI_POST_CTRL_EI;
+ 	if (p->cur->bottom)
+ 		ctrl |= DI_POST_CTRL_FIELD;
+-	di_write(di, DI_POST_CTRL, ctrl);
++	if (!di->data->gx)
++		di_write(di, DI_POST_CTRL, ctrl);
+ 
+ 	reinit_completion(&di->post_done);
+ 	di_update(di, l->if0.gen, BIT(0), BIT(0));
+ 	di_update(di, l->if1.gen, BIT(0), BIT(0));
+-	di_update(di, l->if2.gen, BIT(0), BIT(0));
++	if (l->if2.gen)
++		di_update(di, l->if2.gen, BIT(0), BIT(0));
++
++	/*
++	 * GXL/GXM: no post go-line, the frame reset in DI_POST_CTRL starts
++	 * the post stage once everything else is set up.
++	 */
++	if (di->data->gx) {
++		ctrl |= DI_GX_POST_CTRL_HOLD(DI_HOLD_LINES);
++		di_update(di, l->diwr.ctrl, BIT(31), BIT(31));
++		di_update(di, l->diwr.ctrl, BIT(31), 0);
++		di_write(di, DI_POST_CTRL, ctrl & ~DI_CTRL_FRAME_RST);
++		di_write(di, DI_POST_CTRL, ctrl);
++		return 0;
++	}
++
+ 	if (!di->data->v3) {
+ 		di_update(di, DI_POST_CTRL, DI_POST_CTRL_WR_BK,
+ 			  DI_POST_CTRL_WR_BK);
+@@ -965,7 +1221,16 @@ static void meson_di_hw_post_ack(struct meson_di *di)
+ 	u32 v;
+ 
+ 	v = di_read(di, DI_INTR_CTRL) & 0x3fffffff;
+-	di_write(di, DI_INTR_CTRL, (v & 0xffff0004) | DI_INTR_MODE);
++	di_write(di, DI_INTR_CTRL, (v & 0xffff0004) | di_intr_mode(di));
++
++	/* GXL/GXM: drop the reset that started the pass, stop write back */
++	if (di->data->gx) {
++		di_update(di, DI_POST_CTRL,
++			  DI_CTRL_FRAME_RST | DI_POST_CTRL_WR_BK, 0);
++		meson_di_hw_vd1_return(di);
++		return;
++	}
++
+ 	di_write(di, l->post_gl_ctrl, DI_POST_GL_DONE);
+ 	di_write(di, DI_POST_CTRL, di->data->v3 ? DI_S4_POST_CTRL_DONE :
+ 						  DI_POST_CTRL_DONE);
+@@ -1010,14 +1275,24 @@ void meson_di_hw_stop(struct meson_di *di)
+ {
+ 	const struct meson_di_layout *l = di_layout(di);
+ 
+-	di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
+-	di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
++	if (l->pre_gl_ctrl)
++		di_write(di, l->pre_gl_ctrl, DI_PRE_GL_STOP);
++	if (l->post_gl_ctrl)
++		di_write(di, l->post_gl_ctrl, DI_POST_GL_STOP);
+ 	meson_di_hw_pre_mifs(di, false);
+ 	meson_di_hw_ma_mifs(di, false);
+ 	di_update(di, DI_PRE_CTRL, BIT(0), 0);
+-	di_update(di, l->if0.gen, BIT(0), 0);
++	/* on GXL/GXM if0 is VPP VD1, it is handed back after each pass */
++	if (!di->data->gx)
++		di_update(di, l->if0.gen, BIT(0), 0);
+ 	di_update(di, l->if1.gen, BIT(0), 0);
+-	di_update(di, l->if2.gen, BIT(0), 0);
++	if (l->if2.gen)
++		di_update(di, l->if2.gen, BIT(0), 0);
+ 	di_update(di, DI_POST_CTRL, di->data->v3 ? DI_S4_POST_CTRL_WR_BK :
+ 						   DI_POST_CTRL_WR_BK, 0);
++
++	if (di->data->gx) {
++		meson_di_hw_vd1_return(di);
++		di_write(di, DI_CLKG_CTRL, DI_GX_CLKG_OFF);
++	}
+ }
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+index e36d147..1574f0c 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+@@ -202,6 +202,51 @@
+ #define DI_S4_IF0_MIF			0x5600
+ #define DI_S4_IF2_MIF			0x5680
+ 
++/*
++ * GXL and GXM: the motion MIFs use the old register layout, the post stage
++ * reads its current field through the VPP VD1 read MIF (there is no DI_IF0
++ * and no DI_IF2) and the DI sits behind the VPU arbiter.
++ */
++#define DI_CLKG_CTRL			0x1718
++#define NR2_SW_EN			0x174f
++#define NR2_FRM_SIZE			0x1750
++#define DI_GX_CONTWR_X			0x17a0
++#define DI_GX_CONTWR_Y			0x17a1
++#define DI_GX_CONTWR_CTRL		0x17a2
++#define DI_GX_CONTPRD_X			0x17a3
++#define DI_GX_CONTPRD_Y			0x17a4
++#define DI_GX_CONTP2RD_X		0x17a5
++#define DI_GX_CONTP2RD_Y		0x17a6
++#define DI_GX_CONTRD_CTRL		0x17a7
++#define DI_GX_MTNWR_X			0x17c3
++#define DI_GX_MTNWR_Y			0x17c4
++#define DI_GX_MTNWR_CTRL		0x17c5
++#define DI_GX_MTNPRD_X			0x17cb
++#define DI_GX_MTNPRD_Y			0x17cc
++#define DI_GX_MTNRD_CTRL		0x17cd
++#define VIU_MISC_CTRL0			0x1a06
++#define VD1_IF0_GEN_REG			0x1a50
++#define VD1_IF0_CANVAS0			0x1a51
++#define VD1_IF0_LUMA_X0			0x1a53
++#define VD1_IF0_LUMA_Y0			0x1a54
++#define VD1_IF0_CHROMA_X0		0x1a55
++#define VD1_IF0_CHROMA_Y0		0x1a56
++#define VD1_IF0_RPT_LOOP		0x1a5b
++#define VD1_IF0_LUMA0_RPT_PAT		0x1a5c
++#define VD1_IF0_CHROMA0_RPT_PAT		0x1a5d
++#define VD1_IF0_LUMA_PSEL		0x1a60
++#define VD1_IF0_CHROMA_PSEL		0x1a61
++#define VD1_IF0_DUMMY_PIXEL		0x1a62
++#define VD1_IF0_LUMA_FIFO_SIZE		0x1a63
++#define VIU_VD1_FMT_CTRL		0x1a68
++#define VIU_VD1_FMT_W			0x1a69
++#define VD1_IF0_GEN_REG2		0x1a6d
++#define VD1_IF0_GEN_REG3		0x1aa7
++#define VPP_MISC			0x1d26
++#define DI_GX_RDARB_REQEN_SLV_L1C1	0x2791
++#define DI_GX_WRARB_REQEN_SLV_L1C1	0x2795
++#define DI_GX_ARB_DBG_STAT_L1C1		0x27b4
++
+ #define VPU_CLK_GATE			0x2723
+ 
+ #define DNR_CTRL			0x2d00
+@@ -263,6 +308,7 @@
+ /* HHI */
+ #define HHI_VPU_MEM_PD_REG0		(0x41 << 2)
+ #define HHI_VPU_MEM_PD_VD1		GENMASK(5, 4)
++#define HHI_VPU_MEM_PD_DI_PRE		GENMASK(27, 26)
+ #define HHI_VPU_MEM_PD_DI_POST		GENMASK(29, 28)
+ 
+ /* DI_INTR_CTRL */
+@@ -317,6 +363,52 @@
+ #define DI_MA_RD_LINEAR			BIT(3)
+ #define DI_MA_RD_STRIDE			GENMASK(12, 0)
+ 
++/* VPU_CLK_GATE: VPU CLKB gate */
++#define VPU_CLK_GATE_CLKB		BIT(18)
++#define VPU_CLK_GATE_GX_CLKB		GENMASK(17, 16)
++
++/* DI_CLKG_CTRL on GXL/GXM */
++#define DI_GX_CLKG_ON			0xfef60001
++#define DI_GX_CLKG_OFF			0x00000002
++
++/* DI_PRE_CTRL on GXL/GXM: NR, MTN, pulldown checks, chan2, contrd */
++#define DI_GX_PRE_CTRL_MADI		0x0240037f
++#define DI_GX_PRE_CTRL_HOLD(x)		((x) << 16)
++#define DI_GX_PRE_CTRL_MTN_EN		BIT(1)
++
++/* DI_PRE_CTRL and DI_POST_CTRL: frame and soft reset, start on GXL/GXM */
++#define DI_CTRL_FRAME_RST		GENMASK(31, 30)
++#define DI_GX_PRE_HOLD			0x801f001f
++
++/* DI_POST_CTRL hold lines, GXL/GXM have no post go-line control */
++#define DI_GX_POST_CTRL_HOLD(x)		((x) << 16)
++
++/* DI_MTN_CTRL1 on GXL/GXM */
++#define DI_GX_MTN_CTRL1_INV_CHAN2	BIT(17)
++
++/* VPU arbiter on GXL/GXM */
++#define DI_GX_WRARB_OFF			0x2b
++#define DI_GX_ARB_IDLE			0x51400
++
++/* VIU_MISC_CTRL0 on GXL/GXM: route the VD1 read MIF to the DI post */
++#define VIU_MISC_DI_MIF0_EN		BIT(16)
++#define VIU_MISC_MIF0_TO_VPP_EN		BIT(17)
++#define VIU_MISC_DI_MAD_EN		BIT(18)
++#define VIU_MISC_AFBC_TO_VD1		BIT(20)
++#define VIU_MISC_DI_POST_WR		BIT(28)
++#define VIU_MISC_DI_MASK		(VIU_MISC_DI_MIF0_EN | \
++					 VIU_MISC_MIF0_TO_VPP_EN | \
++					 VIU_MISC_DI_MAD_EN | \
++					 VIU_MISC_AFBC_TO_VD1 | \
++					 VIU_MISC_DI_POST_WR)
++
++/* VPP_MISC */
++#define VPP_MISC_VD1_POSTBLEND		BIT(10)
++
++/* DI_NRWR_CTRL and DI_DIWR_CTRL */
++#define DI_WR_FMT_422			(0 << 22)
++#define DI_WR_FMT_NV12			(2 << 22)
++
+ #define DI_PRE_GL_STOP			0xc0000000
+ #define DI_PRE_GL_START			0x80200005
+ #define DI_POST_GL_STOP			0xc0000001
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di.h b/drivers/media/platform/amlogic/meson-di/meson-di.h
+index 096cfdb..9e484ae 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di.h
+@@ -25,8 +25,11 @@
+ #define MESON_DI_MAX_HEIGHT	1088
+ #define MESON_DI_MAX_STRIDE	8192
+ #define MESON_DI_LOCAL_BUFS	4
++#define MESON_DI_VD1_REGS	16
+ 
+ enum meson_di_soc {
++	MESON_DI_GXL,
++	MESON_DI_GXM,
+ 	MESON_DI_G12A,
+ 	MESON_DI_G12B,
+ 	MESON_DI_SM1,
+@@ -58,7 +61,9 @@ enum meson_di_canvas {
+ 
+ struct meson_di_data {
+ 	enum meson_di_soc soc;
++	bool gx;
+ 	bool v3;
++	unsigned long clkb_rate;
+ 	bool top_arb_rst;
+ 	bool linear;
+ 	bool axiwr_prot;
+@@ -67,6 +72,7 @@ struct meson_di_data {
+ struct meson_di_fmt {
+ 	u32 fourcc;
+ 	unsigned int num_planes;
++	bool packed;
+ };
+ 
+ struct meson_di_q {
+@@ -125,6 +131,10 @@ struct meson_di {
+ 	struct completion post_done;
+ 	struct work_struct work;
+ 	struct meson_di_ctx *cur_ctx;
++	/* GXL/GXM: VPP VD1 read MIF state while the post stage borrows it */
++	u32 vd1_save[MESON_DI_VD1_REGS];
++	u32 viu_misc_save;
++	bool vd1_borrowed;
+ };
+ 
+ struct meson_di_pre {
+@@ -141,6 +151,7 @@ struct meson_di_post {
+ 	dma_addr_t out_y;
+ 	dma_addr_t out_uv;
+ 	unsigned int out_stride;
++	bool out_packed;
+ 	const struct meson_di_local *prev;
+ 	const struct meson_di_local *cur;
+ 	const struct meson_di_local *next;
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

@@ -1,0 +1,100 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 4cf4563863c6db6129e5789af29820c9b07ad79e Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sun, 6 Dec 2026 18:17:11 +0100
+Subject: [PATCH] clk: meson: gxbb: add VPU CLKB clocks
+
+Model the VPU CLKB clock of GXBB, GXL and GXM: the VPU clock divided by
+HHI_VPU_CLKB_CNTL[7:0] and gated by bit 8. Unlike later SoCs there is
+no tmp mux, divider or gate in bits 24:16; they read back as zero.
+
+VPU CLKB clocks the video deinterlacer. The divider is kept out of rate
+propagation so a rate request on vpu_clkb never reaches the VPU clock,
+which is shared with the display pipeline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/meson/gxbb.c | 43 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/drivers/clk/meson/gxbb.c b/drivers/clk/meson/gxbb.c
+index 7a7b104..d6d9d5e 100644
+--- a/drivers/clk/meson/gxbb.c
++++ b/drivers/clk/meson/gxbb.c
+@@ -1871,6 +1871,45 @@ static struct clk_regmap gxbb_vapb = {
+ 	},
+ };
+ 
++/* VPU CLKB Clock */
++
++/*
++ * On GXBB/GXL/GXM HHI_VPU_CLKB_CNTL only has the CLKB divider (bits 7:0)
++ * and gate (bit 8), CLKB is the VPU clock divided down; the tmp mux, divider
++ * and gate of later SoCs (bits 24:16) do not exist. Keep the divider out of
++ * rate propagation so a rate request on vpu_clkb never changes the VPU clock,
++ * which is shared with the display pipeline.
++ */
++static struct clk_regmap gxbb_vpu_clkb_div = {
++	.data = &(struct clk_regmap_div_data){
++		.offset = HHI_VPU_CLKB_CNTL,
++		.shift = 0,
++		.width = 8,
++	},
++	.hw.init = &(struct clk_init_data){
++		.name = "vpu_clkb_div",
++		.ops = &clk_regmap_divider_ops,
++		.parent_hws = (const struct clk_hw *[]) { &gxbb_vpu.hw },
++		.num_parents = 1,
++	},
++};
++
++static struct clk_regmap gxbb_vpu_clkb = {
++	.data = &(struct clk_regmap_gate_data){
++		.offset = HHI_VPU_CLKB_CNTL,
++		.bit_idx = 8,
++	},
++	.hw.init = &(struct clk_init_data) {
++		.name = "vpu_clkb",
++		.ops = &clk_regmap_gate_ops,
++		.parent_hws = (const struct clk_hw *[]) {
++			&gxbb_vpu_clkb_div.hw
++		},
++		.num_parents = 1,
++		.flags = CLK_SET_RATE_PARENT,
++	},
++};
++
+ /* Video Clocks */
+ 
+ static struct clk_regmap gxbb_vid_pll_div = {
+@@ -3052,6 +3091,8 @@ static struct clk_hw *gxbb_hw_clks[] = {
+ 	[CLKID_HDMI_SEL]	    = &gxbb_hdmi_sel.hw,
+ 	[CLKID_HDMI_DIV]	    = &gxbb_hdmi_div.hw,
+ 	[CLKID_HDMI]		    = &gxbb_hdmi.hw,
++	[CLKID_VPU_CLKB_DIV]	    = &gxbb_vpu_clkb_div.hw,
++	[CLKID_VPU_CLKB]	    = &gxbb_vpu_clkb.hw,
+ };
+ 
+ static struct clk_hw *gxl_hw_clks[] = {
+@@ -3260,6 +3301,8 @@ static struct clk_hw *gxl_hw_clks[] = {
+ 	[CLKID_HDMI_DIV]	    = &gxbb_hdmi_div.hw,
+ 	[CLKID_HDMI]		    = &gxbb_hdmi.hw,
+ 	[CLKID_ACODEC]		    = &gxl_acodec.hw,
++	[CLKID_VPU_CLKB_DIV]	    = &gxbb_vpu_clkb_div.hw,
++	[CLKID_VPU_CLKB]	    = &gxbb_vpu_clkb.hw,
+ };
+ 
+ static const struct meson_clkc_data gxbb_clkc_data = {
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
