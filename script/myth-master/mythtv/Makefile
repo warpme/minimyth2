@@ -116,6 +116,7 @@ PATCHFILES += 0191-MythTV-MythVideoDRM-handle-recreated-buffer-pools.patch
 PATCHFILES += 0192-MythTV-use-V4L2-deinterlacer-for-direct-to-plane-ren.patch
 PATCHFILES += 0193-MythTV-use-the-refresh-rate-of-the-current-video-mod.patch
 PATCHFILES += 0194-MythTV-lock-frame-presentation-to-vsync.patch
+PATCHFILES += 0195-FFmpeg-deinterlace_v4l2m2m-hold-input-frames-until-t.patch
 endif
 # Mediamonitor patches
 PATCHFILES += 0200-Mediamonitor-Exclude-minimyth-from-mediamonitor-paths.patch
@@ -235,11 +236,12 @@ DEPENDS = \
 	perl/perl-XML-XPath \
 	system/lirc \
 	system/eudev \
+	qt/qt \
 	utils/v4l-utils \
+	vulkan/vulkan-headers \
 	X11/libvdpau \
 	X11/libva \
 	xorg/xorg \
-	qt/qt \
 
 DISTNAME_SHORT = $(GARNAME)-$(MYTHTV_GARVERSION_SHORT)
 

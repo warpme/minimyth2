@@ -1,0 +1,124 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 462ec48be031707c70a04db925e8b194d3d49d07 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 4 Dec 2026 15:24:02 +0000
+Subject: [PATCH] FFmpeg: deinterlace_v4l2m2m: hold input frames until the
+ driver returns them
+
+The filter only kept references to the current and the previous input
+frame. Deinterlacers using temporal references, such as the Allwinner
+DI300 (H616), keep earlier input buffers queued and read them when
+producing later output. The corresponding frames had already been
+released, so the decoder reused their buffers for new frames while the
+deinterlacer still used them as references. The output then mixed in
+fields from several frames in the future: ghosting, and frames jumping
+ahead in time and back (on a scrolling ticker: steps of ~13 fields
+forward and back every few frames).
+
+Keep a reference to each input frame in its OUTPUT buffer and release
+it only when the driver has returned (dequeued) the buffer, or when
+streaming is stopped. Log (verbose) the maximum number of input frames
+held by the driver.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../libavfilter/vf_deinterlace_v4l2m2m.c      | 47 +++++++++++++++++--
+ 1 file changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+index 2034a11..cecb91a 100644
+--- a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
++++ b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+@@ -68,6 +68,8 @@ typedef struct V4L2Buffer {
+     int num_planes;
+     V4L2PlaneInfo plane_info[VIDEO_MAX_PLANES];
+     AVDRMFrameDescriptor drm_frame;
++    /* OUTPUT queue: the input frame, held until the driver has returned the buffer */
++    AVFrame *frame;
+     V4L2Queue *q;
+ } V4L2Buffer;
+ 
+@@ -97,6 +99,9 @@ typedef struct DeintV4L2M2MContextShared {
+     /* set once the driver has returned its first deinterlaced frame */
+     int primed;
+ 
++    /* maximum number of input frames held by the driver at the same time */
++    int max_held;
++
+     atomic_uint refcount;
+ 
+     AVBufferRef *hw_frames_ctx;
+@@ -701,10 +706,29 @@ static int deint_v4l2m2m_enqueue(V4L2Queue *queue, const AVFrame* frame)
+ {
+     AVDRMFrameDescriptor *drm_desc = (AVDRMFrameDescriptor *)frame->data[0];
+     V4L2Buffer *buf;
+-    int i;
++    int i, ret;
+ 
+-    if (V4L2_TYPE_IS_OUTPUT(queue->format.type))
+-        while (deint_v4l2m2m_dequeue_buffer(queue, 0));
++    if (V4L2_TYPE_IS_OUTPUT(queue->format.type)) {
++        V4L2Buffer *done;
++        int held = 0;
++
++        /*
++         * Release input frames once the driver has returned their buffers.
++         * Deinterlacers using temporal references (e.g. Allwinner DI300) keep
++         * previous input buffers queued and read them for later output. Those
++         * frames must not be returned to the decoder before then, or the
++         * decoder overwrites them with newer frames while they are still in use.
++         */
++        while ((done = deint_v4l2m2m_dequeue_buffer(queue, 0)))
++            av_frame_free(&done->frame);
++
++        for (i = 0; i < queue->num_buffers; i++)
++            held += queue->buffers[i].enqueued;
++        if (held > queue->ctx->max_held) {
++            queue->ctx->max_held = held;
++            av_log(NULL, AV_LOG_VERBOSE, "driver holds up to %d input frame(s)\n", held);
++        }
++    }
+ 
+     buf = deint_v4l2m2m_find_free_buf(queue);
+     if (!buf)
+@@ -720,7 +744,17 @@ static int deint_v4l2m2m_enqueue(V4L2Queue *queue, const AVFrame* frame)
+         buf->buffer.bytesused = buf->plane_info[0].length;
+     }
+ 
+-    return deint_v4l2m2m_enqueue_buffer(buf);
++    if (V4L2_TYPE_IS_OUTPUT(queue->format.type)) {
++        av_frame_free(&buf->frame);
++        buf->frame = av_frame_clone(frame);
++        if (!buf->frame)
++            return AVERROR(ENOMEM);
++    }
++
++    ret = deint_v4l2m2m_enqueue_buffer(buf);
++    if (ret < 0)
++        av_frame_free(&buf->frame);
++    return ret;
+ }
+ 
+ static void deint_v4l2m2m_destroy_context(DeintV4L2M2MContextShared *ctx)
+@@ -745,6 +779,11 @@ static void deint_v4l2m2m_destroy_context(DeintV4L2M2MContextShared *ctx)
+                         close(capture->buffers[i].fd[j]);
+             }
+ 
++        /* all OUTPUT buffers have been returned by STREAMOFF */
++        if (output->buffers)
++            for (i = 0; i < output->num_buffers; i++)
++                av_frame_free(&output->buffers[i].frame);
++
+ 	if (ctx->cur_in_frame)
+ 		av_frame_free(&ctx->cur_in_frame);
+ 
+--
+
+MiniMyth2
+

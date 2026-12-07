@@ -5,9 +5,9 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 
 
-From 2467a2c0b1d43837576a8fb695e5a4a7ecd497dc Mon Sep 17 00:00:00 2001
+From 1c3bae2ccc3882d080239fd446d76e7a00813a81 Mon Sep 17 00:00:00 2001
 From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
-Date: Fri, 4 Dec 2026 13:27:45 +0000
+Date: Mon, 7 Dec 2026 13:04:56 +0000
 Subject: [PATCH] MythTV: lock frame presentation to vsync
 
 Frames are released for display at the A/V sync due time and the
@@ -44,13 +44,13 @@ are not affected. Set MYTHTV_NO_VSYNC_LOCK=1 to disable vsync locking.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- mythtv/libs/libmythtv/mythplayeravsync.cpp | 145 +++++++++++++++++++++
+ mythtv/libs/libmythtv/mythplayeravsync.cpp | 146 +++++++++++++++++++++
  mythtv/libs/libmythtv/mythplayeravsync.h   |  13 ++
  mythtv/libs/libmythtv/mythplayerui.cpp     |   8 +-
- 3 files changed, 164 insertions(+), 2 deletions(-)
+ 3 files changed, 165 insertions(+), 2 deletions(-)
 
 diff --git a/mythtv/libs/libmythtv/mythplayeravsync.cpp b/mythtv/libs/libmythtv/mythplayeravsync.cpp
-index be15891..dcc198f 100644
+index 623373b..ebec3b2 100644
 --- a/mythtv/libs/libmythtv/mythplayeravsync.cpp
 +++ b/mythtv/libs/libmythtv/mythplayeravsync.cpp
 @@ -1,3 +1,5 @@
@@ -69,10 +69,10 @@ index be15891..dcc198f 100644
      InitAVSync();
  }
  
-@@ -21,9 +26,149 @@ void MythPlayerAVSync::InitAVSync(void)
-     m_lastFix = 0.0;
-     m_avsyncAvg = 0;
+@@ -23,9 +28,149 @@ void MythPlayerAVSync::InitAVSync(void)
      m_shortFrameDeltas = 0us;
+     m_audioDiscStart = 0us;
+     m_audioDiscHold = 0ms;
 +    m_lastVsyncIndex = 0;
      LOG(VB_PLAYBACK | VB_TIMESTAMP, LOG_INFO, LOC + "Reset");
  }
@@ -219,8 +219,16 @@ index be15891..dcc198f 100644
  void MythPlayerAVSync::WaitForFrame(std::chrono::microseconds FrameDue)
  {
      auto unow = std::chrono::microseconds(m_avTimer.nsecsElapsed() / 1000);
+@@ -150,6 +295,7 @@ std::chrono::microseconds MythPlayerAVSync::AVSync(AudioPlayer *Audio, MythVideo
+             m_priorAudioTimecode = 0ms;     // skip one correction against stale audio
+             m_audioDiscStart = 0us;
+             m_numDroppedFrames = 0;
++            m_lastVsyncIndex = 0;           // re-select the target vsync
+         }
+ 
+         if (tcincr > 0ms || tcincr < -100ms)
 diff --git a/mythtv/libs/libmythtv/mythplayeravsync.h b/mythtv/libs/libmythtv/mythplayeravsync.h
-index c5e135d..efe08f9 100644
+index cf860e3..2d395ee 100644
 --- a/mythtv/libs/libmythtv/mythplayeravsync.h
 +++ b/mythtv/libs/libmythtv/mythplayeravsync.h
 @@ -39,6 +39,9 @@ class MythPlayerAVSync
@@ -233,10 +241,10 @@ index c5e135d..efe08f9 100644
  
    private:
      QElapsedTimer m_avTimer;
-@@ -53,6 +56,16 @@ class MythPlayerAVSync
-     float      m_lastFix            { 0.0F }; //last sync adjustment to prior frame]
-     std::chrono::microseconds m_refreshInterval   { 0us };
+@@ -55,6 +58,16 @@ class MythPlayerAVSync
      std::chrono::microseconds m_shortFrameDeltas  { 0us };
+     std::chrono::microseconds m_audioDiscStart    { 0us }; // when a large A/V offset was first seen
+     std::chrono::milliseconds m_audioDiscHold     { 0ms }; // how long to ignore it
 +
 +    // Presentation locked to the display refresh
 +    bool       m_vsyncLockAllowed   { true };
