@@ -1,8 +1,8 @@
 
 GARNAME      = mesa-git
 
-# 26.1.3 GA
-GARVERSION   = 6984e91b5fe1d1c204e54954a4282fcdc0c44b78
+# head @6.12.2026
+GARVERSION   = ce503fb252f52b5b0bf2e935aae56163c007db0a
 # 26.0.8 GA
 # GARVERSION   = 60e95b787857afbc9a00b693b91c0d9c8923a430
 # 25.3.6 GA
@@ -11,6 +11,7 @@ GARVERSION   = 6984e91b5fe1d1c204e54954a4282fcdc0c44b78
 
 MASTER_SITES = https://gitlab.freedesktop.org/mesa/mesa/-/archive/$(GARVERSION)/
 DISTFILES    = mesa-$(DISTNAME).tar.bz2
+PATCHFILES   = 0001-pvr-honour-explicit-DRM-modifier-plane-offset-on-image-import.patch
 WORKSRC      = $(WORKDIR)/mesa-$(GARVERSION)
 CATEGORIES   = $(CATEGORY)
 
@@ -80,16 +81,18 @@ BUILD_SCRIPTS      = meson
 INSTALL_SCRIPTS    = meson
 
 MESON_CONFIGURE_ARGS_BUILD = \
-	-D glvnd=disabled \
-	-D gallium-drivers=iris \
-	-D platforms= \
-	-D glx=disabled \
-	-D vulkan-drivers= \
-	-D install-mesa-clc=true \
-	-D tools=panfrost \
-	-D precomp-compiler=enabled \
-	-D install-precomp-compiler=true \
-	-D shared-llvm=disabled \
+	-Dglvnd=disabled \
+	-Dgallium-drivers=iris \
+	-Dplatforms= \
+	-Dglx=disabled \
+	-Dvulkan-drivers=imagination \
+	-Dinstall-mesa-clc=true \
+	-Dtools=panfrost \
+	-Dprecomp-compiler=enabled \
+	-Dinstall-precomp-compiler=true \
+	-Dshared-llvm=disabled \
+	-Dgallium-rusticl=false \
+	-Dpanfrost-rust=false \
 
 MESON_CONFIGURE_ARGS = \
 	--buildtype=release \
@@ -111,6 +114,8 @@ MESON_CONFIGURE_ARGS = \
 	-D microsoft-clc=disabled \
 	-D llvm=enabled \
 	-D mesa-clc=system \
+	-D gallium-rusticl=disabled \
+	-D panfrost-rust=false \
 
 include ../../gar.mk
 
@@ -125,10 +130,11 @@ MESON_CONFIGURE_ARGS += \
 else
 ifeq ($(GARCH),armv8)
 MESON_CONFIGURE_ARGS += \
-	-D gallium-drivers=lima,panfrost,vc4,v3d,freedreno \
+	-D gallium-drivers=lima,panfrost,vc4,v3d,freedreno,zink \
 	-D gallium-va=disabled \
-	-D vulkan-drivers= \
+	-D vulkan-drivers=imagination \
 	-D precomp-compiler=system \
+	-D gallium-rusticl=false \
 
 else
 MESON_CONFIGURE_ARGS += \
