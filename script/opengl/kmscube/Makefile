@@ -1,7 +1,7 @@
 
 GARNAME       = kmscube
-# v26.09.2023
-GARVERSION    = 96d63eb59e34c647cda1cbb489265f8c536ae055
+# git@25.10.2025
+GARVERSION    = f60e50e887d3c49e91ac9b06d8199b36152632fa
 CATEGORIES    = $(CATEGORY)
 MASTER_SITES  = https://gitlab.freedesktop.org/mesa/kmscube/-/archive/$(GARVERSION)/
 DISTFILES     = kmscube-$(GARVERSION).tar.bz2
