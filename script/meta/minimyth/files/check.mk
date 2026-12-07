@@ -208,8 +208,7 @@ mm-all:
 		   [ ! "$${software}" = "visualboyadvance" ] &&  \
 		   [ ! "$${software}" = "ipxe"           ] && \
 		   [ ! "$${software}" = "bootloader"     ] && \
-		   [ ! "$${software}" = "glmark2"        ] && \
-		   [ ! "$${software}" = "kmscube"        ] && \
+		   [ ! "$${software}" = "gfxtools"       ] && \
 		   [ ! "$${software}" = "kmsvnc"         ] && \
 		   [ ! "$${software}" = "mesa-demos"     ] && \
 		   [ ! "$${software}" = "ffmpeg-drm"     ] && \

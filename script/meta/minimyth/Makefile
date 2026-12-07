@@ -213,6 +213,10 @@ DEPENDS = \
 	$(if $(filter libgpiod,$(mm_SOFTWARE)), \
 		system/libgpiod \
 		python3/python-libgpiod) \
+	$(if $(filter gfxtools,$(mm_SOFTWARE)), \
+		opengl/kmscube \
+		opengl/glmark2 \
+		vulkan/vkmark) \
 	$(if $(filter xscreensaver,$(mm_SOFTWARE)),X11/xscreensaver) \
 	$(if $(filter monitorix,$(mm_SOFTWARE)),utils/monitorix) \
 	$(if $(filter termbin,$(mm_SOFTWARE)),utils/termbin) \

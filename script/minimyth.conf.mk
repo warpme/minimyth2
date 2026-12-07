@@ -74,6 +74,7 @@ mm_SOFTWARE               ?= \
 #                             ffmpeg70 \
 #                             ffmpeg71 \
 #                             amlogic-openucode \
+#                             gfxtools \
 
 # Indicates bootloader board type. Valid values are:
 # 'board-rpi2'
