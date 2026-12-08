@@ -47,8 +47,21 @@
 # for widewine
 # export QTWEBENGINE_CHROMIUM_FLAGS=--widevine-path="/some path/libwidevinecdm.so"
 
-
-
+# hardware v4l2_m2m deinterlace support
+# options to turn-off extra functions added to get really smooth playback with 2x frame-rate on some
+# weak hardware e.g. h616
+# 1. wyłącza sprzętowy deinterlacing (powrót do shaderów GLSL); =/dev/videoN wymusza urządzenie
+# export MYTHTV_V4L2_DEINT_DEVICE=none|/dev/videoN
+# 2. bez blokady vsync (zachowanie oryginalnego MythTV)
+# export MYTHTV_NO_VSYNC_LOCK
+# 3. czas z powrotu swapa zamiast z vblank DRM
+# export MYTHTV_NO_DRM_VBLANK
+# 4. siatka vsync przestawiana przy każdym swapie poza siatką (stan przed 0199)
+# export MYTHTV_NO_VSYNC_OUTLIER
+# 5. korekta fazy liczona z surowego odchylenia (stan przed 0202)
+# export MYTHTV_NO_VSYNC_FILTER
+# 6. bez kompensacji regulatora A/V (stan przed 0203)
+# export MYTHTV_NO_VSYNC_AVCOMP
 
 
 
