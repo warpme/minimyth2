@@ -208,7 +208,7 @@ Amlogic t7       | Khadas VIM4                                  | amvdec/v4l2_re
 Amlogic s7       | Tanix TX5                                    | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, AV1               | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
 Broadcom 2837    | Rpi3-b                                       | rpi_dec/v4l2_m2m                      | H.264                                      | X11, EGLFS, Wayland   | EGL_DMABUF, Direct-to-plane    | EGL_DMABUF, Direct-to-plane    |
 Broadcom 2711    | Rpi4-b                                       | rpi_dec/v4l2_m2m, rpivid/v4l2_request | H.264, HEVC                                | X11, EGLFS, Wayland   | EGL_DMABUF, Direct-to-plane    | EGL_DMABUF, Direct-to-plane    |
-Broadcom 2712    | Rpi5-b                                       | rpivid/v4l2_request                   | HEVC                                       | X11, EGLFS(12),Wayland| EGL_DMABUF, Direct-to-plane    | EGL_DMABUF, Direct-to-plane    |
+Broadcom 2712    | Rpi5-b                                       | rpivid/v4l2_request                   | HEVC                                       | X11, EGLFS, Wayland   | EGL_DMABUF, Direct-to-plane    | EGL_DMABUF, Direct-to-plane    |
 Intel i5         | i5 NUC                                       | VAAPI                                 | MPEG2, H.264, VC1                          | X11, EGLFS, Wayland   | EGL_DMABUF (3)                 | EGL_DMABUF (3)                 |
 Intel Z8500      | Beelink BT4                                  | VAAPI                                 | MPEG2, H.264, VC1, HVEC, VP8               | X11, EGLFS (4)        | EGL_DMABUF (3)                 | EGL_DMABUF (3)                 |
 Intel N3450      | Beelink MII-V                                | VAAPI                                 | MPEG2, H.264, VC1, HVEC, VP8, VP9          | X11, EGLFS, Wayland   | EGL_DMABUF (3)                 | EGL_DMABUF (3)                 |
@@ -221,15 +221,9 @@ Intel D2550      | ION2                                         | VDPAU,VAAPI   
 - (4) - mythfrontend segfaults in Wayland on this HW
 - (5) - EGLFS and Wayland not working on this HW as legacy Nvidia drivers are not providing EGL nor DRM
 - (6) - hw.video decode with rendering to DRM planes has very dark picture on this HW
-- (8) - vp9 is not yet supported on this SoC (no rkvdec2 vp9 support yet)
 - (9) - hw.video decode with rendering to DRM planes has no OSD (probably Z-order issue)
 - (10) - rendering to DRM Planes gives not visible OSD
-- (11) - mesa nouveau as of 22.2.0 has issue with VAAPI decode on Nvidia ION1/ION2
-- (12) - as of 6.8-rc6 kernel EGLFS in DMABuf mode not works correctly
-- (13) - rkvdec2 is currently in development for this soc
-- (14) - due bug in meson-drm, currently only EGLFS works ok
 - (15) - playback is with black screen; OSD works ok
-- (16) - playback plays but only with green colour
 - (18) - video rednering shows ghost of GUI
 
 ### Video Decoding Test results
