@@ -987,6 +987,14 @@ install-tmon: build-tmon
 	@$(CONFIGURE_ENV) $(MAKE) $(BUILD_ARGS) -C $(WORKSRC)/tools/thermal/tmon install INSTALL_ROOT=$(DESTDIR)
 	@$(MAKECOOKIE)
 
+build-perf:
+	@$(CONFIGURE_ENV) $(MAKE) $(BUILD_ARGS) -C $(WORKSRC)/tools/perf NO_JEVENTS=1 NO_LIBTRACEEVENT=1 NO_DEMANGLE=1
+	@$(MAKECOOKIE)
+
+install-perf: build-perf
+	@$(CONFIGURE_ENV) $(MAKE) $(BUILD_ARGS) -C $(WORKSRC)/tools/perf NO_JEVENTS=1 NO_LIBTRACEEVENT=1 NO_DEMANGLE=1 install INSTALL_ROOT=$(DESTDIR)
+	@$(MAKECOOKIE)
+
 pre-install:
 	@rm -f  $(DESTDIR)$(LINUX_DIR)/Image
 	@rm -f  $(DESTDIR)$(LINUX_DIR)/zImage
