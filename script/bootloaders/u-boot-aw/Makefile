@@ -118,9 +118,13 @@ PATCHFILES  += 0161-dts-zero2w-improvements.patch
 PATCHFILES  += 0163-add-x96-q-ddr3-v5.1-defconfig.patch
 PATCHFILES  += 0164-add-tx1-v1.2-defconfig.patch
 PATCHFILES  += 0165-transpeed-8k618-t-improvements.patch
+# a523 patches
 PATCHFILES  += 0166-a527-cubie-a5e-enable-netbooting.patch
-PATCHFILES  += 0167-t527-orangepi-4a-enable-netbooting.patch
-PATCHFILES  += 0168-h728-x96qpro_plus-enable-netbooting.patch
+PATCHFILES  += 0170-net-phy-add-Maxio-MAE0621A-PHY-driver.patch
+PATCHFILES  += 0171-arm-dts-sun55i-t527-orangepi-4a-enable-the-25MHz-RGM.patch
+PATCHFILES  += 0172-configs-orangepi_4a-enable-GMAC1-Ethernet-and-networ.patch
+PATCHFILES  += 0173-arm-dts-sun55i-h728-x96qpro-add-GMAC1-Ethernet.patch
+PATCHFILES  += 0174-configs-x96q_pro_plus-enable-GMAC1-Ethernet-and-netw.patch
 
 WORKSRC      = $(WORKDIR)/u-boot-$(GARVERSION)
 LICENSE      = GPL2

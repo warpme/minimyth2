@@ -1,0 +1,66 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Mon, 7 Dec 2026 20:30:00 +0100
+Subject: [PATCH] arm: dts: sun55i-t527-orangepi-4a: enable the 25MHz RGMII PHY
+ clock
+
+The RGMII PHY on OrangePi 4A has no crystal. Its 25 MHz reference clock
+is provided by the SoC EMAC1 25M clock through the PJ10 fanout pin.
+Without this clock the PHY does not respond on the MDIO bus.
+
+Add a U-Boot specific dtsi which muxes PJ10 to the gmac1 function and
+adds CLK_EMAC1_25M to the gmac1 clocks. The sunxi DWMAC driver enables
+every listed clock at probe time, before the MDIO bus and the PHY reset
+are used.
+---
+ .../dts/sun55i-t527-orangepi-4a-u-boot.dtsi   | 30 +++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+ create mode 100644 arch/arm/dts/sun55i-t527-orangepi-4a-u-boot.dtsi
+
+diff --git a/arch/arm/dts/sun55i-t527-orangepi-4a-u-boot.dtsi b/arch/arm/dts/sun55i-t527-orangepi-4a-u-boot.dtsi
+new file mode 100644
+index 0000000..7099986
+--- /dev/null
++++ b/arch/arm/dts/sun55i-t527-orangepi-4a-u-boot.dtsi
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++/*
++ * U-Boot additions for OrangePi 4A
++ *
++ * The RGMII PHY (Motorcomm YT8531) has no crystal: its 25 MHz reference
++ * clock comes from the SoC EMAC1 25M clock, routed to the PJ10 fanout pin.
++ * Without it the PHY is dead on MDIO, so enable the clock and mux the pin.
++ * The sunxi DWMAC driver enables every clock listed in "clocks" at probe
++ * time, before the MDIO bus and the PHY (reset) are touched.
++ */
++
++#include "sunxi-u-boot.dtsi"
++
++&pio {
++	rgmii1_25m_pin: rgmii1-25m-pin {
++		pins = "PJ10";
++		allwinner,pinmux = <5>;
++		function = "gmac1";
++		drive-strength = <40>;
++		bias-disable;
++	};
++};
++
++&gmac1 {
++	clocks = <&ccu CLK_BUS_EMAC1>, <&ccu CLK_MBUS_EMAC1>,
++		 <&ccu CLK_EMAC1_25M>;
++	clock-names = "stmmaceth", "mbus", "emac25m";
++	pinctrl-names = "default";
++	pinctrl-0 = <&rgmii1_pins>, <&rgmii1_25m_pin>;
++};
+--
+
+MiniMyth2
+

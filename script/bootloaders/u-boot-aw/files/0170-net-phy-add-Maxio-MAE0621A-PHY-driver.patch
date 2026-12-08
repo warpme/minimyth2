@@ -1,0 +1,182 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Mon, 7 Dec 2026 20:30:00 +0100
+Subject: [PATCH] net: phy: add Maxio MAE0621A PHY driver
+
+Add a driver for the Maxio MAE0621A Gigabit Ethernet PHY, in both its
+-Q2C (ID 0x7b744411) and -Q3C (ID 0x7b744412) variants, based on the
+Linux driver.
+
+The PHY is IEEE 802.3 compliant, so generic PHY operation is sufficient
+for normal use. The driver optionally switches the CLKOUT pin to 125 MHz
+when the "maxio,clk-out-frequency-hz" property is present in the PHY
+node, using the same binding as Linux.
+
+Having a dedicated driver also keeps this PHY away from genphy_config().
+
+The PHY 25 MHz reference clock may be fed from a SoC clock fanout pin.
+In that case the clock is expected to be enabled by the MAC driver
+before the MDIO bus is accessed.
+---
+ drivers/net/phy/Kconfig  |   7 +++
+ drivers/net/phy/Makefile |   1 +
+ drivers/net/phy/maxio.c  | 109 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 117 insertions(+)
+ create mode 100644 drivers/net/phy/maxio.c
+
+diff --git a/drivers/net/phy/Kconfig b/drivers/net/phy/Kconfig
+index ee43852..92f855d 100644
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -232,6 +232,13 @@ config PHY_MICREL_KSZ8XXX
+ 
+ endif # PHY_MICREL
+ 
++config PHY_MAXIO
++	bool "Maxio Ethernet PHYs"
++	help
++	  Enables support for Maxio Ethernet PHYs.
++	  Currently supports the MAE0621A-Q2C and MAE0621A-Q3C Gigabit
++	  Ethernet PHYs.
++
+ config PHY_MOTORCOMM
+ 	bool "Motorcomm PHYs"
+ 	help
+diff --git a/drivers/net/phy/Makefile b/drivers/net/phy/Makefile
+index 83520de..8291eb9 100644
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -26,6 +26,7 @@ obj-y += airoha/
+ obj-$(CONFIG_PHY_MICREL_KSZ8XXX) += micrel_ksz8xxx.o
+ obj-$(CONFIG_PHY_MICREL_KSZ90X1) += micrel_ksz90x1.o
+ obj-$(CONFIG_PHY_MESON_GXL) += meson-gxl.o
++obj-$(CONFIG_PHY_MAXIO) += maxio.o
+ obj-$(CONFIG_PHY_MOTORCOMM) += motorcomm.o
+ obj-$(CONFIG_PHY_NATSEMI) += natsemi.o
+ obj-$(CONFIG_PHY_NXP_C45_TJA11XX) += nxp-c45-tja11xx.o
+diff --git a/drivers/net/phy/maxio.c b/drivers/net/phy/maxio.c
+new file mode 100644
+index 0000000..2a178ba
+--- /dev/null
++++ b/drivers/net/phy/maxio.c
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Driver for Maxio MAE0621A Gigabit Ethernet PHYs
++ *
++ * Based on the Linux driver by Liu Changjie and Andre Przywara.
++ *
++ * The PHY is IEEE 802.3 compliant, so the generic PHY code is enough for
++ * normal operation. This driver exists to:
++ *  - keep the PHY away from genphy_config() (which may carry board/vendor
++ *    specific hacks),
++ *  - optionally switch the CLKOUT pin to 125 MHz when the DT asks for it
++ *    via "maxio,clk-out-frequency-hz" (same binding as in Linux).
++ *
++ * The 25 MHz reference clock of the PHY may come from a SoC fanout pin
++ * (e.g. Allwinner A523 EMAC 25M). In U-Boot that clock is enabled by the
++ * MAC driver before the MDIO bus and the PHY get probed.
++ */
++
++#include <dm.h>
++#include <phy.h>
++#include <linux/bitops.h>
++
++#define MAXIO_MAE0621A_Q2C_PHY_ID	0x7b744411
++#define MAXIO_MAE0621A_Q3C_PHY_ID	0x7b744412
++
++#define MAXIO_PAGE_SELECT		0x1f
++#define MAXIO_MAE0621A_PHYCR2_PAGE	0xa43
++#define MAXIO_MAE0621A_PHYCR2		0x19
++#define MAXIO_MAE0621A_CLKOUT_125M	BIT(11)
++#define MAXIO_MAE0621A_CLKOUT_ENABLE	BIT(0)
++
++static int maxio_mae0621a_clkout(struct phy_device *phydev)
++{
++	u16 mask = MAXIO_MAE0621A_CLKOUT_ENABLE | MAXIO_MAE0621A_CLKOUT_125M;
++	int oldpage, val, ret = 0;
++	u32 freq;
++
++	if (!ofnode_valid(phydev->node))
++		return 0;
++
++	if (ofnode_read_u32(phydev->node, "maxio,clk-out-frequency-hz", &freq))
++		return 0;	/* optional property */
++
++	if (freq != 125000000) {
++		printf("%s: invalid CLKOUT frequency %u\n", phydev->drv->name,
++		       freq);
++		return -EINVAL;
++	}
++
++	oldpage = phy_read(phydev, MDIO_DEVAD_NONE, MAXIO_PAGE_SELECT);
++	if (oldpage < 0)
++		return oldpage;
++
++	ret = phy_write(phydev, MDIO_DEVAD_NONE, MAXIO_PAGE_SELECT,
++			MAXIO_MAE0621A_PHYCR2_PAGE);
++	if (ret)
++		goto restore;
++
++	val = phy_read(phydev, MDIO_DEVAD_NONE, MAXIO_MAE0621A_PHYCR2);
++	if (val < 0) {
++		ret = val;
++		goto restore;
++	}
++
++	if ((val & mask) != mask) {
++		ret = phy_write(phydev, MDIO_DEVAD_NONE, MAXIO_MAE0621A_PHYCR2,
++				val | mask);
++		if (ret)
++			goto restore;
++
++		phy_write(phydev, MDIO_DEVAD_NONE, MAXIO_PAGE_SELECT, oldpage);
++		return phy_reset(phydev);
++	}
++
++restore:
++	phy_write(phydev, MDIO_DEVAD_NONE, MAXIO_PAGE_SELECT, oldpage);
++	return ret;
++}
++
++static int maxio_mae0621a_config(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = maxio_mae0621a_clkout(phydev);
++	if (ret)
++		return ret;
++
++	return genphy_config_aneg(phydev);
++}
++
++U_BOOT_PHY_DRIVER(maxio_mae0621a_q2c) = {
++	.name		= "Maxio MAE0621A-Q2C",
++	.uid		= MAXIO_MAE0621A_Q2C_PHY_ID,
++	.mask		= 0xffffffff,
++	.features	= PHY_GBIT_FEATURES,
++	.config		= &maxio_mae0621a_config,
++	.startup	= &genphy_startup,
++	.shutdown	= &genphy_shutdown,
++};
++
++U_BOOT_PHY_DRIVER(maxio_mae0621a_q3c) = {
++	.name		= "Maxio MAE0621A-Q3C",
++	.uid		= MAXIO_MAE0621A_Q3C_PHY_ID,
++	.mask		= 0xffffffff,
++	.features	= PHY_GBIT_FEATURES,
++	.config		= &maxio_mae0621a_config,
++	.startup	= &genphy_startup,
++	.shutdown	= &genphy_shutdown,
++};
+--
+
+MiniMyth2
+
