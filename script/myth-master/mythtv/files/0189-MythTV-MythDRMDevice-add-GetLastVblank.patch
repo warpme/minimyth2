@@ -1,0 +1,89 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 8a44f118facb24d93037e9c423021fe849f7dfa8 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Tue, 8 Dec 2026 14:02:23 +0000
+Subject: [PATCH] MythTV: MythDRMDevice: add GetLastVblank()
+
+Return the time (CLOCK_MONOTONIC) and the number of the most recent
+vblank of the device's CRTC, using drmWaitVBlank() with a relative
+sequence of 0, which does not block. The timestamp is taken by the
+kernel in the vblank interrupt and is a far more precise vsync
+reference than the time a buffer swap returns.
+---
+ .../libmythui/platforms/mythdrmdevice.cpp     | 29 +++++++++++++++++++
+ .../libs/libmythui/platforms/mythdrmdevice.h  |  2 ++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/mythtv/libs/libmythui/platforms/mythdrmdevice.cpp b/mythtv/libs/libmythui/platforms/mythdrmdevice.cpp
+index 6e014a0..c4db6a2 100644
+--- a/mythtv/libs/libmythui/platforms/mythdrmdevice.cpp
++++ b/mythtv/libs/libmythui/platforms/mythdrmdevice.cpp
+@@ -902,6 +902,35 @@ DRMCrtc MythDRMDevice::GetCrtc() const
+     return m_crtc;
+ }
+ 
++/*! \brief Get the time (CLOCK_MONOTONIC) and the number of the most recent vblank of our CRTC.
++ *
++ * This does not wait for a vblank. The timestamp is taken by the kernel in the
++ * vblank interrupt (corrected for interrupt latency by drivers that support it),
++ * which makes it a far more precise vsync reference than the time a buffer swap
++ * returns.
++*/
++bool MythDRMDevice::GetLastVblank(std::chrono::microseconds& Time, uint32_t& Sequence) const
++{
++    if ((m_fd < 0) || !m_crtc || (m_crtc->m_index < 0))
++        return false;
++
++    auto type = static_cast<unsigned int>(DRM_VBLANK_RELATIVE);
++    if (m_crtc->m_index == 1)
++        type |= DRM_VBLANK_SECONDARY;
++    else if (m_crtc->m_index > 1)
++        type |= (static_cast<unsigned int>(m_crtc->m_index) << DRM_VBLANK_HIGH_CRTC_SHIFT) & DRM_VBLANK_HIGH_CRTC_MASK;
++
++    drmVBlank vblank {};
++    vblank.request.type = static_cast<drmVBlankSeqType>(type);
++    vblank.request.sequence = 0;
++    if (drmWaitVBlank(m_fd, &vblank) != 0)
++        return false;
++
++    Time = std::chrono::seconds(vblank.reply.tval_sec) + std::chrono::microseconds(vblank.reply.tval_usec);
++    Sequence = vblank.reply.sequence;
++    return true;
++}
++
+ DRMConn MythDRMDevice::GetConnector() const
+ {
+     return m_connector;
+diff --git a/mythtv/libs/libmythui/platforms/mythdrmdevice.h b/mythtv/libs/libmythui/platforms/mythdrmdevice.h
+index 00c7c47..bc32244 100644
+--- a/mythtv/libs/libmythui/platforms/mythdrmdevice.h
++++ b/mythtv/libs/libmythui/platforms/mythdrmdevice.h
+@@ -14,6 +14,7 @@
+ #include "libmythui/platforms/drm/mythdrmplane.h"
+ 
+ // Std
++#include <chrono>
+ #include <memory>
+ 
+ using MythDRMPtr  = std::shared_ptr<class MythDRMDevice>;
+@@ -43,6 +44,7 @@ class MUI_PUBLIC MythDRMDevice
+     const DRMModes& GetModes() const;
+     bool     CanSwitchModes () const;
+     bool     SwitchMode     (int ModeIndex, QScreen *qScreen);
++    bool     GetLastVblank  (std::chrono::microseconds& Time, uint32_t& Sequence) const;
+ 
+ #if CONFIG_QTPRIVATEHEADERS
+     static inline bool    s_mythDRMVideo     = qEnvironmentVariableIsSet("MYTHTV_DRM_VIDEO");
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

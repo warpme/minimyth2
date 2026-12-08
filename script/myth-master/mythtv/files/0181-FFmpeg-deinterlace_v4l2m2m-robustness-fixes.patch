@@ -1,0 +1,448 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 5234edd599e126d9497012f8d8c79fdf4f059262 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Tue, 8 Dec 2026 14:02:23 +0000
+Subject: [PATCH] FFmpeg: deinterlace_v4l2m2m: robustness fixes
+
+- Keep one exported dmabuf fd per plane and close all of them; only the
+  first one was closed, leaking an fd per buffer for multi-planar
+  formats. Guard uninit against a context that was never initialised.
+- Validate the layout and modifier of the input DRM PRIME frames and
+  accept the formats the drivers support (NV12, P010, Allwinner tiled)
+  instead of silently passing frames the hardware cannot read.
+- Tolerate drivers that need several input frames before they return
+  the first output (priming): EAGAIN is not an error while the queue is
+  filling, with a 50ms timeout per frame and 500ms in total.
+- Log every failure while setting up the queues (formats, buffer
+  allocation, STREAMON) and when queueing or dequeueing frames; these
+  paths returned an error without a message, and ffmpeg only reported
+  "Filtergraph returned EOF". set_format() returned the raw ioctl result
+  (-1) instead of an AVERROR.
+---
+ .../libavfilter/vf_deinterlace_v4l2m2m.c      | 252 ++++++++++++------
+ 1 file changed, 174 insertions(+), 78 deletions(-)
+
+diff --git a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+index 6f9f63f..e4d1cad 100644
+--- a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
++++ b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+@@ -62,7 +62,7 @@ typedef struct V4L2PlaneInfo {
+ typedef struct V4L2Buffer {
+     int enqueued;
+     int reenqueue;
+-    int fd;
++    int fd[VIDEO_MAX_PLANES];
+     struct v4l2_buffer buffer;
+     struct v4l2_plane planes[VIDEO_MAX_PLANES];
+     int num_planes;
+@@ -87,8 +87,12 @@ typedef struct DeintV4L2M2MContextShared {
+     int orig_height;
+     int in_objects;
+     uint64_t drm_in_format;
++    uint64_t drm_in_modifier;
+     uint64_t drm_out_format;
+ 
++    /* set once the driver has returned its first deinterlaced frame */
++    int primed;
++
+     atomic_uint refcount;
+ 
+     AVBufferRef *hw_frames_ctx;
+@@ -112,6 +116,11 @@ typedef struct DeintV4L2M2MContext {
+     DeintV4L2M2MContextShared *shared;
+ } DeintV4L2M2MContext;
+ 
++/* Wait for the first output of an input frame once the driver is primed */
++#define DEINT_V4L2M2M_TIMEOUT_MS        500
++/* Wait while the driver may still be filling its reference pipeline */
++#define DEINT_V4L2M2M_PRIME_TIMEOUT_MS  50
++
+ static inline uint32_t v4l2_pix_fmt_from_drm_format(uint64_t drm_format)
+ {
+     switch(drm_format) {
+@@ -135,6 +144,10 @@ static inline uint32_t v4l2_pix_fmt_from_drm_format(uint64_t drm_format)
+         return V4L2_PIX_FMT_NV21;
+     case DRM_FORMAT_NV61:
+         return V4L2_PIX_FMT_NV61;
++#if defined(V4L2_PIX_FMT_P010) && defined(DRM_FORMAT_P010)
++    case DRM_FORMAT_P010:
++        return V4L2_PIX_FMT_P010;
++#endif
+     default:
+         av_log(NULL, AV_LOG_WARNING, "%s unknown drm format %s using default v4l2_pix_fmt %s\n",
+ 	       __func__ , av_fourcc2str(drm_format), av_fourcc2str(V4L2_PIX_FMT_NV12));
+@@ -161,6 +174,10 @@ static inline uint64_t drm_format_from_v4l2_pix_fmt(uint32_t v4l2_pix_fmt)
+         return DRM_FORMAT_NV21;
+     case V4L2_PIX_FMT_NV61:
+         return DRM_FORMAT_NV61;
++#if defined(V4L2_PIX_FMT_P010) && defined(DRM_FORMAT_P010)
++    case V4L2_PIX_FMT_P010:
++        return DRM_FORMAT_P010;
++#endif
+ #if defined(V4L2_PIX_FMT_SUNXI_TILED_NV12) && defined(DRM_FORMAT_MOD_ALLWINNER_TILED)
+     case V4L2_PIX_FMT_SUNXI_TILED_NV12:
+         return DRM_FORMAT_MOD_ALLWINNER_TILED;
+@@ -182,6 +199,24 @@ static inline uint64_t drm_format_modifier(uint64_t drm_format)
+ 
+ }
+ 
++/*
++ * Translate the format/modifier pair of an input DRM PRIME frame into the
++ * internal 'drm format' used by this filter. Only linear buffers are supported,
++ * with the exception of the Allwinner tiled NV12 layout (where supported by the
++ * kernel headers), which is mapped onto V4L2_PIX_FMT_SUNXI_TILED_NV12.
++ * Returns 0 for unsupported layouts.
++ */
++static uint64_t deint_v4l2m2m_input_format(uint64_t drm_format, uint64_t modifier)
++{
++    if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)
++        return drm_format;
++#if defined(V4L2_PIX_FMT_SUNXI_TILED_NV12) && defined(DRM_FORMAT_MOD_ALLWINNER_TILED)
++    if (modifier == DRM_FORMAT_MOD_ALLWINNER_TILED && drm_format == DRM_FORMAT_NV12)
++        return DRM_FORMAT_MOD_ALLWINNER_TILED;
++#endif
++    return 0;
++}
++
+ static int deint_v4l2m2m_prepare_context(DeintV4L2M2MContextShared *ctx)
+ {
+     struct v4l2_capability cap;
+@@ -421,7 +456,7 @@ static int v4l2_buffer_export_drm(V4L2Buffer* avbuf, uint64_t drm_format)
+         if (ret < 0)
+             return AVERROR(errno);
+ 
+-        avbuf->fd = expbuf.fd;
++        avbuf->fd[i] = expbuf.fd;
+ 
+         if (V4L2_TYPE_IS_MULTIPLANAR(avbuf->buffer.type)) {
+             /* drm frame */
+@@ -476,7 +511,8 @@ static int deint_v4l2m2m_allocate_buffers(V4L2Queue *queue)
+         V4L2Buffer *buf = &queue->buffers[i];
+ 
+         buf->enqueued = 0;
+-        buf->fd = -1;
++        for (j = 0; j < VIDEO_MAX_PLANES; j++)
++            buf->fd[j] = -1;
+         buf->q = queue;
+ 
+         buf->buffer.type = fmt->type;
+@@ -527,8 +563,9 @@ static int deint_v4l2m2m_allocate_buffers(V4L2Queue *queue)
+ 
+ fail:
+     for (i = 0; i < queue->num_buffers; i++)
+-        if (queue->buffers[i].fd >= 0)
+-            close(queue->buffers[i].fd);
++        for (j = 0; j < VIDEO_MAX_PLANES; j++)
++            if (queue->buffers[i].fd[j] >= 0)
++                close(queue->buffers[i].fd[j]);
+     av_free(queue->buffers);
+     queue->buffers = NULL;
+ 
+@@ -675,8 +712,9 @@ static void deint_v4l2m2m_destroy_context(DeintV4L2M2MContextShared *ctx)
+         if (capture->buffers)
+             for (i = 0; i < capture->num_buffers; i++) {
+                 capture->buffers[i].q = NULL;
+-                if (capture->buffers[i].fd >= 0)
+-                    close(capture->buffers[i].fd);
++                for (int j = 0; j < VIDEO_MAX_PLANES; j++)
++                    if (capture->buffers[i].fd[j] >= 0)
++                        close(capture->buffers[i].fd[j]);
+             }
+ 
+ 	if (ctx->cur_in_frame)
+@@ -750,10 +788,8 @@ static int deint_v4l2m2m_dequeue_frame(V4L2Queue *queue, AVFrame* frame, int tim
+     V4L2Buffer* avbuf;
+ 
+     avbuf = deint_v4l2m2m_dequeue_buffer(queue, timeout);
+-    if (!avbuf) {
+-        av_log(NULL, AV_LOG_ERROR, "dequeueing failed\n");
+-        return AVERROR(EINVAL);
+-    }
++    if (!avbuf)
++        return AVERROR(EAGAIN);
+ 
+     frame->buf[0] = av_buffer_create((uint8_t *) &avbuf->drm_frame,
+                             sizeof(avbuf->drm_frame), v4l2_free_buffer,
+@@ -782,78 +818,90 @@ static int deint_v4l2m2m_dequeue(AVFilterContext *avctx, AVFrame *input_frame)
+     DeintV4L2M2MContext *priv      = avctx->priv;
+     DeintV4L2M2MContextShared *ctx = priv->shared;
+     AVFilterLink *outlink          = avctx->outputs[0];
+-    AVFrame *output_frame_1, *output_frame_2;
+-    int64_t first_pts = AV_NOPTS_VALUE;
+-    int err;
++    AVFrame *out[2]                = { NULL, NULL };
++    int64_t pts[2]                 = { AV_NOPTS_VALUE, AV_NOPTS_VALUE };
++    int nb_out = 0, err = 0, i;
+ 
+     av_log(priv, AV_LOG_DEBUG, "input pts: %"PRId64" (field %d)\n",
+           input_frame->pts, ctx->field_order);
+ 
+-    output_frame_1 = av_frame_alloc();
+-    if (!output_frame_1)
+-        return AVERROR(ENOMEM);
+-
+-    err = deint_v4l2m2m_dequeue_frame(&ctx->capture, output_frame_1, 500);
+-    if (err < 0) {
+-        av_log(priv, AV_LOG_ERROR, "no 1st frame (field %d)\n", ctx->field_order);
+-        goto fail_out1;
+-    }
+-
+-    err = av_frame_copy_props(output_frame_1, input_frame);
+-    if (err < 0)
+-        goto fail_out1;
++    /*
++     * Output timestamps are in a time base of half the input time base:
++     * the first field sits between the previous and current input frame,
++     * the second field at the current input frame.
++     */
++    if (ctx->prev_in_frame && ctx->prev_in_frame->pts != AV_NOPTS_VALUE &&
++        input_frame->pts != AV_NOPTS_VALUE)
++        pts[0] = ctx->prev_in_frame->pts + input_frame->pts;
++    if (input_frame->pts != AV_NOPTS_VALUE)
++        pts[1] = input_frame->pts * 2;
+ 
+-    output_frame_1->flags &= ~AV_FRAME_FLAG_INTERLACED;
++    /*
++     * The driver is expected to return two frames (one per field) for each
++     * input frame. A driver using temporal references may return fewer
++     * frames while it fills its pipeline - so don't treat missing frames as
++     * an error until the first frame has been returned.
++     */
++    for (i = 0; i < 2; i++) {
++        int timeout = ctx->primed ? DEINT_V4L2M2M_TIMEOUT_MS
++                                  : DEINT_V4L2M2M_PRIME_TIMEOUT_MS;
+ 
+-    output_frame_2 = av_frame_alloc();
+-    if (!output_frame_2) {
+-        err = AVERROR(ENOMEM);
+-        goto fail_out1;
+-    }
++        out[i] = av_frame_alloc();
++        if (!out[i]) {
++            err = AVERROR(ENOMEM);
++            goto fail;
++        }
+ 
+-    err = deint_v4l2m2m_dequeue_frame(&ctx->capture, output_frame_2, 500);
+-    if (err < 0) {
+-        av_log(priv, AV_LOG_ERROR, "no 2nd frame (field %d)\n", ctx->field_order);
+-        goto fail_out2;
+-    }
++        err = deint_v4l2m2m_dequeue_frame(&ctx->capture, out[i], timeout);
++        if (err < 0) {
++            av_frame_free(&out[i]);
++            if (err != AVERROR(EAGAIN))
++                goto fail;
++            if (ctx->primed && i == 0) {
++                av_log(priv, AV_LOG_ERROR, "no frame returned by driver (field %d)\n",
++                       ctx->field_order);
++                err = AVERROR(EIO);
++                goto fail;
++            }
++            av_log(priv, ctx->primed ? AV_LOG_WARNING : AV_LOG_DEBUG,
++                   "%d frame(s) returned for input pts %"PRId64"\n", i, input_frame->pts);
++            err = 0;
++            break;
++        }
+ 
+-    err = av_frame_copy_props(output_frame_2, input_frame);
+-    if (err < 0)
+-        goto fail_out2;
++        ctx->primed = 1;
+ 
+-    output_frame_2->flags &= ~AV_FRAME_FLAG_INTERLACED;
++        err = av_frame_copy_props(out[i], input_frame);
++        if (err < 0)
++            goto fail;
+ 
+-    if (ctx->prev_in_frame && ctx->prev_in_frame->pts != AV_NOPTS_VALUE
+-       && input_frame->pts != AV_NOPTS_VALUE) {
+-      first_pts = ctx->prev_in_frame->pts + input_frame->pts;
+-      av_log(priv, AV_LOG_DEBUG, "calculated first pts %"PRId64"\n", first_pts);
++        out[i]->flags    &= ~AV_FRAME_FLAG_INTERLACED;
++        out[i]->time_base = outlink->time_base;
++        nb_out++;
+     }
+ 
+-    output_frame_1->pts = first_pts;
+-    output_frame_1->time_base = outlink->time_base;
+-    if (input_frame->pts != AV_NOPTS_VALUE)
+-        output_frame_2->pts = input_frame->pts * 2;
+-    output_frame_2->time_base = outlink->time_base;
+-
+-    err = ff_filter_frame(outlink, output_frame_1);
+-    if (err < 0) {
+-        av_frame_free(&output_frame_2);
+-        return err;
++    if (nb_out == 2) {
++        out[0]->pts = pts[0];
++        out[1]->pts = pts[1];
++    } else if (nb_out == 1) {
++        out[0]->pts = pts[1];
+     }
+-    err = ff_filter_frame(outlink, output_frame_2);
+-
+-    if (err < 0)
+-        return err;
+ 
+-    av_log(priv, AV_LOG_DEBUG, "1st frame pts: %"PRId64" 2nd frame pts: %"PRId64" first pts: %"PRId64" (field %d)\n",
+-           output_frame_1->pts, output_frame_2->pts, first_pts, ctx->field_order);
++    for (i = 0; i < nb_out; i++) {
++        AVFrame *frame = out[i];
++        out[i] = NULL;
++        av_log(priv, AV_LOG_DEBUG, "output %d pts: %"PRId64" (field %d)\n",
++               i, frame->pts, ctx->field_order);
++        err = ff_filter_frame(outlink, frame);
++        if (err < 0)
++            goto fail;
++    }
+ 
+     return 0;
+ 
+-fail_out2:
+-    av_frame_free(&output_frame_2);
+-fail_out1:
+-    av_frame_free(&output_frame_1);
++fail:
++    av_frame_free(&out[0]);
++    av_frame_free(&out[1]);
+     return err;
+ }
+ 
+@@ -920,14 +968,29 @@ static int deint_v4l2m2m_filter_frame(AVFilterLink *link, AVFrame *in)
+ 
+     if (ctx->field_order == V4L2_FIELD_ANY) {
+         AVDRMFrameDescriptor *drm_desc = (AVDRMFrameDescriptor *)in->data[0];
++
++        if (in->format != AV_PIX_FMT_DRM_PRIME || !drm_desc ||
++            drm_desc->nb_layers != 1 || drm_desc->nb_objects < 1) {
++            av_log(priv, AV_LOG_ERROR, "Unsupported input frame layout\n");
++            return AVERROR(ENOSYS);
++        }
++
++        ctx->drm_in_modifier = drm_desc->objects[0].format_modifier;
++        ctx->drm_in_format   = deint_v4l2m2m_input_format(drm_desc->layers[0].format,
++                                                          ctx->drm_in_modifier);
++        if (!ctx->drm_in_format) {
++            av_log(priv, AV_LOG_ERROR, "Unsupported input format %s modifier 0x%"PRIx64"\n",
++                   av_fourcc2str(drm_desc->layers[0].format), ctx->drm_in_modifier);
++            return AVERROR(ENOSYS);
++        }
++        ctx->drm_out_format = ctx->drm_in_format;
++
+         ctx->in_objects = drm_desc->nb_objects;
+         ctx->orig_width = drm_desc->layers[0].planes[0].pitch;
+         if (ctx->in_objects == 2)
+             ctx->orig_height = FFALIGN(ctx->height, 4);
+         else
+             ctx->orig_height = drm_desc->layers[0].planes[1].offset / ctx->orig_width;
+-        ctx->drm_in_format = drm_desc->layers->format;
+-        ctx->drm_out_format = drm_desc->layers->format;
+ 
+ 	if (!!(in->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST))
+             ctx->field_order = V4L2_FIELD_INTERLACED_TB;
+@@ -938,39 +1001,68 @@ static int deint_v4l2m2m_filter_frame(AVFilterLink *link, AVFrame *in)
+                                        ctx->width, ctx->orig_height,
+                                        ctx->orig_width,
+                                        ctx->drm_in_format);
+-        if (ret)
+-            return ret;
++        if (ret) {
++            av_log(priv, AV_LOG_ERROR, "Failed to set OUTPUT format %s %dx%d stride %d field %d\n",
++                   av_fourcc2str(v4l2_pix_fmt_from_drm_format(ctx->drm_in_format)),
++                   ctx->width, ctx->orig_height, ctx->orig_width, ctx->field_order);
++            return ret < 0 ? ret : AVERROR(EINVAL);
++        }
+ 
+ 	ret = deint_v4l2m2m_set_format(capture, V4L2_FIELD_NONE,
+ 	                               ctx->width, ctx->orig_height, 0,
+ 	                               ctx->drm_out_format);
+-        if (ret)
+-            return ret;
++        if (ret) {
++            av_log(priv, AV_LOG_ERROR, "Failed to set CAPTURE format %s %dx%d\n",
++                   av_fourcc2str(v4l2_pix_fmt_from_drm_format(ctx->drm_out_format)),
++                   ctx->width, ctx->orig_height);
++            return ret < 0 ? ret : AVERROR(EINVAL);
++        }
+ 
+         ret = deint_v4l2m2m_allocate_buffers(capture);
+-        if (ret)
++        if (ret) {
++            av_log(priv, AV_LOG_ERROR, "Failed to allocate CAPTURE buffers: %s\n", av_err2str(ret));
+             return ret;
++        }
+ 
+         ret = deint_v4l2m2m_streamon(capture);
+-        if (ret)
++        if (ret) {
++            av_log(priv, AV_LOG_ERROR, "Failed to start CAPTURE queue: %s\n", av_err2str(ret));
+             return ret;
++        }
+ 
+         ret = deint_v4l2m2m_allocate_buffers(output);
+-        if (ret)
++        if (ret) {
++            av_log(priv, AV_LOG_ERROR, "Failed to allocate OUTPUT buffers: %s\n", av_err2str(ret));
+             return ret;
++        }
+ 
+         ret = deint_v4l2m2m_streamon(output);
+-        if (ret)
++        if (ret) {
++            av_log(priv, AV_LOG_ERROR, "Failed to start OUTPUT queue: %s\n", av_err2str(ret));
+             return ret;
++        }
++
++        av_log(priv, AV_LOG_VERBOSE, "Started: OUTPUT %s %dx%d stride %d %s, CAPTURE %s, %d/%d buffers\n",
++               av_fourcc2str(v4l2_pix_fmt_from_drm_format(ctx->drm_in_format)),
++               ctx->width, ctx->orig_height, ctx->orig_width,
++               ctx->field_order == V4L2_FIELD_INTERLACED_TB ? "TFF" : "BFF",
++               av_fourcc2str(v4l2_pix_fmt_from_drm_format(ctx->drm_out_format)),
++               output->num_buffers, capture->num_buffers);
+     }
+ 
+     ret = deint_v4l2m2m_enqueue(output, in);
+-    if (ret)
++    if (ret) {
++        av_log(priv, AV_LOG_ERROR, "Failed to queue input frame (pts %"PRId64"): %s\n",
++               in->pts, av_err2str(ret));
+         return ret;
++    }
+ 
+     ret = deint_v4l2m2m_dequeue(avctx, in);
+-    if (ret)
++    if (ret) {
++        av_log(priv, AV_LOG_ERROR, "Failed to get deinterlaced frame (pts %"PRId64"): %s\n",
++               in->pts, av_err2str(ret));
+         return ret;
++    }
+ 
+     if (ctx->prev_in_frame)
+ 	av_frame_free(&ctx->prev_in_frame);
+@@ -1012,8 +1104,12 @@ static void deint_v4l2m2m_uninit(AVFilterContext *avctx)
+     DeintV4L2M2MContext *priv = avctx->priv;
+     DeintV4L2M2MContextShared *ctx = priv->shared;
+ 
++    if (!ctx)
++        return;
++
+     ctx->done = 1;
+     deint_v4l2m2m_destroy_context(ctx);
++    priv->shared = NULL;
+ }
+ 
+ static const AVOption deinterlace_v4l2m2m_options[] = {
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

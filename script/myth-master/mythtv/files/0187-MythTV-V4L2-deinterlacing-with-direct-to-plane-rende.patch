@@ -5,28 +5,24 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 
 
-From f01ceb957d395a8ba3954c014602ea09105f56e2 Mon Sep 17 00:00:00 2001
+From eb0613f8345834e99cdbbeec3e582c2789bf6c39 Mon Sep 17 00:00:00 2001
 From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
-Date: Fri, 4 Dec 2026 12:29:06 +0000
-Subject: [PATCH] MythTV: use V4L2 deinterlacer for direct to plane rendering
+Date: Tue, 8 Dec 2026 14:02:23 +0000
+Subject: [PATCH] MythTV: V4L2 deinterlacing with direct-to-plane rendering
 
-When DRM PRIME frames are rendered directly to a DRM plane there is no
-OpenGL in the video path, so neither shader nor EGL deinterlacing is
-possible and interlaced content was displayed without deinterlacing.
-
-- Add MythDRMPRIMEInterop::IsDirectRendering(), true when the interop
-  renders to a DRM plane and has not fallen back to OpenGL.
-- When rendering directly to a plane, MythDRMPRIMEContext uses the V4L2
-  M2M deinterlacer for any deinterlacer preference in the playback
-  profile (as the EGL 'onefield' path does for OpenGL rendering),
-  rather than only when "prefer driver deinterlacers" is selected.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+- MythVideoDRM: retire framebuffers for three frames before releasing
+  them and drop all of them when the buffer generation changes, as the
+  V4L2 deinterlacer recreates its buffer pool (e.g. after a seek).
+- With direct-to-plane rendering there is no shader deinterlacing, so
+  use the V4L2 deinterlacer for any deinterlacer preference
+  (MythDRMPRIMEInterop::IsDirectRendering()).
 ---
- .../libmythtv/decoders/mythdrmprimecontext.cpp  | 17 ++++++++++++++---
- .../libmythtv/opengl/mythdrmprimeinterop.cpp    | 14 ++++++++++++++
- .../libs/libmythtv/opengl/mythdrmprimeinterop.h |  1 +
- 3 files changed, 29 insertions(+), 3 deletions(-)
+ .../decoders/mythdrmprimecontext.cpp          | 17 +++++++++---
+ mythtv/libs/libmythtv/drm/mythvideodrm.cpp    | 27 +++++++++++++++++++
+ mythtv/libs/libmythtv/drm/mythvideodrm.h      |  6 +++++
+ .../libmythtv/opengl/mythdrmprimeinterop.cpp  | 14 ++++++++++
+ .../libmythtv/opengl/mythdrmprimeinterop.h    |  1 +
+ 5 files changed, 62 insertions(+), 3 deletions(-)
 
 diff --git a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
 index c361adc..ef692e4 100644
@@ -63,6 +59,68 @@ index c361adc..ef692e4 100644
          other = true;
  
      if (!wanted && !other && singlepref)
+diff --git a/mythtv/libs/libmythtv/drm/mythvideodrm.cpp b/mythtv/libs/libmythtv/drm/mythvideodrm.cpp
+index 1c11771..171b26a 100644
+--- a/mythtv/libs/libmythtv/drm/mythvideodrm.cpp
++++ b/mythtv/libs/libmythtv/drm/mythvideodrm.cpp
+@@ -107,6 +107,33 @@ bool MythVideoDRM::RenderFrame(AVDRMFrameDescriptor* DRMDesc, MythVideoFrame* Fr
+         return false;
+     }
+ 
++    // Release framebuffers from a previous buffer pool once they can no longer
++    // be on screen (the frame that replaced them has been committed).
++    if ((m_retireCountdown > 0) && (--m_retireCountdown == 0))
++    {
++        LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Releasing %1 framebuffers from previous buffer pool")
++            .arg(m_retiredHandles.size()));
++        m_retiredHandles.clear();
++    }
++
++    // Framebuffers are cached by descriptor address. Buffer pools that are recreated
++    // (e.g. by the V4L2 deinterlacer after a seek) may reuse addresses for different
++    // buffers, so start again. N.B. Removing the framebuffer that is currently on
++    // screen would disable the plane - so keep the old framebuffers for a few frames.
++    if (Frame->m_hwBufferGeneration != m_bufferGeneration)
++    {
++        if (!m_handles.isEmpty())
++        {
++            LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Buffer generation changed (%1->%2) - retiring %3 framebuffers")
++                .arg(m_bufferGeneration).arg(Frame->m_hwBufferGeneration).arg(m_handles.size()));
++            for (const auto & handle : std::as_const(m_handles))
++                m_retiredHandles.push_back(handle);
++            m_handles.clear();
++            m_retireCountdown = 3;
++        }
++        m_bufferGeneration = Frame->m_hwBufferGeneration;
++    }
++
+     if (!m_handles.contains(DRMDesc))
+     {
+         auto buffer = MythVideoDRMBuffer::Create(m_device, DRMDesc, { Frame->m_width, Frame->m_height });
+diff --git a/mythtv/libs/libmythtv/drm/mythvideodrm.h b/mythtv/libs/libmythtv/drm/mythvideodrm.h
+index 5acaaef..f0871e3 100644
+--- a/mythtv/libs/libmythtv/drm/mythvideodrm.h
++++ b/mythtv/libs/libmythtv/drm/mythvideodrm.h
+@@ -4,6 +4,9 @@
+ // Qt
+ #include <QObject>
+ 
++// Std
++#include <vector>
++
+ // MythTV
+ #include "libmythui/platforms/drm/mythdrmplane.h"
+ #include "drm/mythvideodrmbuffer.h"
+@@ -33,6 +36,9 @@ class MythVideoDRM : public QObject
+     QRect        m_lastDst;
+     QMap<AVDRMFrameDescriptor*,DRMHandle> m_handles;
+     MythVideoColourSpace* m_colourSpace { nullptr };
++    uint         m_bufferGeneration { 0 };
++    std::vector<DRMHandle> m_retiredHandles;
++    int          m_retireCountdown  { 0 };
+ };
+ 
+ #endif
 diff --git a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
 index 467c199..984a1f5 100644
 --- a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
@@ -100,6 +158,9 @@ index 07747aa..680b4f6 100644
  
    protected:
      MythDRMPRIMEInterop(MythRenderOpenGL* Context, MythPlayerUI* Player, InteropType Type);
+-- 
+2.34.1
+
 --
 
 MiniMyth2

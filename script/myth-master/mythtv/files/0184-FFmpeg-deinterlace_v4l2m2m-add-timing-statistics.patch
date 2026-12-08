@@ -1,0 +1,144 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From e07f2963280e2fcfe211b7897495da13f9ccc053 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Tue, 8 Dec 2026 14:02:23 +0000
+Subject: [PATCH] FFmpeg: deinterlace_v4l2m2m: add timing statistics
+
+Every 250 input frames, log at verbose level the number of outputs per
+input, the backlog, the latency (min/avg/max and over 10ms), the
+longest filter call and input gap, and the number of input frames held
+by the driver. This helps to tell deinterlacer problems from player or
+display problems.
+---
+ .../libavfilter/vf_deinterlace_v4l2m2m.c      | 70 +++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+
+diff --git a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+index 23ecfcc..2fd903f 100644
+--- a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
++++ b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
+@@ -102,6 +102,20 @@ typedef struct DeintV4L2M2MContextShared {
+     /* maximum number of input frames held by the driver at the same time */
+     int max_held;
+ 
++    /* timing statistics, logged at verbose level every DEINT_V4L2M2M_STATS_INTERVAL inputs */
++    int64_t qbuf_time;          /* when the current input frame was queued */
++    int64_t last_input_time;
++    int     stat_inputs;
++    int     stat_outputs[3];    /* inputs that returned 0, 1 or 2 output frames */
++    int     stat_backlog;       /* inputs after which more output was already waiting */
++    int     stat_lat_count;
++    int     stat_lat_slow;      /* outputs taking longer than DEINT_V4L2M2M_SLOW_US */
++    int64_t stat_lat_sum;
++    int64_t stat_lat_min;
++    int64_t stat_lat_max;
++    int64_t stat_proc_max;      /* time spent in filter_frame */
++    int64_t stat_gap_max;       /* time between input frames */
++
+     atomic_uint refcount;
+ 
+     AVBufferRef *hw_frames_ctx;
+@@ -141,6 +155,10 @@ enum {
+ /* Wait while the driver may still be filling its reference pipeline */
+ #define DEINT_V4L2M2M_PRIME_TIMEOUT_MS  50
+ 
++/* Timing statistics */
++#define DEINT_V4L2M2M_STATS_INTERVAL    250
++#define DEINT_V4L2M2M_SLOW_US           10000
++
+ static inline uint32_t v4l2_pix_fmt_from_drm_format(uint64_t drm_format)
+ {
+     switch(drm_format) {
+@@ -956,6 +974,18 @@ static int deint_v4l2m2m_dequeue(AVFilterContext *avctx, AVFrame *input_frame)
+ 
+         ctx->primed = 1;
+ 
++        {
++            int64_t latency = av_gettime_relative() - ctx->qbuf_time;
++            ctx->stat_lat_count++;
++            ctx->stat_lat_sum += latency;
++            if (!ctx->stat_lat_min || latency < ctx->stat_lat_min)
++                ctx->stat_lat_min = latency;
++            if (latency > ctx->stat_lat_max)
++                ctx->stat_lat_max = latency;
++            if (latency > DEINT_V4L2M2M_SLOW_US)
++                ctx->stat_lat_slow++;
++        }
++
+         err = av_frame_copy_props(out[i], input_frame);
+         if (err < 0)
+             goto fail;
+@@ -965,6 +995,14 @@ static int deint_v4l2m2m_dequeue(AVFilterContext *avctx, AVFrame *input_frame)
+         nb_out++;
+     }
+ 
++    ctx->stat_outputs[nb_out]++;
++    {
++        /* is more output already waiting? (the driver is running behind) */
++        struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN | POLLRDNORM };
++        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLRDNORM)))
++            ctx->stat_backlog++;
++    }
++
+     if (nb_out == 2) {
+         out[0]->pts = pts[0];
+         out[1]->pts = pts[1];
+@@ -1146,6 +1184,14 @@ static int deint_v4l2m2m_filter_frame(AVFilterLink *link, AVFrame *in)
+                output->num_buffers, capture->num_buffers);
+     }
+ 
++    {
++        int64_t now = av_gettime_relative();
++        if (ctx->last_input_time && (now - ctx->last_input_time) > ctx->stat_gap_max)
++            ctx->stat_gap_max = now - ctx->last_input_time;
++        ctx->last_input_time = now;
++        ctx->qbuf_time = now;
++    }
++
+     ret = deint_v4l2m2m_enqueue(output, in);
+     if (ret) {
+         av_log(priv, AV_LOG_ERROR, "Failed to queue input frame (pts %"PRId64"): %s\n",
+@@ -1160,6 +1206,30 @@ static int deint_v4l2m2m_filter_frame(AVFilterLink *link, AVFrame *in)
+         return ret;
+     }
+ 
++    {
++        int64_t proc = av_gettime_relative() - ctx->qbuf_time;
++        if (proc > ctx->stat_proc_max)
++            ctx->stat_proc_max = proc;
++
++        if (++ctx->stat_inputs >= DEINT_V4L2M2M_STATS_INTERVAL) {
++            av_log(priv, AV_LOG_VERBOSE,
++                   "stats: %d inputs, outputs per input 0:%d 1:%d 2:%d, backlog %d, "
++                   "latency min/avg/max %.1f/%.1f/%.1f ms (>%d ms: %d), "
++                   "filter max %.1f ms, input gap max %.1f ms, driver holds up to %d\n",
++                   ctx->stat_inputs, ctx->stat_outputs[0], ctx->stat_outputs[1], ctx->stat_outputs[2],
++                   ctx->stat_backlog,
++                   ctx->stat_lat_min / 1000.0,
++                   ctx->stat_lat_count ? (ctx->stat_lat_sum / (double)ctx->stat_lat_count) / 1000.0 : 0.0,
++                   ctx->stat_lat_max / 1000.0, DEINT_V4L2M2M_SLOW_US / 1000, ctx->stat_lat_slow,
++                   ctx->stat_proc_max / 1000.0, ctx->stat_gap_max / 1000.0, ctx->max_held);
++            ctx->stat_inputs = 0;
++            memset(ctx->stat_outputs, 0, sizeof(ctx->stat_outputs));
++            ctx->stat_backlog = ctx->stat_lat_count = ctx->stat_lat_slow = 0;
++            ctx->stat_lat_sum = ctx->stat_lat_min = ctx->stat_lat_max = 0;
++            ctx->stat_proc_max = ctx->stat_gap_max = 0;
++        }
++    }
++
+     if (ctx->prev_in_frame)
+ 	av_frame_free(&ctx->prev_in_frame);
+ 
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

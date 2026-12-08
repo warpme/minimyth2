@@ -1,0 +1,838 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 0e8b498c46a0e6ce2abeace112f5ba96bbd32972 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Tue, 8 Dec 2026 14:02:23 +0000
+Subject: [PATCH] MythTV: use the V4L2 M2M deinterlacer for DRM PRIME video
+
+When "prefer driver deinterlacers" is selected in the playback profile
+and the FFmpeg deinterlace_v4l2m2m filter and a V4L2 M2M deinterlacer
+(Allwinner sun50i-di/DI300, Amlogic meson-di, Rockchip IEP/IEP2) are
+available, deinterlace DRM PRIME frames in the decoder with the filter
+instead of with the OpenGL shaders.
+
+- MythV4L2Deinterlacer: probes for a deinterlacer device and wraps the
+  filter graph (single and double rate, frame size/field order changes,
+  flush on seek). MYTHTV_V4L2_DEINT_DEVICE selects the device, or
+  disables hardware deinterlacing with "none".
+- MythDRMPRIMEContext: run decoded frames through the deinterlacer and
+  give each output field its own timestamp (from the measured frame
+  duration), report V4L2 deinterlacing to the player.
+- VideoBuffers: allow driver deinterlacing for DRM PRIME frames.
+- MythDRMPRIMEInterop: clear the texture cache when the buffer
+  generation changes, as the deinterlacer recreates its buffers.
+---
+ mythtv/libs/libmythtv/cmake/Frontend.cmake    |   2 +
+ .../decoders/mythdrmprimecontext.cpp          | 237 +++++++++++++
+ .../libmythtv/decoders/mythdrmprimecontext.h  |  22 ++
+ .../decoders/mythv4l2deinterlacer.cpp         | 315 ++++++++++++++++++
+ .../libmythtv/decoders/mythv4l2deinterlacer.h |  59 ++++
+ mythtv/libs/libmythtv/libmythtv.pro           |   2 +
+ .../libmythtv/opengl/mythdrmprimeinterop.cpp  |  14 +
+ .../libmythtv/opengl/mythdrmprimeinterop.h    |   1 +
+ mythtv/libs/libmythtv/videobuffers.cpp        |   7 +-
+ 9 files changed, 657 insertions(+), 2 deletions(-)
+ create mode 100644 mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.cpp
+ create mode 100644 mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.h
+
+diff --git a/mythtv/libs/libmythtv/cmake/Frontend.cmake b/mythtv/libs/libmythtv/cmake/Frontend.cmake
+index d85b183..aa0960e 100644
+--- a/mythtv/libs/libmythtv/cmake/Frontend.cmake
++++ b/mythtv/libs/libmythtv/cmake/Frontend.cmake
+@@ -146,6 +146,8 @@ target_sources(
+           mythinteropgpu.cpp
+           decoders/mythdrmprimecontext.h
+           decoders/mythdrmprimecontext.cpp
++          decoders/mythv4l2deinterlacer.h
++          decoders/mythv4l2deinterlacer.cpp
+           # Misc. frontend
+           DetectLetterbox.h
+           DetectLetterbox.cpp)
+diff --git a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
+index d88b791..c361adc 100644
+--- a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
++++ b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
+@@ -4,8 +4,15 @@
+ 
+ #include "avformatdecoder.h"
+ #include "mythplayerui.h"
++#include "videobuffers.h"
++#include "mythaverror.h"
+ #include "mythdrmprimecontext.h"
+ 
++// FFmpeg
++extern "C" {
++#include "libavutil/hwcontext.h"
++}
++
+ #define LOC QString("DRMPRIMECtx: ")
+ 
+ QRecursiveMutex MythDRMPRIMEContext::s_drmPrimeLock;
+@@ -37,6 +44,7 @@ MythDRMPRIMEContext::MythDRMPRIMEContext(DecoderBase *Parent, MythCodecID CodecI
+ 
+ MythDRMPRIMEContext::~MythDRMPRIMEContext()
+ {
++    DestroyDeinterlacer();
+     if (m_interop)
+         DestroyInterop(m_interop);
+ }
+@@ -174,6 +182,11 @@ bool MythDRMPRIMEContext::GetDRMBuffer(AVCodecContext *Context, MythVideoFrame *
+     Frame->m_directRendering = true;
+     AvFrame->opaque = Frame;
+ 
++    // Frames from the V4L2 deinterlacer live in a buffer pool that is recreated
++    // with the deinterlacer. Tag them so that the interop can invalidate any
++    // cached textures (which are keyed on the descriptor address).
++    Frame->m_hwBufferGeneration = m_lastFrameFiltered ? m_lastGeneration : 0;
++
+     // Frame->data[0] holds AVDRMFrameDescriptor
+     Frame->m_buffer = AvFrame->data[0];
+     // Retain the buffer so it is not released before we display it
+@@ -245,3 +258,227 @@ bool MythDRMPRIMEContext::HavePrimeDecoders(bool Reinit /*=false*/, AVCodecID Co
+         return !s_supportedCodecs.isEmpty();
+     return s_supportedCodecs.contains(Codec);
+ }
++
++void MythDRMPRIMEContext::DestroyDeinterlacer()
++{
++    m_deinterlacer.Destroy();
++    m_deintActive = DEINT_NONE;
++    // N.B. m_frameDuration is retained - it is needed for the first frame after a reset
++    m_lastPushPTS = AV_NOPTS_VALUE;
++    m_fieldIndex = 0;
++}
++
++/*! \brief Reset the deinterlacer after the decoder has been flushed (e.g. seeking).
++ *
++ * The deinterlacer may hold reference fields from before the seek. It will be
++ * recreated with the next decoded frame.
++*/
++void MythDRMPRIMEContext::DecoderFlushed()
++{
++    if (m_deinterlacer.IsActive())
++    {
++        LOG(VB_PLAYBACK, LOG_INFO, LOC + "Decoder flushed - resetting V4L2 deinterlacer");
++        DestroyDeinterlacer();
++    }
++    m_lastFrameFiltered = false;
++}
++
++/*! \brief Retrieve a decoded frame and optionally deinterlace it with the V4L2
++ * M2M deinterlacer.
++ *
++ * \note Whether deinterlacing is wanted is decided in PostProcessFrame, which has
++ * access to the deinterlacer preferences. The filter itself is created here, from
++ * the first suitable frame, as it requires the frame's hardware frames context
++ * and field order.
++*/
++int MythDRMPRIMEContext::FilteredReceiveFrame(AVCodecContext *Context, AVFrame *Frame)
++{
++    m_lastFrameFiltered = false;
++
++    while (true)
++    {
++        if (m_deinterlacer.IsActive())
++        {
++            int ret = m_deinterlacer.Pull(Frame);
++            if (ret >= 0)
++            {
++                // Replace the filter's timestamps (which are in a different time base)
++                // with the decoder's: the first field at the frame's timestamp and the
++                // second half a frame later. The filter is synchronous, so all frames
++                // returned since the last push belong to that input frame.
++                // N.B. Identical timestamps for both fields would be 'fixed up' by
++                // AvFormatDecoder using the single rate frame interval, which breaks
++                // double rate detection and A/V sync (e.g. after every seek).
++                Frame->pts = m_lastPushPTS;
++                if ((m_fieldIndex > 0) && (m_lastPushPTS != AV_NOPTS_VALUE) && (m_frameDuration > 0))
++                {
++                    Frame->pts = m_lastPushPTS + ((m_frameDuration * m_fieldIndex) / 2);
++                    // Don't duplicate captions
++                    av_frame_remove_side_data(Frame, AV_FRAME_DATA_A53_CC);
++                }
++                m_fieldIndex++;
++                Frame->best_effort_timestamp = Frame->pts;
++                m_lastFrameFiltered = true;
++                m_lastGeneration = m_deinterlacer.Generation();
++                return 0;
++            }
++
++            if (ret != AVERROR(EAGAIN))
++            {
++                LOG(VB_GENERAL, LOG_ERR, LOC + QString("V4L2 deinterlacer failed (%1) - disabling")
++                    .arg(QString::fromStdString(av_make_error_stdstring(ret))));
++                DestroyDeinterlacer();
++                m_deintError = true;
++            }
++        }
++
++        // EAGAIN or no deinterlacer
++        int ret = avcodec_receive_frame(Context, Frame);
++        if (ret < 0)
++            return ret;
++
++        m_lastInterlaced    = (Frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
++        m_lastTopFieldFirst = (Frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
++
++        // Only DRM PRIME frames from a hardware frames context can be deinterlaced
++        bool usable = (Frame->format == AV_PIX_FMT_DRM_PRIME) && Frame->hw_frames_ctx;
++        if (!usable || m_deintError || (m_deintWanted == DEINT_NONE))
++        {
++            if (m_deinterlacer.IsActive())
++                DestroyDeinterlacer();
++            return 0;
++        }
++
++        // The filter is fixed to the size, frames context and field order of
++        // the first frame - recreate if any of them change
++        if (m_deinterlacer.IsActive() &&
++            (!m_deinterlacer.Matches(Frame) || (m_deinterlacer.DoubleRate() != m_deintWanted2x)))
++        {
++            LOG(VB_PLAYBACK, LOG_INFO, LOC + "Frame format or deinterlacer preference changed");
++            DestroyDeinterlacer();
++        }
++
++        if (!m_deinterlacer.IsActive())
++        {
++            // N.B. The filter holds 2 frames internally and every deinterlaced frame
++            // we pass on may be held in our video buffers until it is displayed.
++            int capturebuffers = static_cast<int>(VideoBuffers::GetNumBuffers(FMT_DRMPRIME)) + 4;
++            if (!m_deinterlacer.Create(Frame, m_deintWanted2x, capturebuffers, Context->pkt_timebase))
++            {
++                LOG(VB_GENERAL, LOG_ERR, LOC + QString("Failed to create deinterlacer %1 - disabling")
++                    .arg(MythVideoFrame::DeinterlacerName(m_deintWanted | DEINT_DRIVER | DEINT_V4L2,
++                                                         m_deintWanted2x, FMT_DRMPRIME)));
++                DestroyDeinterlacer();
++                m_deintError = true;
++                return 0;
++            }
++            m_deintActive = m_deintWanted;
++        }
++
++        // Track timestamps for the deinterlaced frames
++        int64_t pts = Frame->best_effort_timestamp;
++        if (pts == AV_NOPTS_VALUE)
++            pts = Frame->pts;
++        if (pts == AV_NOPTS_VALUE)
++            pts = Frame->pkt_dts;
++
++        // Frame duration: prefer the measured difference to the previous frame, but
++        // fall back to the nominal frame rate after a reset or a discontinuity
++        int64_t nominal = 0;
++        if ((Context->framerate.num > 0) && (Context->framerate.den > 0) &&
++            (Context->pkt_timebase.num > 0) && (Context->pkt_timebase.den > 0))
++        {
++            nominal = av_rescale_q(1, av_inv_q(Context->framerate), Context->pkt_timebase);
++        }
++        int64_t measured = 0;
++        if ((pts != AV_NOPTS_VALUE) && (m_lastPushPTS != AV_NOPTS_VALUE))
++            measured = pts - m_lastPushPTS;
++        if ((measured > 0) && ((nominal <= 0) || (measured <= 2 * nominal)))
++            m_frameDuration = measured;
++        else if (nominal > 0)
++            m_frameDuration = nominal;
++
++        m_lastPushPTS = pts;
++        m_fieldIndex  = 0;
++
++        ret = m_deinterlacer.Push(Frame);
++        if (ret < 0)
++        {
++            // We still hold the frame - so return it as is
++            LOG(VB_GENERAL, LOG_ERR, LOC + QString("Failed to add frame to V4L2 deinterlacer (%1) - disabling")
++                .arg(QString::fromStdString(av_make_error_stdstring(ret))));
++            DestroyDeinterlacer();
++            m_deintError = true;
++            return 0;
++        }
++
++        // The filter now holds its own reference
++        av_frame_unref(Frame);
++    }
++}
++
++/*! \brief Decide whether the V4L2 deinterlacer is wanted and flag frames that
++ * have already been deinterlaced.
++ *
++ * \note This picks up the scan tracking in MythPlayer. So deinterlacing is
++ * enabled/disabled automatically.
++*/
++void MythDRMPRIMEContext::PostProcessFrame(AVCodecContext* /*Context*/, MythVideoFrame* Frame)
++{
++    if (!Frame || (Frame->m_type != FMT_DRMPRIME))
++        return;
++
++    // If the V4L2 deinterlacer is not available or failed, allow EGL/GLSL
++    if (m_deintError || !MythV4L2Deinterlacer::Available())
++    {
++        Frame->m_deinterlaceAllowed = Frame->m_deinterlaceAllowed & ~DEINT_DRIVER;
++        m_deintWanted = DEINT_NONE;
++        return;
++    }
++
++    // The filter marks frames as progressive - restore the interlaced flags
++    // to ensure automatic deinterlacing continues to work.
++    if (m_lastFrameFiltered)
++    {
++        Frame->m_interlaced          = m_lastInterlaced;
++        Frame->m_topFieldFirst       = m_lastTopFieldFirst;
++        Frame->m_deinterlaceInuse    = m_deintActive | DEINT_DRIVER | DEINT_V4L2;
++        Frame->m_deinterlaceInuse2x  = m_deinterlacer.DoubleRate();
++        Frame->m_alreadyDeinterlaced = true;
++    }
++
++    MythDeintType wanted = DEINT_NONE;
++    MythDeintType singlepref = Frame->GetSingleRateOption(DEINT_DRIVER);
++    MythDeintType doublepref = Frame->GetDoubleRateOption(DEINT_DRIVER);
++    bool doublerate = true;
++    bool other = false;
++
++    // A CPU or shader double rate deinterlacer may be preferred
++    if (doublepref)
++        wanted = doublepref;
++    else if (Frame->GetDoubleRateOption(DEINT_CPU | DEINT_SHADER))
++        other = true;
++
++    if (!wanted && !other && singlepref)
++    {
++        doublerate = false;
++        wanted = singlepref;
++    }
++
++    // N.B. The filter is (re)created/destroyed in FilteredReceiveFrame
++    m_deintWanted   = wanted;
++    m_deintWanted2x = wanted ? doublerate : false;
++}
++
++bool MythDRMPRIMEContext::IsDeinterlacing(bool& DoubleRate, bool StreamChange)
++{
++    // The deinterlacer can be turned on and off, so on stream changes return
++    // false to ensure auto deinterlacing works for the new format.
++    if (m_deinterlacer.IsActive() && !StreamChange)
++    {
++        DoubleRate = m_deinterlacer.DoubleRate();
++        return true;
++    }
++    DoubleRate = false;
++    return false;
++}
+diff --git a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h
+index 1af8a3d..c6c3597 100644
+--- a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h
++++ b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h
+@@ -10,6 +10,7 @@
+ #include "opengl/mythopenglinterop.h"
+ #endif
+ #include "decoders/mythcodeccontext.h"
++#include "decoders/mythv4l2deinterlacer.h"
+ 
+ class MythDRMPRIMEInterop;
+ 
+@@ -28,6 +29,10 @@ class MythDRMPRIMEContext : public MythCodecContext
+     void InitVideoCodec          (AVCodecContext *Context, bool SelectedStream, bool &DirectRendering) override;
+     bool RetrieveFrame           (AVCodecContext *Context, MythVideoFrame *Frame, AVFrame *AvFrame) override;
+     bool DecoderWillResetOnFlush (void) override;
++    int  FilteredReceiveFrame    (AVCodecContext *Context, AVFrame *Frame) override;
++    void PostProcessFrame        (AVCodecContext *Context, MythVideoFrame *Frame) override;
++    bool IsDeinterlacing         (bool &DoubleRate, bool StreamChange = false) override;
++    void DecoderFlushed          (void) override;
+     static bool  HavePrimeDecoders       (bool Reinit = false, AVCodecID Codec = AV_CODEC_ID_NONE);
+     static enum  AVPixelFormat GetFormat (AVCodecContext *Context, const AVPixelFormat *PixFmt);
+     bool         GetDRMBuffer            (AVCodecContext *Context, MythVideoFrame *Frame, AVFrame *AvFrame, int /*unused*/);
+@@ -43,6 +48,23 @@ class MythDRMPRIMEContext : public MythCodecContext
+     static QRecursiveMutex s_drmPrimeLock;
+     static QStringList   s_drmPrimeDecoders;
+     MythOpenGLInterop   *m_interop { nullptr };
++
++  private:
++    void DestroyDeinterlacer();
++
++    // V4L2 M2M (driver) deinterlacing via the FFmpeg deinterlace_v4l2m2m filter
++    MythV4L2Deinterlacer m_deinterlacer;
++    MythDeintType   m_deintWanted       { DEINT_NONE };
++    bool            m_deintWanted2x     { false };
++    MythDeintType   m_deintActive       { DEINT_NONE };
++    bool            m_deintError        { false };
++    bool            m_lastFrameFiltered { false };
++    uint            m_lastGeneration    { 0 };
++    bool            m_lastInterlaced    { false };
++    bool            m_lastTopFieldFirst { false };
++    int64_t         m_lastPushPTS       { AV_NOPTS_VALUE }; // pts of the last frame passed to the filter
++    int64_t         m_frameDuration     { 0 };              // in stream time base - kept across resets
++    int             m_fieldIndex        { 0 };              // filtered frames returned since the last push
+ };
+ 
+ #endif // MYTHDRMPRIMECONTEXT_H
+diff --git a/mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.cpp b/mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.cpp
+new file mode 100644
+index 0000000..a26198b
+--- /dev/null
++++ b/mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.cpp
+@@ -0,0 +1,315 @@
++// Std
++#include <atomic>
++
++// Qt
++#include <QDir>
++#include <QMutex>
++#include <QScopeGuard>
++
++// MythTV
++#include "libmythbase/mythlogging.h"
++#include "mythv4l2deinterlacer.h"
++
++// FFmpeg
++extern "C" {
++#include "libavfilter/avfilter.h"
++#include "libavfilter/buffersink.h"
++#include "libavfilter/buffersrc.h"
++#include "libavutil/hwcontext.h"
++}
++
++#if defined(__linux__)
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#include <linux/videodev2.h>
++#endif
++
++#define LOC QString("V4L2Deint: ")
++
++static constexpr const char* kFilterName { "deinterlace_v4l2m2m" };
++
++// 0 is reserved for frames that have not passed through the deinterlacer
++static std::atomic<uint> s_generation { 0 };
++
++#if defined(__linux__)
++/*! \brief Check whether the given device is a V4L2 M2M deinterlacer.
++ *
++ * This mirrors the probe in the deinterlace_v4l2m2m filter: a memory to memory
++ * device that accepts interlaced NV12 on its OUTPUT queue and returns
++ * progressive NV12 on its CAPTURE queue.
++*/
++static bool ProbeV4L2Deinterlacer(const QString& Path)
++{
++    int fd = open(Path.toLocal8Bit().constData(), O_RDWR | O_NONBLOCK, 0);
++    if (fd < 0)
++        return false;
++    auto cleanup = qScopeGuard([fd] { close(fd); });
++
++    v4l2_capability cap {};
++    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0)
++        return false;
++    if (!(cap.capabilities & V4L2_CAP_STREAMING))
++        return false;
++
++    bool mplane = false;
++    if (cap.capabilities & V4L2_CAP_VIDEO_M2M)
++        mplane = false;
++    else if (cap.capabilities & V4L2_CAP_VIDEO_M2M_MPLANE)
++        mplane = true;
++    else
++        return false;
++
++    auto tryformat = [fd, mplane](bool Output)
++    {
++        v4l2_format fmt {};
++        if (Output)
++            fmt.type = mplane ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE : V4L2_BUF_TYPE_VIDEO_OUTPUT;
++        else
++            fmt.type = mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
++        if (ioctl(fd, VIDIOC_G_FMT, &fmt) < 0)
++            return false;
++        uint32_t field = Output ? V4L2_FIELD_INTERLACED_TB : V4L2_FIELD_NONE;
++        if (mplane)
++        {
++            fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
++            fmt.fmt.pix_mp.field       = field;
++            fmt.fmt.pix_mp.width       = 720;
++            fmt.fmt.pix_mp.height      = 576;
++        }
++        else
++        {
++            fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
++            fmt.fmt.pix.field       = field;
++            fmt.fmt.pix.width       = 720;
++            fmt.fmt.pix.height      = 576;
++        }
++        if (ioctl(fd, VIDIOC_TRY_FMT, &fmt) < 0)
++            return false;
++        if (mplane)
++            return fmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 && fmt.fmt.pix_mp.field == field;
++        return fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12 && fmt.fmt.pix.field == field;
++    };
++
++    if (!(tryformat(false) && tryformat(true)))
++        return false;
++
++    LOG(VB_GENERAL, LOG_INFO, LOC + QString("Found V4L2 deinterlacer '%1' (%2) at %3")
++        .arg(reinterpret_cast<const char*>(cap.card),
++             reinterpret_cast<const char*>(cap.driver), Path));
++    return true;
++}
++#endif
++
++/*! \brief Return the V4L2 deinterlacer device node (if any).
++ *
++ * The result is cached. The environment variable MYTHTV_V4L2_DEINT_DEVICE can
++ * be used to force a given device node - or set to 'none' to disable V4L2
++ * deinterlacing.
++*/
++QString MythV4L2Deinterlacer::Device()
++{
++    static QMutex s_lock;
++    static bool s_checked = false;
++    static QString s_device;
++
++    QMutexLocker locker(&s_lock);
++    if (s_checked)
++        return s_device;
++    s_checked = true;
++
++    if (!avfilter_get_by_name(kFilterName))
++    {
++        LOG(VB_GENERAL, LOG_INFO, LOC + QString("FFmpeg filter '%1' not available").arg(kFilterName));
++        return s_device;
++    }
++
++#if defined(__linux__)
++    QString forced = qEnvironmentVariable("MYTHTV_V4L2_DEINT_DEVICE");
++    if (forced.compare("none", Qt::CaseInsensitive) == 0)
++    {
++        LOG(VB_GENERAL, LOG_INFO, LOC + "Disabled by MYTHTV_V4L2_DEINT_DEVICE");
++        return s_device;
++    }
++
++    QStringList candidates;
++    if (!forced.isEmpty())
++    {
++        candidates.append(forced);
++    }
++    else
++    {
++        QDir dev("/dev", "video*", QDir::Name | QDir::LocaleAware, QDir::System);
++        for (const auto & entry : dev.entryList())
++            candidates.append(dev.absoluteFilePath(entry));
++    }
++
++    for (const auto & candidate : std::as_const(candidates))
++    {
++        if (ProbeV4L2Deinterlacer(candidate))
++        {
++            s_device = candidate;
++            break;
++        }
++    }
++
++    if (s_device.isEmpty())
++        LOG(VB_GENERAL, LOG_INFO, LOC + "No V4L2 M2M deinterlacer found");
++#endif
++
++    return s_device;
++}
++
++bool MythV4L2Deinterlacer::Available()
++{
++    return !Device().isEmpty();
++}
++
++MythV4L2Deinterlacer::~MythV4L2Deinterlacer()
++{
++    Destroy();
++}
++
++void MythV4L2Deinterlacer::Destroy()
++{
++    if (m_graph)
++        LOG(VB_PLAYBACK, LOG_INFO, LOC + "Destroying V4L2 deinterlacer");
++    // N.B. Frames returned by the filter hold a reference to the filter's V4L2
++    // context, so the hardware buffers remain valid until they are displayed/released.
++    avfilter_graph_free(&m_graph);
++    m_graph      = nullptr;
++    m_source     = nullptr;
++    m_sink       = nullptr;
++    m_framesData = nullptr;
++    m_width      = 0;
++    m_height     = 0;
++    m_doubleRate = false;
++}
++
++/*! \brief Check whether the filter can continue to accept frames like Frame.
++ *
++ * The filter fixes the frame size, the hardware frames context and the field
++ * order when it is configured - a change requires a new filter.
++*/
++bool MythV4L2Deinterlacer::Matches(const AVFrame* Frame) const
++{
++    if (!m_graph || !Frame || !Frame->hw_frames_ctx)
++        return false;
++    bool tff = (Frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
++    return (Frame->width == m_width) && (Frame->height == m_height) &&
++           (Frame->hw_frames_ctx->data == m_framesData) && (tff == m_topFieldFirst);
++}
++
++bool MythV4L2Deinterlacer::Create(const AVFrame* Frame, bool DoubleRate,
++                                  int CaptureBuffers, AVRational TimeBase)
++{
++    Destroy();
++
++    if (!Frame || Frame->format != AV_PIX_FMT_DRM_PRIME || !Frame->hw_frames_ctx)
++    {
++        LOG(VB_GENERAL, LOG_ERR, LOC + "Need a DRM PRIME frame with a hardware frames context");
++        return false;
++    }
++
++    QString device = Device();
++    if (device.isEmpty())
++        return false;
++
++    const AVFilter* buffersrc  = avfilter_get_by_name("buffer");
++    const AVFilter* buffersink = avfilter_get_by_name("buffersink");
++    const AVFilter* deint      = avfilter_get_by_name(kFilterName);
++    if (!(buffersrc && buffersink && deint))
++        return false;
++
++    bool success = false;
++    auto cleanup = qScopeGuard([&success, this] { if (!success) Destroy(); });
++
++    m_graph = avfilter_graph_alloc();
++    if (!m_graph)
++        return false;
++
++    // Source
++    m_source = avfilter_graph_alloc_filter(m_graph, buffersrc, "in");
++    if (!m_source)
++        return false;
++
++    AVBufferSrcParameters* params = av_buffersrc_parameters_alloc();
++    if (!params)
++        return false;
++    params->format        = AV_PIX_FMT_DRM_PRIME;
++    params->time_base     = (TimeBase.num > 0 && TimeBase.den > 0) ? TimeBase : AVRational { 1, 1 };
++    params->width         = Frame->width;
++    params->height        = Frame->height;
++    params->hw_frames_ctx = Frame->hw_frames_ctx;
++    int ret = av_buffersrc_parameters_set(m_source, params);
++    av_freep(reinterpret_cast<void*>(&params));
++    if (ret < 0 || avfilter_init_str(m_source, nullptr) < 0)
++    {
++        LOG(VB_GENERAL, LOG_ERR, LOC + "Failed to setup buffer source");
++        return false;
++    }
++
++    // Deinterlacer
++    AVFilterContext* filter = nullptr;
++    QString args = QString("device=%1:rate=%2:capture_buffers=%3")
++        .arg(device, DoubleRate ? "field" : "frame").arg(CaptureBuffers);
++    if (avfilter_graph_create_filter(&filter, deint, "deint", args.toLocal8Bit().constData(),
++                                     nullptr, m_graph) < 0)
++    {
++        LOG(VB_GENERAL, LOG_ERR, LOC + QString("Failed to create '%1=%2'").arg(kFilterName, args));
++        return false;
++    }
++
++    // Sink
++    if (avfilter_graph_create_filter(&m_sink, buffersink, "out", nullptr, nullptr, m_graph) < 0)
++    {
++        LOG(VB_GENERAL, LOG_ERR, LOC + "Failed to create buffer sink");
++        return false;
++    }
++
++    if ((avfilter_link(m_source, 0, filter, 0) < 0) || (avfilter_link(filter, 0, m_sink, 0) < 0))
++    {
++        LOG(VB_GENERAL, LOG_ERR, LOC + "Failed to link filters");
++        return false;
++    }
++
++    // N.B. This opens the V4L2 device
++    if (avfilter_graph_config(m_graph, nullptr) < 0)
++    {
++        LOG(VB_GENERAL, LOG_ERR, LOC + QString("Failed to configure '%1=%2'").arg(kFilterName, args));
++        return false;
++    }
++
++    m_framesData    = Frame->hw_frames_ctx->data;
++    m_width         = Frame->width;
++    m_height        = Frame->height;
++    m_doubleRate    = DoubleRate;
++    m_topFieldFirst = (Frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
++    m_generation    = ++s_generation;
++    if (m_generation == 0)
++        m_generation = ++s_generation;
++    success = true;
++
++    LOG(VB_GENERAL, LOG_INFO, LOC + QString("Created %1 V4L2 deinterlacer (%2x%3 %4 %5 capture buffers %6)")
++        .arg(DoubleRate ? "2x" : "1x").arg(m_width).arg(m_height)
++        .arg(m_topFieldFirst ? "TFF" : "BFF", device).arg(CaptureBuffers));
++    return true;
++}
++
++/*! \brief Add a decoded frame to the deinterlacer.
++ *
++ * \note The caller retains its reference to Frame.
++*/
++int MythV4L2Deinterlacer::Push(AVFrame* Frame)
++{
++    if (!m_source || !Frame)
++        return AVERROR(EINVAL);
++    return av_buffersrc_add_frame_flags(m_source, Frame, AV_BUFFERSRC_FLAG_KEEP_REF);
++}
++
++int MythV4L2Deinterlacer::Pull(AVFrame* Frame)
++{
++    if (!m_sink || !Frame)
++        return AVERROR(EINVAL);
++    return av_buffersink_get_frame(m_sink, Frame);
++}
+diff --git a/mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.h b/mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.h
+new file mode 100644
+index 0000000..0a0ed7b
+--- /dev/null
++++ b/mythtv/libs/libmythtv/decoders/mythv4l2deinterlacer.h
+@@ -0,0 +1,59 @@
++#ifndef MYTHV4L2DEINTERLACER_H
++#define MYTHV4L2DEINTERLACER_H
++
++// Qt
++#include <QString>
++
++// FFmpeg
++extern "C" {
++#include "libavutil/frame.h"
++#include "libavutil/rational.h"
++}
++
++struct AVFilterGraph;
++struct AVFilterContext;
++
++/*! \class MythV4L2Deinterlacer
++ *  \brief Wraps the FFmpeg deinterlace_v4l2m2m filter for DRM PRIME frames.
++ *
++ * The filter passes DRM PRIME frames to a V4L2 memory to memory deinterlacer
++ * in the kernel (e.g. Allwinner sun8i-di, Amlogic and Rockchip deinterlacers)
++ * and returns deinterlaced DRM PRIME frames - so the frames never leave
++ * hardware/dmabuf memory.
++ *
++ * \note This class is not thread safe. It is expected to be used from the
++ * decoder thread only (with the codec lock held).
++*/
++class MythV4L2Deinterlacer
++{
++  public:
++    MythV4L2Deinterlacer() = default;
++   ~MythV4L2Deinterlacer();
++
++    static bool    Available();
++    static QString Device();
++
++    bool Create     (const AVFrame* Frame, bool DoubleRate, int CaptureBuffers, AVRational TimeBase);
++    void Destroy    ();
++    bool IsActive   () const { return m_graph != nullptr; }
++    bool DoubleRate () const { return m_doubleRate; }
++    uint Generation () const { return m_generation; }
++    bool Matches    (const AVFrame* Frame) const;
++    int  Push       (AVFrame* Frame);
++    int  Pull       (AVFrame* Frame);
++
++  private:
++    Q_DISABLE_COPY(MythV4L2Deinterlacer)
++
++    AVFilterGraph*   m_graph         { nullptr };
++    AVFilterContext* m_source        { nullptr };
++    AVFilterContext* m_sink          { nullptr };
++    const void*      m_framesData    { nullptr };
++    int              m_width         { 0 };
++    int              m_height        { 0 };
++    bool             m_doubleRate    { false };
++    bool             m_topFieldFirst { true };
++    uint             m_generation    { 0 };
++};
++
++#endif
+diff --git a/mythtv/libs/libmythtv/libmythtv.pro b/mythtv/libs/libmythtv/libmythtv.pro
+index 7bf4399..bc34833 100644
+--- a/mythtv/libs/libmythtv/libmythtv.pro
++++ b/mythtv/libs/libmythtv/libmythtv.pro
+@@ -625,6 +625,8 @@ using_frontend {
+ 
+     HEADERS += decoders/mythdrmprimecontext.h
+     SOURCES += decoders/mythdrmprimecontext.cpp
++    HEADERS += decoders/mythv4l2deinterlacer.h
++    SOURCES += decoders/mythv4l2deinterlacer.cpp
+ 
+     using_vulkan {
+         HEADERS += vulkan/mythvideovulkan.h
+diff --git a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
+index 41de80f..467c199 100644
+--- a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
++++ b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
+@@ -146,6 +146,20 @@ MythDRMPRIMEInterop::Acquire(MythRenderOpenGL *Context,
+         return result;
+ #endif
+ 
++    // Textures are cached by descriptor address. Buffer pools that are recreated
++    // (e.g. by the V4L2 deinterlacer) may reuse addresses for different buffers -
++    // and cached EGL images keep the old buffers alive - so start again.
++    if (Frame->m_hwBufferGeneration != m_bufferGeneration)
++    {
++        if (!m_openglTextures.isEmpty())
++        {
++            LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Buffer generation changed (%1->%2) - clearing texture cache")
++                .arg(m_bufferGeneration).arg(Frame->m_hwBufferGeneration));
++            DeleteTextures();
++        }
++        m_bufferGeneration = Frame->m_hwBufferGeneration;
++    }
++
+     bool firstpass  = m_openglTextures.isEmpty();
+     bool interlaced = is_interlaced(Scan);
+     bool composed   = static_cast<uint>(drmdesc->nb_layers) == 1 && m_composable;
+diff --git a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h
+index 4803305..07747aa 100644
+--- a/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h
++++ b/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.h
+@@ -31,6 +31,7 @@ class MythDRMPRIMEInterop : public MythOpenGLInterop, public MythEGLDMABUF
+     AVDRMFrameDescriptor* VerifyBuffer(MythRenderOpenGL *Context, MythVideoFrame *Frame);
+     bool m_deinterlacing { false };
+     bool m_composable    { true  };
++    uint m_bufferGeneration { 0 };
+ 
+ #if CONFIG_DRM_VIDEO
+     bool HandleDRMVideo(MythVideoColourSpace* ColourSpace, MythVideoFrame* Frame,
+diff --git a/mythtv/libs/libmythtv/videobuffers.cpp b/mythtv/libs/libmythtv/videobuffers.cpp
+index e62a702..fde80da 100644
+--- a/mythtv/libs/libmythtv/videobuffers.cpp
++++ b/mythtv/libs/libmythtv/videobuffers.cpp
+@@ -12,6 +12,7 @@
+ #include "fourcc.h"
+ #include "mythcodecid.h"
+ #include "videobuffers.h"
++#include "decoders/mythv4l2deinterlacer.h"
+ 
+ // FFmpeg
+ extern "C" {
+@@ -227,8 +228,10 @@ void VideoBuffers::SetDeinterlacingFlags(MythVideoFrame &Frame, MythDeintType Si
+             Frame.m_deinterlaceAllowed = kSoftware | kShader;
+     }
+     else if (FMT_DRMPRIME == Frame.m_type)
+-    {   // NOLINT(bugprone-branch-clone)
+-        Frame.m_deinterlaceAllowed = kShader; // No driver deint - if RGBA frames are returned, shaders will be disabled
++    {
++        // Driver deinterlacing via the V4L2 M2M deinterlacer (FFmpeg deinterlace_v4l2m2m),
++        // when available. If RGBA frames are returned, shaders will be disabled.
++        Frame.m_deinterlaceAllowed = MythV4L2Deinterlacer::Available() ? (kShader | kDriver) : kShader;
+     }
+     else if (FMT_MMAL == Frame.m_type)
+     {
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

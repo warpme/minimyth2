@@ -100,23 +100,20 @@ PATCHFILES += 0173-ffmpeg-v4l2request-report-capture-errors.patch
 # myth egl dmabuff not supports afbc so commented: PATCHFILES += 0174-ffmpeg-v4l2request-add-amlogic-afbc-am21c-support.patch
 # fix for myth wrongly selects sw. libav1d instead of v4l2_reques hw av1 decoder
 PATCHFILES += 0175-libmythtv-decoders-use-native-av1-decoder-for-v4l2-request.patch
-# hardware DI support
-PATCHFILES += 0180-FFmpeg-configure-add-dependencies-for-deinterlace_v4.patch
-PATCHFILES += 0181-FFmpeg-deinterlace_v4l2m2m-fix-fd-leak-and-uninit-cr.patch
-PATCHFILES += 0182-FFmpeg-deinterlace_v4l2m2m-validate-input-layout-and.patch
-PATCHFILES += 0183-FFmpeg-deinterlace_v4l2m2m-tolerate-drivers-priming-.patch
-PATCHFILES += 0184-FFmpeg-deinterlace_v4l2m2m-add-device-buffer-count-a.patch
-PATCHFILES += 0185-MythTV-MythVideoFrame-add-buffer-generation-and-V4L2.patch
-PATCHFILES += 0186-MythTV-MythCodecContext-add-DecoderFlushed-hook.patch
-PATCHFILES += 0187-MythTV-add-MythV4L2Deinterlacer-helper.patch
-PATCHFILES += 0188-MythTV-MythDRMPRIMEContext-use-V4L2-M2M-deinterlacer.patch
-PATCHFILES += 0189-MythTV-VideoBuffers-allow-driver-deinterlacing-for-D.patch
-PATCHFILES += 0190-MythTV-MythDRMPRIMEInterop-clear-texture-cache-on-ne.patch
-PATCHFILES += 0191-MythTV-MythVideoDRM-handle-recreated-buffer-pools.patch
-PATCHFILES += 0192-MythTV-use-V4L2-deinterlacer-for-direct-to-plane-ren.patch
-PATCHFILES += 0193-MythTV-use-the-refresh-rate-of-the-current-video-mod.patch
-PATCHFILES += 0194-MythTV-lock-frame-presentation-to-vsync.patch
-PATCHFILES += 0195-FFmpeg-deinterlace_v4l2m2m-hold-input-frames-until-t.patch
+# ffmpeg hw DI support
+PATCHFILES += 0180-FFmpeg-configure-add-dependencies-of-the-deinterlace.patch
+PATCHFILES += 0181-FFmpeg-deinterlace_v4l2m2m-robustness-fixes.patch
+PATCHFILES += 0182-FFmpeg-deinterlace_v4l2m2m-add-device-buffer-count-a.patch
+PATCHFILES += 0183-FFmpeg-deinterlace_v4l2m2m-support-temporal-deinterl.patch
+PATCHFILES += 0184-FFmpeg-deinterlace_v4l2m2m-add-timing-statistics.patch
+# mythtv hardware DI support
+PATCHFILES += 0185-MythTV-add-hooks-for-hardware-deinterlacing-in-the-d.patch
+PATCHFILES += 0186-MythTV-use-the-V4L2-M2M-deinterlacer-for-DRM-PRIME-v.patch
+PATCHFILES += 0187-MythTV-V4L2-deinterlacing-with-direct-to-plane-rende.patch
+PATCHFILES += 0188-MythTV-use-the-refresh-rate-of-the-current-video-mod.patch
+PATCHFILES += 0189-MythTV-MythDRMDevice-add-GetLastVblank.patch
+PATCHFILES += 0190-MythTV-lock-frame-presentation-to-vsync.patch
+PATCHFILES += 0191-MythTV-MythDRMPRIMEContext-add-decode-timing-statist.patch
 endif
 # Mediamonitor patches
 PATCHFILES += 0200-Mediamonitor-Exclude-minimyth-from-mediamonitor-paths.patch

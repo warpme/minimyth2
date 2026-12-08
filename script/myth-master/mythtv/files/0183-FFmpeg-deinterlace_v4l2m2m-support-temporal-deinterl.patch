@@ -5,34 +5,31 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 
 
-From 462ec48be031707c70a04db925e8b194d3d49d07 Mon Sep 17 00:00:00 2001
+From 22523b438ae6490c7c62c4bf9ea0631839e64738 Mon Sep 17 00:00:00 2001
 From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
-Date: Fri, 4 Dec 2026 15:24:02 +0000
-Subject: [PATCH] FFmpeg: deinterlace_v4l2m2m: hold input frames until the
- driver returns them
+Date: Tue, 8 Dec 2026 14:02:23 +0000
+Subject: [PATCH] FFmpeg: deinterlace_v4l2m2m: support temporal deinterlacers
 
-The filter only kept references to the current and the previous input
-frame. Deinterlacers using temporal references, such as the Allwinner
-DI300 (H616), keep earlier input buffers queued and read them when
-producing later output. The corresponding frames had already been
-released, so the decoder reused their buffers for new frames while the
-deinterlacer still used them as references. The output then mixed in
-fields from several frames in the future: ghosting, and frames jumping
-ahead in time and back (on a scrolling ticker: steps of ~13 fields
-forward and back every few frames).
+Temporal (motion adaptive) deinterlacers such as the Allwinner DI300 in
+H616 keep previous input frames as references after returning their
+OUTPUT buffers. The filter released the input AVFrame as soon as the
+output was produced, so the decoder reused and overwrote the buffer
+while the driver still read from it: ghosting and fields from frames
+jumping ahead. Hold each input frame in its OUTPUT buffer until the
+driver dequeues that buffer; the maximum number of frames held is
+reported at verbose level.
 
-Keep a reference to each input frame in its OUTPUT buffer and release
-it only when the driver has returned (dequeued) the buffer, or when
-streaming is stopped. Log (verbose) the maximum number of input frames
-held by the driver.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+The first field of an input frame is timestamped between the previous
+and the current input frame. After a (re)start there is no previous
+frame and it was output without a timestamp, which made e.g. the trim
+filter (ffmpeg -t) end the stream immediately. Place it one field period
+before the second field instead.
 ---
- .../libavfilter/vf_deinterlace_v4l2m2m.c      | 47 +++++++++++++++++--
- 1 file changed, 43 insertions(+), 4 deletions(-)
+ .../libavfilter/vf_deinterlace_v4l2m2m.c      | 64 +++++++++++++++++--
+ 1 file changed, 60 insertions(+), 4 deletions(-)
 
 diff --git a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
-index 2034a11..cecb91a 100644
+index 03e069c..23ecfcc 100644
 --- a/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
 +++ b/mythtv/external/FFmpeg/libavfilter/vf_deinterlace_v4l2m2m.c
 @@ -68,6 +68,8 @@ typedef struct V4L2Buffer {
@@ -118,6 +115,33 @@ index 2034a11..cecb91a 100644
  	if (ctx->cur_in_frame)
  		av_frame_free(&ctx->cur_in_frame);
  
+@@ -865,6 +904,23 @@ static int deint_v4l2m2m_dequeue(AVFilterContext *avctx, AVFrame *input_frame)
+     if (input_frame->pts != AV_NOPTS_VALUE)
+         pts[1] = input_frame->pts * 2;
+ 
++    /*
++     * No previous input (first frame, or after a flush): place the first field
++     * one field period before the second, using the frame duration (in the input
++     * time base this equals a field period in the output time base). A frame
++     * without timestamp makes e.g. trim (ffmpeg -t) end the stream at once.
++     */
++    if (pts[0] == AV_NOPTS_VALUE && pts[1] != AV_NOPTS_VALUE) {
++        AVFilterLink *inlink = avctx->inputs[0];
++        FilterLink   *fl     = ff_filter_link(inlink);
++        int64_t       dur    = input_frame->duration;
++
++        if (dur <= 0 && fl->frame_rate.num > 0 && fl->frame_rate.den > 0)
++            dur = av_rescale_q(1, av_inv_q(fl->frame_rate), inlink->time_base);
++        if (dur > 0)
++            pts[0] = pts[1] - dur;
++    }
++
+     /*
+      * The driver is expected to return two frames (one per field) for each
+      * input frame. A driver using temporal references may return fewer
+-- 
+2.34.1
+
 --
 
 MiniMyth2

@@ -1,0 +1,85 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From a9439c16bb2a455d67630799cdd74da31bf3cd37 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Tue, 8 Dec 2026 14:02:23 +0000
+Subject: [PATCH] MythTV: MythDRMPRIMEContext: add decode timing statistics
+
+With -v playback:debug, log every 250 frames the average and maximum
+time to receive a (deinterlaced) frame and how many took over 20ms, and
+whether the V4L2 deinterlacer runs at single or double rate.
+---
+ .../decoders/mythdrmprimecontext.cpp          | 29 +++++++++++++++++++
+ .../libmythtv/decoders/mythdrmprimecontext.h  |  7 +++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
+index ef692e4..fe4f28d 100644
+--- a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
++++ b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.cpp
+@@ -292,6 +292,35 @@ void MythDRMPRIMEContext::DecoderFlushed()
+  * and field order.
+ */
+ int MythDRMPRIMEContext::FilteredReceiveFrame(AVCodecContext *Context, AVFrame *Frame)
++{
++    if (!VERBOSE_LEVEL_CHECK(VB_PLAYBACK, LOG_DEBUG))
++        return ReceiveAndDeinterlace(Context, Frame);
++
++    // Time how long it takes to return a decoded (and deinterlaced) frame. N.B. This
++    // includes waiting for the decoder, so it is only meaningful with a full packet queue.
++    auto start = std::chrono::steady_clock::now();
++    int ret = ReceiveAndDeinterlace(Context, Frame);
++    if (ret == 0)
++    {
++        auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++        m_statFrames++;
++        m_statSumUs += us;
++        m_statMaxUs = std::max<int64_t>(m_statMaxUs, us);
++        if (us > 20000)
++            m_statSlow++;
++        if (m_statFrames >= 250)
++        {
++            LOG(VB_PLAYBACK, LOG_DEBUG, LOC + QString("Receive stats: %1 frames (deinterlacer %2), avg/max %3/%4ms, >20ms: %5")
++                .arg(m_statFrames).arg(m_deinterlacer.IsActive() ? (m_deinterlacer.DoubleRate() ? "2x" : "1x") : "off")
++                .arg(m_statSumUs / m_statFrames / 1000.0, 0, 'f', 1).arg(m_statMaxUs / 1000.0, 0, 'f', 1).arg(m_statSlow));
++            m_statFrames = m_statSlow = 0;
++            m_statSumUs = m_statMaxUs = 0;
++        }
++    }
++    return ret;
++}
++
++int MythDRMPRIMEContext::ReceiveAndDeinterlace(AVCodecContext *Context, AVFrame *Frame)
+ {
+     m_lastFrameFiltered = false;
+ 
+diff --git a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h
+index c6c3597..468ff0b 100644
+--- a/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h
++++ b/mythtv/libs/libmythtv/decoders/mythdrmprimecontext.h
+@@ -51,6 +51,13 @@ class MythDRMPRIMEContext : public MythCodecContext
+ 
+   private:
+     void DestroyDeinterlacer();
++    int  ReceiveAndDeinterlace(AVCodecContext *Context, AVFrame *Frame);
++
++    // Decode (and deinterlace) timing statistics (logged with -v playback:debug)
++    int     m_statFrames    { 0 };
++    int     m_statSlow      { 0 };
++    int64_t m_statSumUs     { 0 };
++    int64_t m_statMaxUs     { 0 };
+ 
+     // V4L2 M2M (driver) deinterlacing via the FFmpeg deinterlace_v4l2m2m filter
+     MythV4L2Deinterlacer m_deinterlacer;
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+
