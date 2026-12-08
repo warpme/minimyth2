@@ -669,6 +669,7 @@ PATCHFILES += 3591-pmdomain-rockchip-Don-t-put-an-error-pointer-on-cloc.patch
 PATCHFILES += 3592-net-phy-rockchip-Add-support-for-the-RK3528-integrat.patch
 PATCHFILES += 3593-net-phy-ac200-Don-t-claim-the-RK3528-integrated-FEPH.patch
 PATCHFILES += 3594-net-stmmac-dwmac-rk-Apply-the-RK3528-FEPHY-bandgap-t.patch
+PATCHFILES += 3595-media-rockchip-iep2-Add-support-for-RK3528.patch
 # rk35xx dtsi additions
 PATCHFILES += 3600-arm64-dts-rockchip-enable-usb2-usb3-sata-audio-in-rk35xx.dtsi.patch
 PATCHFILES += 3601-arm64-dtsi-rockchip-rk356x-disable-vepu-rga-enable-dfi.patch
@@ -690,6 +691,7 @@ PATCHFILES += 3621-arm64-dts-rockchip-rk3528-Add-the-FEPHY-trim-cells.patch
 PATCHFILES += 3622-arm64-dtsi-rockchip-rk3588-Add-IEP2-and-IOMMU-nodes.patch
 PATCHFILES += 3623-arm64-dtsi-rockchip-rk3576-Add-IEP2-and-IOMMU-nodes.patch
 PATCHFILES += 3624-arm64-dtsi-rockchip-rk356x-Add-IEP2-and-IOMMU-nodes.patch
+PATCHFILES += 3625-arm64-dtsi-rockchip-rk3528-Add-IEP2-and-IOMMU-nodes.patch
 # rk3588 overlays
 PATCHFILES += 3650-arm64-dts-rockchip-rk3588-add-useful-overlays.patch
 # rk35xx board dts additions
