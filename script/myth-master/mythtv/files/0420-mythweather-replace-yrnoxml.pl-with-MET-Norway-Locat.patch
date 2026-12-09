@@ -1,0 +1,1156 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 4f9adc66a6e89230663372f5ae32307b350feb20 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <AUTHOR_EMAIL>
+Date: Wed, 9 Dec 2026 13:29:12 +0000
+Subject: [PATCH] mythweather: replace yrnoxml.pl with MET Norway
+ Locationforecast 2.0 grabber
+
+yr.no has shut down its place-name based XML feeds (forecast.xml /
+varsel.xml on www.yr.no and api.yr.no) together with the location
+search used by yrnoxml.pl, so the no_yrno grabber no longer returns any
+data. The only supported interface is now MET Norway's
+Locationforecast 2.0 API (https://api.met.no/weatherapi/locationforecast/2.0/),
+which takes coordinates instead of place names.
+
+Replace yrnoxml.pl with metno.py, a new grabber written in Python 3
+using only the standard library (urllib, json, gzip, zoneinfo), so no
+extra Perl/CPAN modules (LWP HTTPS support, XML::XPath, DateTime) are
+needed:
+
+- forecast data from the "complete" endpoint (JSON), which provides
+  6-hour min/max temperatures and apparent temperature, plus wind
+  gusts and precipitation probability where MET Norway has them
+  (currently the Nordic area)
+- follows the api.met.no terms of service: identifying User-Agent,
+  HTTPS with gzip, coordinates limited to 4 decimals, response caching
+  honouring Expires and conditional requests with If-Modified-Since,
+  a warning on HTTP 203 (deprecated product), and falls back to the
+  cached forecast when the network is unavailable
+- location search (-l) uses the yr.no location search, falls back to
+  OpenStreetMap Nominatim and also accepts "lat,lon"
+- location IDs have the form lat,lon,altitude,timezone,name with the
+  time zone and name percent-encoded, so they need no lookup at
+  retrieval time, are safe in the unquoted "sh -c" command line
+  MythWeather builds, contain no "::" and fit weatherdatalayout.location
+  (VARCHAR(128))
+- old yrnoxml.pl IDs (Country/Region/Place) are resolved once through
+  the location search and cached, so existing setups keep working
+- now also provides the Current Conditions screen and real low
+  temperatures for the 3/6 day forecasts; values the API does not
+  provide (visibility, and outside the Nordic area gusts and
+  precipitation probability) are returned as "---" so MythWeather
+  leaves them blank
+- day names are returned as DaysOfWeek numbers so MythWeather
+  translates them, and times use the location's time zone
+- the source is named "MET-Norway", as the MET Norway terms do not
+  allow "Yr" in the name of third-party services; data is credited
+  as CC BY 4.0
+---
+ .../mythweather/mythweather/scripts/Makefile  |   2 +-
+ .../scripts/{no_yrno => metno}/Makefile       |   2 +-
+ .../mythweather/scripts/metno/metno.py        | 697 ++++++++++++++++++
+ .../mythweather/scripts/no_yrno/yrnoxml.pl    | 351 ---------
+ 4 files changed, 699 insertions(+), 353 deletions(-)
+ rename mythplugins/mythweather/mythweather/scripts/{no_yrno => metno}/Makefile (63%)
+ create mode 100755 mythplugins/mythweather/mythweather/scripts/metno/metno.py
+ delete mode 100755 mythplugins/mythweather/mythweather/scripts/no_yrno/yrnoxml.pl
+
+diff --git a/mythplugins/mythweather/mythweather/scripts/Makefile b/mythplugins/mythweather/mythweather/scripts/Makefile
+index 210dd3b..fe1d40e 100644
+--- a/mythplugins/mythweather/mythweather/scripts/Makefile
++++ b/mythplugins/mythweather/mythweather/scripts/Makefile
+@@ -1,6 +1,6 @@
+ include ../../../mythconfig.mak
+ 
+-SUBDIRS  = ca_envcan no_yrno uk_metoffice us_nws wunderground
++SUBDIRS  = ca_envcan metno uk_metoffice us_nws wunderground
+ 
+ # Do not change anything below this line unless you really know what you are
+ # doing.
+diff --git a/mythplugins/mythweather/mythweather/scripts/no_yrno/Makefile b/mythplugins/mythweather/mythweather/scripts/metno/Makefile
+similarity index 63%
+rename from mythplugins/mythweather/mythweather/scripts/no_yrno/Makefile
+rename to mythplugins/mythweather/mythweather/scripts/metno/Makefile
+index a58449a..245379c 100644
+--- a/mythplugins/mythweather/mythweather/scripts/no_yrno/Makefile
++++ b/mythplugins/mythweather/mythweather/scripts/metno/Makefile
+@@ -1,5 +1,5 @@
+ DATA     = 
+-SCRIPTS  = yrnoxml.pl
++SCRIPTS  = metno.py
+ 
+ include ../Makefile.inc
+ 
+diff --git a/mythplugins/mythweather/mythweather/scripts/metno/metno.py b/mythplugins/mythweather/mythweather/scripts/metno/metno.py
+new file mode 100755
+index 0000000..d23c6de
+--- /dev/null
++++ b/mythplugins/mythweather/mythweather/scripts/metno/metno.py
+@@ -0,0 +1,697 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++#
++# MythWeather grabber for the MET Norway Locationforecast 2.0 API
++# (https://api.met.no/weatherapi/locationforecast/2.0/).
++#
++# Replaces the old yrnoxml.pl, which used the place-name based yr.no XML
++# feeds (forecast.xml / varsel.xml) that have been shut down.
++#
++# Weather data: MET Norway, licensed under CC BY 4.0.
++# Location search: yr.no location search, falling back to OpenStreetMap
++# Nominatim (data (c) OpenStreetMap contributors, ODbL).
++#
++# Only the Python 3 standard library is used (Python >= 3.9 recommended for
++# zoneinfo; older versions fall back to the host's local time zone).
++#
++# Location IDs produced by "-l" and accepted on retrieval:
++#
++#     <lat>,<lon>,<altitude>,<time zone>,<display name>
++#
++# e.g. 52.2298,21.0118,114,Europe%2FWarsaw,Warsaw%2C%20Poland
++#
++# The time zone and display name are percent-encoded so the ID contains only
++# characters that are safe in an unquoted /bin/sh command line (MythWeather
++# runs grabbers through "sh -c" without quoting) and no "::".  Altitude and
++# time zone may be empty.  IDs of the old yrnoxml.pl ("Country/Region/Place")
++# are resolved once through the yr.no location search and then cached.
++#
++# Usage (see ../README):
++#     metno.py -v | -t | -T | -l <search> | -u SI|ENG [-d dir] [-D] <location>
++
++import datetime as dt
++import email.utils
++import getopt
++import gzip
++import hashlib
++import json
++import math
++import os
++import re
++import sys
++import tempfile
++import time
++import urllib.error
++import urllib.parse
++import urllib.request
++
++try:
++    from zoneinfo import ZoneInfo
++except ImportError:  # Python < 3.9
++    ZoneInfo = None
++
++NAME = "MET-Norway"
++VERSION = "1.0"
++AUTHOR = "MythTV"
++CONTACT = "mythtv-dev@mythtv.org"
++
++# api.met.no requires an identifying User-Agent with contact information.
++USER_AGENT = "MythTV-MythWeather-metno/%s (+https://www.mythtv.org)" % VERSION
++
++# Locationforecast is updated hourly in the Nordic area and every 6 hours
++# elsewhere; the HTTP Expires header is honoured as well (see fetch_cached).
++UPDATE_TIMEOUT = 30 * 60
++RETRIEVE_TIMEOUT = 30
++HTTP_TIMEOUT = 20
++
++FORECAST_URL = "https://api.met.no/weatherapi/locationforecast/2.0/complete"
++YR_SEARCH_URL = "https://www.yr.no/api/v0/locations/search"
++NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
++
++COPYRIGHT = "Weather data from MET Norway (api.met.no), CC BY 4.0"
++
++MISSING = "---"  # MythWeather ignores items with this value
++
++TYPES = [
++    "cclocation", "station_id", "latitude", "longitude", "altitude",
++    "observation_time", "updatetime", "copyright", "copyrightlogo",
++    # Current Conditions
++    "weather", "weather_icon", "temp", "appt", "relative_humidity",
++    "pressure", "wind_dir", "wind_spdgst", "visibility",
++    # Three / Six Day Forecast
++    "3dlocation", "6dlocation",
++] + ["%s-%d" % (k, i) for k in ("date", "icon", "high", "low")
++     for i in range(6)] + [
++    # 18 Hour Forecast
++    "18hrlocation",
++] + ["%s-%d" % (k, i) for k in ("time", "18icon", "temp", "pop")
++     for i in range(6)]
++
++debug = False
++logdir = None
++
++
++def log(msg):
++    if not debug or not logdir:
++        return
++    try:
++        with open(os.path.join(logdir, "metno.log"), "a",
++                  encoding="utf-8") as f:
++            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
++    except OSError:
++        pass
++
++
++def die(msg):
++    log("ERROR: " + msg)
++    sys.stderr.write("%s: %s\n" % (os.path.basename(sys.argv[0]), msg))
++    sys.exit(1)
++
++
++# ---------------------------------------------------------------------------
++# HTTP helpers
++# ---------------------------------------------------------------------------
++
++def http_get(url, headers=None):
++    """Return (status, headers, body). 304 is returned, not raised."""
++    hdrs = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip",
++            "Accept-Language": "en"}
++    if headers:
++        hdrs.update(headers)
++    log("GET " + url)
++    req = urllib.request.Request(url, headers=hdrs)
++    try:
++        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
++            body = resp.read()
++            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
++                body = gzip.decompress(body)
++            return resp.status, resp.headers, body
++    except urllib.error.HTTPError as e:
++        if e.code == 304:
++            return 304, e.headers, b""
++        raise
++
++
++def atomic_write(path, data):
++    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".metno-")
++    try:
++        with os.fdopen(fd, "wb") as f:
++            f.write(data)
++        os.replace(tmp, path)
++    except BaseException:
++        try:
++            os.unlink(tmp)
++        except OSError:
++            pass
++        raise
++
++
++def http_date(value):
++    try:
++        return email.utils.parsedate_to_datetime(value).timestamp()
++    except (TypeError, ValueError, IndexError):
++        return None
++
++
++def fetch_cached(url, cachefile):
++    """Fetch url honouring Expires / Last-Modified (api.met.no TOS).
++
++    The body is kept in cachefile and the caching headers in cachefile.meta.
++    On a network error a stale cached copy is used if there is one.
++    """
++    metafile = cachefile + ".meta"
++    meta = {}
++    try:
++        with open(metafile, encoding="utf-8") as f:
++            meta = json.load(f)
++    except (OSError, ValueError):
++        pass
++    have_cache = os.path.exists(cachefile)
++    now = time.time()
++
++    if have_cache and now < meta.get("expires", 0):
++        log("using cache " + cachefile)
++        with open(cachefile, "rb") as f:
++            return f.read()
++
++    headers = {}
++    if have_cache and meta.get("last_modified"):
++        headers["If-Modified-Since"] = meta["last_modified"]
++
++    try:
++        status, rhdrs, body = http_get(url, headers)
++    except (urllib.error.URLError, OSError, ValueError) as e:
++        if have_cache:
++            log("fetch failed (%s), using stale cache" % e)
++            with open(cachefile, "rb") as f:
++                return f.read()
++        die("cannot retrieve %s: %s" % (url, e))
++
++    if status == 203:
++        log("WARNING: %s reports this API version as deprecated" % url)
++        sys.stderr.write("warning: api.met.no reports Locationforecast 2.0 "
++                         "as deprecated (HTTP 203)\n")
++
++    expires = http_date(rhdrs.get("Expires")) or (now + UPDATE_TIMEOUT)
++    newmeta = {"expires": expires,
++               "last_modified": rhdrs.get("Last-Modified")
++               or meta.get("last_modified")}
++
++    if status == 304:
++        log("not modified, keeping cached forecast")
++        with open(cachefile, "rb") as f:
++            body = f.read()
++    else:
++        log("HTTP %d, %d bytes" % (status, len(body)))
++        atomic_write(cachefile, body)
++    atomic_write(metafile, json.dumps(newmeta).encode("utf-8"))
++    return body
++
++
++# ---------------------------------------------------------------------------
++# Location IDs and search
++# ---------------------------------------------------------------------------
++
++def q(s):
++    return urllib.parse.quote(s or "", safe="")
++
++
++# weatherdatalayout.location is VARCHAR(128)
++MAX_ID_LEN = 128
++
++
++def make_id(lat, lon, alt, tz, name):
++    alt = "" if alt is None else str(int(round(float(alt))))
++    head = "%.4f,%.4f,%s,%s," % (float(lat), float(lon), alt, q(tz))
++    name = name or ""
++    while name and len(head) + len(q(name)) > MAX_ID_LEN:
++        name = name[:-1]
++    return head + q(name.rstrip(", "))
++
++
++def parse_id(loc):
++    """Return dict(lat, lon, alt, tz, name) or None if loc is not our ID."""
++    parts = loc.split(",", 4)
++    if len(parts) < 2:
++        return None
++    try:
++        lat = float(parts[0])
++        lon = float(parts[1])
++    except ValueError:
++        return None
++    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
++        return None
++    alt = None
++    if len(parts) > 2 and parts[2]:
++        try:
++            alt = int(round(float(parts[2])))
++        except ValueError:
++            pass
++    tz = urllib.parse.unquote(parts[3]) if len(parts) > 3 else ""
++    name = urllib.parse.unquote(parts[4]) if len(parts) > 4 else ""
++    if not name:
++        name = "%.4f, %.4f" % (lat, lon)
++    return {"lat": lat, "lon": lon, "alt": alt, "tz": tz, "name": name}
++
++
++def yr_search(text):
++    url = "%s?%s" % (YR_SEARCH_URL,
++                     urllib.parse.urlencode({"q": text, "language": "en"}))
++    _, _, body = http_get(url, {"Accept": "application/json"})
++    data = json.loads(body.decode("utf-8"))
++    if isinstance(data, dict):
++        data = data.get("_embedded", {}).get("location", [])
++    result = []
++    for loc in data or []:
++        pos = loc.get("position") or {}
++        if "lat" not in pos or "lon" not in pos:
++            continue
++        name = loc.get("name", "")
++        country = (loc.get("country") or {}).get("name", "")
++        region = (loc.get("region") or {}).get("name", "")
++        short = ", ".join(x for x in (name, country) if x)
++        desc = ", ".join(x for x in (name, region, country) if x)
++        result.append({
++            "id": make_id(pos["lat"], pos["lon"], loc.get("elevation"),
++                          loc.get("timeZone", ""), short),
++            "desc": desc,
++            "urlPath": loc.get("urlPath", ""),
++        })
++    return result
++
++
++def nominatim_search(text):
++    url = "%s?%s" % (NOMINATIM_URL, urllib.parse.urlencode(
++        {"q": text, "format": "jsonv2", "limit": "10",
++         "addressdetails": "1", "accept-language": "en"}))
++    _, _, body = http_get(url, {"Accept": "application/json"})
++    result = []
++    for loc in json.loads(body.decode("utf-8")):
++        addr = loc.get("address") or {}
++        name = (loc.get("name") or addr.get("city") or addr.get("town")
++                or addr.get("village") or loc.get("display_name", ""))
++        country = addr.get("country", "")
++        short = ", ".join(x for x in (name, country) if x)
++        result.append({
++            "id": make_id(loc["lat"], loc["lon"], None, "", short),
++            "desc": loc.get("display_name", short),
++        })
++    return result
++
++
++def coord_search(text):
++    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$",
++                 text)
++    if not m:
++        return []
++    lat, lon = float(m.group(1)), float(m.group(2))
++    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
++        return []
++    name = "%.4f, %.4f" % (lat, lon)
++    return [{"id": make_id(lat, lon, None, "", name), "desc": name}]
++
++
++def search(text):
++    result = coord_search(text)
++    if result:
++        return result
++    try:
++        result = yr_search(text)
++    except Exception as e:  # undocumented API: never let it break search
++        log("yr.no search failed: %s" % e)
++        result = []
++    if not result:
++        try:
++            result = nominatim_search(text)
++        except Exception as e:
++            log("nominatim search failed: %s" % e)
++            result = []
++    return result
++
++
++def norm_path(p):
++    return re.sub(r"[\s_]+", " ", urllib.parse.unquote(p)).strip("/ ").lower()
++
++
++def resolve_legacy(loc, cachedir):
++    """Map an old yrnoxml.pl ID (Country/Region/Place) to a new one."""
++    key = hashlib.sha1(loc.encode("utf-8")).hexdigest()[:16]
++    cachefile = os.path.join(cachedir, "legacy-%s.txt" % key)
++    try:
++        with open(cachefile, encoding="utf-8") as f:
++            newid = f.read().strip()
++        if parse_id(newid):
++            return newid
++    except OSError:
++        pass
++
++    place = re.sub(r"[_+]", " ",
++                   urllib.parse.unquote(loc.rstrip("/").split("/")[-1]))
++    log("resolving legacy location '%s' via search for '%s'" % (loc, place))
++    try:
++        cands = yr_search(place)
++    except Exception as e:
++        die("cannot resolve old yr.no location '%s': %s" % (loc, e))
++    if not cands:
++        die("old yr.no location '%s' not found, please reconfigure "
++            "MythWeather" % loc)
++    want = norm_path(loc)
++    best = next((c for c in cands if norm_path(c["urlPath"]) == want),
++                cands[0])
++    log("legacy location '%s' -> %s" % (loc, best["id"]))
++    try:
++        atomic_write(cachefile, best["id"].encode("utf-8"))
++    except OSError:
++        pass
++    return best["id"]
++
++
++# ---------------------------------------------------------------------------
++# Weather symbols
++# ---------------------------------------------------------------------------
++
++def base_symbol(code):
++    code = re.sub(r"_(day|night|polartwilight)$", "", code or "")
++    # api.met.no keeps two historical typos in its symbol codes
++    return code.replace("lightssleet", "lightsleet") \
++               .replace("lightssnow", "lightsnow")
++
++
++def symbol_icon(code):
++    c = base_symbol(code)
++    if not c:
++        return "unknown.png"
++    if "thunder" in c:
++        return "thunshowers.png"
++    if "sleet" in c:
++        return "rainsnow.png"
++    if "snow" in c:
++        return "snowshow.png" if "showers" in c else "flurries.png"
++    if "rain" in c:
++        if "showers" in c:
++            return "lshowers.png" if c.startswith("light") else "showers.png"
++        return "showers.png"
++    return {"clearsky": "sunny.png", "fair": "fair.png",
++            "partlycloudy": "pcloudy.png", "cloudy": "cloudy.png",
++            "fog": "fog.png"}.get(c, "unknown.png")
++
++
++def symbol_text(code):
++    c = base_symbol(code)
++    fixed = {"clearsky": "Clear sky", "fair": "Fair",
++             "partlycloudy": "Partly cloudy", "cloudy": "Cloudy",
++             "fog": "Fog"}
++    if c in fixed:
++        return fixed[c]
++    m = re.match(r"^(light|heavy)?(rain|sleet|snow)(showers)?(andthunder)?$",
++                 c)
++    if not m:
++        return c or MISSING
++    words = [w for w in (m.group(1), m.group(2)) if w]
++    if m.group(3):
++        words.append("showers")
++    if m.group(4):
++        words.append("and thunder")
++    return " ".join(words).capitalize()
++
++
++# ---------------------------------------------------------------------------
++# Unit conversion and formatting
++# ---------------------------------------------------------------------------
++
++def fmt_temp(c, units):
++    if c is None:
++        return MISSING
++    if units != "SI":
++        c = c * 1.8 + 32
++    return str(int(math.floor(c + 0.5)))
++
++
++def fmt_speed(ms, units):
++    if units == "SI":
++        return int(round(ms * 3.6))           # km/h
++    return int(round(ms * 2.2369363))         # mph
++
++
++def fmt_pressure(hpa, units):
++    if hpa is None:
++        return MISSING
++    if units == "SI":
++        return str(int(round(hpa)))           # hPa == mb
++    return "%.2f" % (hpa * 0.0295299830714)   # inHg
++
++
++def wind_dir(deg):
++    if deg is None:
++        return MISSING
++    names = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
++             "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
++    return names[int((deg % 360) / 22.5 + 0.5) % 16]
++
++
++def fmt_datetime(t):
++    return t.strftime("%a %b %d, %Y %H:%M")
++
++
++def parse_time(s):
++    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(
++        tzinfo=dt.timezone.utc)
++
++
++# ---------------------------------------------------------------------------
++# Forecast processing
++# ---------------------------------------------------------------------------
++
++def symbol_of(data, *blocks):
++    for b in blocks:
++        code = ((data.get(b) or {}).get("summary") or {}).get("symbol_code")
++        if code:
++            return code
++    return None
++
++
++def build(fc, loc, units, tz, now=None):
++    props = fc["properties"]
++    series = [(parse_time(e["time"]), e["data"]) for e in props["timeseries"]]
++    if not series:
++        die("empty forecast")
++
++    if now is None:
++        now = dt.datetime.now(dt.timezone.utc)
++    out = {}
++    name = loc["name"]
++    for k in ("cclocation", "3dlocation", "6dlocation", "18hrlocation"):
++        out[k] = name
++    out["station_id"] = make_id(loc["lat"], loc["lon"], loc["alt"],
++                                loc["tz"], loc["name"])
++    out["latitude"] = "%.4f" % loc["lat"]
++    out["longitude"] = "%.4f" % loc["lon"]
++    if loc["alt"] is not None:
++        alt = loc["alt"] if units == "SI" else int(round(loc["alt"] / 0.3048))
++        out["altitude"] = str(alt)
++    else:
++        out["altitude"] = MISSING
++    out["copyright"] = COPYRIGHT
++    out["copyrightlogo"] = "none"
++    out["updatetime"] = fmt_datetime(now.astimezone(tz))
++    try:
++        upd = dt.datetime.strptime(props["meta"]["updated_at"],
++                                   "%Y-%m-%dT%H:%M:%SZ").replace(
++                                       tzinfo=dt.timezone.utc)
++        out["observation_time"] = fmt_datetime(upd.astimezone(tz))
++    except (KeyError, ValueError):
++        out["observation_time"] = MISSING
++
++    # --- Current conditions: the time step covering "now" -----------------
++    cur = series[0][1]
++    for t, d in series:
++        if t <= now:
++            cur = d
++        else:
++            break
++    inst = (cur.get("instant") or {}).get("details") or {}
++    code = symbol_of(cur, "next_1_hours", "next_6_hours", "next_12_hours")
++    out["weather"] = symbol_text(code) if code else MISSING
++    out["weather_icon"] = symbol_icon(code)
++    out["temp"] = fmt_temp(inst.get("air_temperature"), units)
++    out["appt"] = fmt_temp(inst.get("apparent_air_temperature",
++                                    inst.get("air_temperature")), units)
++    rh = inst.get("relative_humidity")
++    out["relative_humidity"] = MISSING if rh is None else str(int(round(rh)))
++    out["pressure"] = fmt_pressure(inst.get("air_pressure_at_sea_level"),
++                                   units)
++    out["wind_dir"] = wind_dir(inst.get("wind_from_direction"))
++    ws = inst.get("wind_speed")
++    gust = inst.get("wind_speed_of_gust")
++    if ws is None:
++        out["wind_spdgst"] = MISSING
++    elif gust is None:
++        out["wind_spdgst"] = str(fmt_speed(ws, units))
++    else:
++        out["wind_spdgst"] = "%d (%d)" % (fmt_speed(ws, units),
++                                          fmt_speed(gust, units))
++    out["visibility"] = MISSING   # not provided by Locationforecast
++
++    # --- 18 hour forecast: 6 slots, 3 hours apart --------------------------
++    want = now.replace(minute=0, second=0, microsecond=0)
++    if want < now:
++        want += dt.timedelta(hours=1)
++    slot = 0
++    for t, d in series:
++        if slot >= 6:
++            break
++        if t < want:
++            continue
++        inst = (d.get("instant") or {}).get("details") or {}
++        out["time-%d" % slot] = t.astimezone(tz).strftime("%H:%M")
++        out["18icon-%d" % slot] = symbol_icon(
++            symbol_of(d, "next_1_hours", "next_6_hours", "next_12_hours"))
++        out["temp-%d" % slot] = fmt_temp(inst.get("air_temperature"), units)
++        pop = None
++        for b in ("next_1_hours", "next_6_hours", "next_12_hours"):
++            pop = ((d.get(b) or {}).get("details") or {}).get(
++                "probability_of_precipitation")
++            if pop is not None:
++                break
++        out["pop-%d" % slot] = MISSING if pop is None else str(
++            int(round(pop)))
++        slot += 1
++        want = t + dt.timedelta(hours=3)
++
++    # --- Daily forecast: group by local date --------------------------------
++    days = {}
++    for t, d in series:
++        inst = (d.get("instant") or {}).get("details") or {}
++        if inst.get("air_temperature") is not None:
++            days.setdefault(t.astimezone(tz).date(),
++                            {"temps": [], "syms": []})[
++                "temps"].append(inst["air_temperature"])
++        n6 = d.get("next_6_hours")
++        if n6:
++            mid = (t + dt.timedelta(hours=3)).astimezone(tz)
++            day = days.setdefault(mid.date(), {"temps": [], "syms": []})
++            det = n6.get("details") or {}
++            for k in ("air_temperature_max", "air_temperature_min"):
++                if det.get(k) is not None:
++                    day["temps"].append(det[k])
++            code = (n6.get("summary") or {}).get("symbol_code")
++            if code:
++                # prefer the period centred closest to 13:00 local time
++                day["syms"].append((abs(mid.hour + mid.minute / 60 - 13),
++                                    code))
++
++    lnow = now.astimezone(tz)
++    first = lnow.date()
++    if lnow.hour >= 18:   # too little of today left for a day summary
++        first += dt.timedelta(days=1)
++    i = 0
++    for date in sorted(days):
++        if date < first or i >= 6:
++            continue
++        day = days[date]
++        if not day["temps"]:
++            continue
++        # Sunday == 0 (DaysOfWeek enum), translated by MythWeather
++        out["date-%d" % i] = str(date.isoweekday() % 7)
++        out["high-%d" % i] = fmt_temp(max(day["temps"]), units)
++        out["low-%d" % i] = fmt_temp(min(day["temps"]), units)
++        code = min(day["syms"])[1] if day["syms"] else None
++        out["icon-%d" % i] = symbol_icon(code)
++        i += 1
++
++    return out
++
++
++def location_tz(name):
++    if name and ZoneInfo is not None:
++        try:
++            return ZoneInfo(name)
++        except Exception:
++            log("unknown time zone '%s', using local time" % name)
++    return dt.datetime.now().astimezone().tzinfo
++
++
++# ---------------------------------------------------------------------------
++# main
++# ---------------------------------------------------------------------------
++
++def main(argv):
++    global debug, logdir
++
++    try:
++        sys.stdout.reconfigure(encoding="utf-8")
++    except AttributeError:
++        pass
++
++    try:
++        opts, args = getopt.getopt(argv, "vtTlu:d:D")
++    except getopt.GetoptError as e:
++        die(str(e))
++    o = dict(opts)
++
++    if "-d" in o:
++        cachedir = o["-d"]
++    else:
++        uid = os.getuid() if hasattr(os, "getuid") else 0
++        cachedir = os.path.join(tempfile.gettempdir(), "metno-%d" % uid)
++    try:
++        os.makedirs(cachedir, mode=0o755, exist_ok=True)
++    except OSError as e:
++        die("cannot create %s: %s" % (cachedir, e))
++    debug = "-D" in o
++    logdir = cachedir
++
++    if "-v" in o:
++        print("%s,%s,%s,%s" % (NAME, VERSION, AUTHOR, CONTACT))
++        return 0
++    if "-T" in o:
++        print("%d,%d" % (UPDATE_TIMEOUT, RETRIEVE_TIMEOUT))
++        return 0
++    if "-t" in o:
++        print("\n".join(TYPES))
++        return 0
++    if "-l" in o:
++        # MythWeather does not quote the search string, so it may arrive
++        # split into several arguments.
++        text = " ".join(args).strip()
++        log("-l " + text)
++        if text:
++            for r in search(text):
++                print("%s::%s" % (r["id"], r["desc"]))
++        return 0
++
++    units = o.get("-u")
++    if units not in ("SI", "ENG") or len(args) != 1 or not args[0]:
++        die("Invalid usage: %s -u SI|ENG [-d dir] location" % sys.argv[0])
++    loc_id = args[0]
++    log("-u %s -d %s %s" % (units, cachedir, loc_id))
++
++    loc = parse_id(loc_id)
++    if loc is None:
++        loc = parse_id(resolve_legacy(loc_id, cachedir))
++
++    params = {"lat": "%.4f" % loc["lat"], "lon": "%.4f" % loc["lon"]}
++    if loc["alt"] is not None:
++        params["altitude"] = str(loc["alt"])
++    url = FORECAST_URL + "?" + urllib.parse.urlencode(params)
++    cachefile = os.path.join(cachedir, "forecast_%s_%s_%s.json"
++                             % (params["lat"], params["lon"],
++                                params.get("altitude", "")))
++    body = fetch_cached(url, cachefile)
++    try:
++        fc = json.loads(body.decode("utf-8"))
++        out = build(fc, loc, units, location_tz(loc["tz"]))
++    except (ValueError, KeyError, TypeError) as e:
++        try:
++            os.unlink(cachefile + ".meta")
++        except OSError:
++            pass
++        die("invalid forecast data: %s" % e)
++
++    for k in sorted(out):
++        print("%s::%s" % (k, out[k]))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/mythplugins/mythweather/mythweather/scripts/no_yrno/yrnoxml.pl b/mythplugins/mythweather/mythweather/scripts/no_yrno/yrnoxml.pl
+deleted file mode 100755
+index d17c8e0..0000000
+--- a/mythplugins/mythweather/mythweather/scripts/no_yrno/yrnoxml.pl
++++ /dev/null
+@@ -1,351 +0,0 @@
+-#! /usr/bin/perl
+-# vim:ts=4:sw=4:ai:et:si:sts=4
+-
+-use strict;
+-use warnings;
+-
+-use utf8;
+-
+-use LWP::UserAgent;
+-use Getopt::Std;
+-use URI::Escape;
+-use XML::XPath;
+-use XML::XPath::XMLParser;
+-use JSON;
+-use DateTime::Format::ISO8601;
+-use POSIX qw(strftime);
+-use File::Path;
+-
+-our ($opt_v, $opt_t, $opt_T, $opt_l, $opt_u, $opt_d, $opt_D); 
+-
+-my $name = 'yrno-XML';
+-my $version = 0.4;
+-my $author = 'Gavin Hurlbut';
+-my $email = 'gjhurlbu@gmail.com';
+-my $updateTimeout = 15*60;
+-my $retrieveTimeout = 30;
+-my @types = ( '3dlocation',
+-              '6dlocation', 'altitude', 'cclocation', 'copyright', 'date-0',
+-              'date-1', 'date-2', 'date-3', 'date-4', 'date-5', 'geobaseid',
+-              'high-0', 'high-1', 'high-2', 'high-3', 'high-4', 'high-5',
+-              'low-0', 'low-1', 'low-2', 'low-3', 'low-4', 'low-5',
+-              'icon-0', 'icon-1', 'icon-2', 'icon-3', 'icon-4', 'icon-5',
+-              'latitude', 'longitude', 'observation_time', 
+-              '18hrlocation', 
+-              '18icon-0', '18icon-1', '18icon-2', 
+-              '18icon-3', '18icon-4', '18icon-5', 
+-              'temp-0', 'temp-1', 'temp-2', 'temp-3', 'temp-4', 'temp-5', 
+-              'time-0', 'time-1', 'time-2', 'time-3', 'time-4', 'time-5', 
+-              'pop-0', 'pop-1', 'pop-2', 'pop-3', 'pop-4', 'pop-5',
+-              'updatetime', 'station_id', 'copyrightlogo' );
+-my $dir = "/tmp/yrnoxml";
+-my $logdir = "/tmp/yrnoxml";
+-my %images = ( "partly cloudy" => "pcloudy.png", "cloudy" => "cloudy.png",
+-               "sleet" => "rainsnow.png", "fair" => "fair.png", 
+-               "snow" => "flurries.png", "rain" => "showers.png",
+-               "sunny" => "sunny.png", "fog" => "fog.png",
+-               "mostly cloudy" => "mcloudy.png", 
+-               "rain showers" => "lshowers.png", "heavy rain" => "showers.png",
+-               "thunder showers" => "thunshowers.png",
+-               "unknown" => "unknown.png" );
+-
+-binmode(STDOUT, ":utf8");
+-
+-if (!-d $logdir) {
+-    mkpath( $logdir, {mode => 0755} );
+-}
+-
+-getopts('Tvtlu:d:D');
+-
+-if (defined $opt_v) {
+-    print "$name,$version,$author,$email\n";
+-    log_print( $logdir, "-v\n" ); 
+-    exit 0;
+-}
+-
+-if (defined $opt_T) {
+-    print "$updateTimeout,$retrieveTimeout\n";
+-    log_print( $logdir, "-t\n" ); 
+-    exit 0;
+-}
+-
+-if (defined $opt_d) {
+-    $dir = $opt_d;
+-}
+-
+-if (!-d $dir) {
+-    mkpath( $dir, {mode => 0755} );
+-}
+-
+-if (defined $opt_l) {
+-    my $search = uri_escape(shift);
+-    log_print( $logdir, "-l $search\n" ); 
+-    my $base_url = 'http://www.yr.no/_/websvc/jsonforslagsboks.aspx?'
+-                 . 's1t=&s1i=&s2t=&s2i=&s=';
+-
+-    my $response = getCachedJSON($base_url . $search, $dir, $search . ".json",
+-                          $updateTimeout, $logdir);
+-
+-    my @cities = @{$$response[1]};
+-    if (@cities) {
+-        foreach my $city (@cities) {
+-            my ($cityName, $url, $location, $country) = @{$city};
+-
+-            $url =~ s/^\/place\///;
+-            $url =~ s/\/$//;
+-
+-            print $url . "::" . "$cityName, $location, $country\n";
+-        }
+-    }
+-
+-    exit 0;
+-}
+-
+-if (defined $opt_t) {
+-    foreach (@types) {print; print "\n";}
+-    exit 0;
+-}
+-
+-# we get here, we're doing an actual retrieval, everything must be defined
+-my $loc = shift;
+-if (!(defined $opt_u && defined $loc && !$loc eq "")) {
+-    die "Invalid usage";
+-}
+-
+-my %attrib;
+-my $units = $opt_u;
+-log_print( $logdir, "-u $units -d $dir $loc\n" );
+-
+-
+-my $base_url = 'http://www.yr.no/place/';
+-my $file = $loc;
+-$file =~ s/\//-/g;
+-
+-my $xp = getCachedXML($base_url . $loc . "/forecast.xml", $dir, $file . ".xml",
+-                      $updateTimeout, $logdir);
+-
+-$attrib{"station_id"} = $loc;
+-
+-my $nodeset;
+-my $node;
+-
+-$name  = $xp->getNodeText('/weatherdata/location/name');
+-$name .= ", " . $xp->getNodeText('/weatherdata/location/country');
+-
+-$attrib{"cclocation"}   = $name;
+-$attrib{"3dlocation"}   = $name;
+-$attrib{"6dlocation"}   = $name;
+-$attrib{"18hrlocation"} = $name;
+-
+-$nodeset = $xp->find('/weatherdata/location/location');
+-foreach $node ($nodeset->get_nodelist) {
+-    $attrib{"altitude"}  = convert_alt($node->getAttribute("altitude"), $units);
+-    $attrib{"latitude"}  = $node->getAttribute("latitude");
+-    $attrib{"longitude"} = $node->getAttribute("longitude");
+-    $attrib{"geobaseid"} = $node->getAttribute("geobaseid");
+-}
+-
+-$nodeset = $xp->find('/weatherdata/credit/link');
+-foreach $node ($nodeset->get_nodelist) {
+-    $attrib{"copyright"}  = $node->getAttribute("text");
+-}
+-$attrib{"copyrightlogo"} = "none";
+-
+-my $tzoffset;
+-$nodeset = $xp->find('/weatherdata/location/timezone');
+-foreach $node ($nodeset->get_nodelist) {
+-    $tzoffset = $node->getAttribute("utcoffsetMinutes");
+-}
+-$tzoffset *= 60;
+-my $now = time;
+-$attrib{"updatetime"} = format_date($now);
+-
+-$attrib{"observation_time"}  = format_date(
+-       parse_date($xp->getNodeText('/weatherdata/meta/lastupdate'), $tzoffset));
+-
+-my $lastperiod = undef;
+-my @forecast;
+-$nodeset = $xp->find('/weatherdata/forecast/tabular/time');
+-foreach $node ($nodeset->get_nodelist) {
+-    my $hashref = {};
+-
+-    nodeToHash( $node, $hashref );
+-    push @forecast, $hashref;
+-    $lastperiod = $hashref->{"time::period"};
+-}
+-  
+-my $day = 0;
+-my $time = 0;
+-foreach my $hashref (@forecast) {
+-#    foreach my $key ( sort keys %$hashref ) {
+-#        print $key . "::" . $hashref->{$key} . "\n";
+-#    }
+-    my $fromtime = parse_date($hashref->{"time::from"}, $tzoffset);
+-    if( $day < 6 and $hashref->{"time::period"} == $lastperiod ) {
+-        $attrib{"date-$day"} = format_date($fromtime);
+-        my $img = $images{lc $hashref->{"symbol::name"}};
+-        if (not defined $img) {
+-            log_print( $dir, "Unknown image mapping: " . 
+-                             $hashref->{"symbol::name"} . "\n" );
+-            $img = $images{"unknown"};
+-        }
+-        $attrib{"icon-$day"} = $img;
+-        $attrib{"high-$day"} = convert_temp( $hashref->{"temperature::value"},
+-                                             $units );
+-        $attrib{"low-$day"} = "N/A";
+-        $day++;
+-    }
+-    if ($time < 6 and $fromtime > $now) {
+-        $attrib{"time-$time"} = format_date($fromtime);
+-        my $img = $images{lc $hashref->{"symbol::name"}};
+-        if (not defined $img) {
+-            log_print( $dir, "Unknown image mapping: " . 
+-                             $hashref->{"symbol::name"} . "\n" );
+-            $img = $images{"unknown"};
+-        }
+-        $attrib{"18icon-$time"} = $img;
+-        $attrib{"temp-$time"} = convert_temp( $hashref->{"temperature::value"},
+-                                              $units );
+-        $attrib{"pop-$time"} = "N/A";
+-        $time++;
+-    }
+-}
+-
+-for my $attr ( sort keys %attrib ) {
+-    print $attr . "::" . $attrib{$attr} . "\n";
+-}
+-exit 0;
+-
+-#
+-# Subroutines
+-#
+-sub nodeToHash {
+-    my ($node, $hashref) = @_;
+-
+-    my $nodename = $node->getName;
+-
+-    foreach my $attr ( $node->getAttributes ) {
+-        $hashref->{$nodename."::".$attr->getName} = $attr->getData;
+-    }
+-    
+-    foreach my $subnode ( $node->getChildNodes ) {
+-        nodeToHash( $subnode, $hashref );
+-    }
+-}
+-
+-sub getCachedXML {
+-    my ($url, $dir, $file, $timeout, $logdir) = @_;
+-
+-    my $cachefile = "$dir/$file";
+-    my $xp;
+-
+-    my $now = time();
+-
+-    if( (-e $cachefile) and ((stat($cachefile))[9] >= ($now - $timeout)) ) {
+-        # File cache is still recent.
+-        log_print( $logdir, "cached in $cachefile\n" );
+-    } else {
+-        log_print( $logdir, "$url\ncaching to $cachefile\n" );
+-        my $ua = LWP::UserAgent->new;
+-        $ua->timeout(30);
+-        $ua->env_proxy;
+-        $ua->default_header('Accept-Language' => "en");
+-
+-        my $response = $ua->get($url);
+-        if ( !$response->is_success ) {
+-            die $response->status_line;
+-        }
+-
+-        open OF, ">:utf8", $cachefile or die "Can't open $cachefile: $!\n";
+-        print OF $response->content;
+-        close OF;
+-    }
+-
+-    $xp = XML::XPath->new(filename => $cachefile);
+-
+-    return $xp;
+-}
+-
+-sub getCachedJSON {
+-    my ($url, $dir, $file, $timeout, $logdir) = @_;
+-
+-    my $cachefile = "$dir/$file";
+-    my $xp;
+-
+-    my $now = time();
+-
+-    if( (-e $cachefile) and ((stat($cachefile))[9] >= ($now - $timeout)) ) {
+-        # File cache is still recent.
+-        log_print( $logdir, "cached in $cachefile\n" );
+-    } else {
+-        log_print( $logdir, "$url\ncaching to $cachefile\n" );
+-        my $accept = "application/json, text/javascript, */*; q=0.01";
+-        my $ua = LWP::UserAgent->new;
+-        $ua->timeout(30);
+-        $ua->env_proxy;
+-        $ua->default_header('Accept' => $accept);
+-        $ua->default_header('Accept-Language' => "en");
+-
+-        my $response = $ua->get($url);
+-        if ( !$response->is_success ) {
+-            die $response->status_line;
+-        }
+-
+-        open OF, ">:utf8", $cachefile or die "Can't open $cachefile: $!\n";
+-        print OF $response->content;
+-        close OF;
+-    }
+-
+-    open IF, "<:utf8", $cachefile or die "Can't open $cachefile: $!\n";
+-    my $content = do { local $/; <IF>; };
+-    close IF;
+-
+-    return decode_json($content);
+-}
+-
+-sub convert_temp {
+-    my ( $degC, $units ) = @_;
+-    my $deg;
+-
+-    if( $units ne "SI" ) {
+-        $deg = int(($degC * 1.8) + 32.5);
+-    } else {
+-        $deg = $degC;
+-    }
+-    return $deg;
+-}
+-
+-sub parse_date {
+-    my ( $date, $tzoffset ) = @_;
+-    my $time = DateTime::Format::ISO8601->parse_datetime( $date );
+-
+-    $time = $time->epoch - $tzoffset;
+-    return $time;
+-}
+-
+-sub format_date {
+-    my ($time) = @_;
+-
+-    return strftime '%a %b %e, %Y %H:%M:%S', localtime($time);
+-}
+-
+-sub convert_alt {
+-    my ( $altm, $units ) = @_;
+-    my $alt;
+-
+-    if( $units ne "SI" ) {
+-        $alt = int(($altm * (100 / 2.54 / 12)) + 0.5);
+-    } else {
+-        $alt = $altm;
+-    }
+-    return $alt;
+-}
+-
+-sub log_print {
+-    return if not defined $opt_D;
+-    my $dir = shift;
+-
+-    open OF, ">>$dir/yrnoxml.log";
+-    print OF @_;
+-    close OF;
+-}
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

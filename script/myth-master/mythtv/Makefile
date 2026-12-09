@@ -154,6 +154,8 @@ PATCHFILES += 0402-MythTV-mythui-webbrowser-route-mouse-input-in-off-sc.patch
 # add mous emulation in mythwebbrowser
 PATCHFILES += 0403-MythTV-mythui-webbrowser-add-mouse-emulation-with-th.patch
 PATCHFILES += 0404-MythTV-mythbrowser-add-No-RC-remote-mouse-emulation-.patch
+# replacement of not supported Norway Meteo yr_no to using new api metno
+PATCHFILES += 0420-mythweather-replace-yrnoxml.pl-with-MET-Norway-Locat.patch
 # Various mythzoneminder patches
 PATCHFILES += 0500-mythzmserver-update-to-support-zm1.36.13.patch
 
