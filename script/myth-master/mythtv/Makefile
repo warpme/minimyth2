@@ -151,7 +151,9 @@ PATCHFILES += 0300-scripts-hardwareprofile-fix-add-aarch64-smolt.patch
 PATCHFILES += 0400-MythTV-mythui-webbrowser-compose-web-content-off-scr.patch
 PATCHFILES += 0401-MythTV-mythui-webbrowser-route-keyboard-input-in-off.patch
 PATCHFILES += 0402-MythTV-mythui-webbrowser-route-mouse-input-in-off-sc.patch
-
+# add mous emulation in mythwebbrowser
+PATCHFILES += 0403-MythTV-mythui-webbrowser-add-mouse-emulation-with-th.patch
+PATCHFILES += 0404-MythTV-mythbrowser-add-No-RC-remote-mouse-emulation-.patch
 # Various mythzoneminder patches
 PATCHFILES += 0500-mythzmserver-update-to-support-zm1.36.13.patch
 

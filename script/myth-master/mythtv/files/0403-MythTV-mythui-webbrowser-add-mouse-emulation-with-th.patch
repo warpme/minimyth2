@@ -1,0 +1,337 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 45ae4ce921f54d54cc10ec6cd73787dcab1d9c69 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 9 Dec 2026 10:42:38 +0100
+Subject: [PATCH] MythTV: mythui: webbrowser: add mouse emulation with the
+ remote control
+
+Browsing with a remote control is hard: the arrow keys scroll the page
+and the keyboard mouse emulation is bound to digits which most users do
+not associate with a mouse.
+
+Add a remote control mouse emulation mode. It is on by default, also when
+the setting does not exist in the database, and switched off with the
+"WebBrowserNoRemoteMouse" setting. When the browser has the focus:
+
+- A pointer is shown on entering the browser.
+- LEFT/RIGHT/UP/DOWN move the pointer. The steps are scaled to the
+  browser size (~20 pixels on a 1920 pixel wide browser) and get four
+  times bigger while the key is held down.
+- SELECT (Enter) clicks the left mouse button at the pointer.
+- PAGEUP/PAGEDOWN scroll by a whole page. The scrollable element under
+  the pointer is scrolled, falling back to the document, so pages
+  scrolling an inner element work as well.
+- 1/7 zoom in/out, 3/9 go to the next/previous page in the history,
+  2 moves the focus to the next element (Tab).
+
+The digits are checked before the other actions, because the "Browser"
+context binds them to other actions by default (e.g. 3 and 9 to PAGEUP
+and PAGEDOWN). With TOGGLEINPUT (F1) all keys go to the web page again,
+e.g. to type digits into a form; ESCAPE, MENU, INFO etc. work as before.
+
+The pointer is drawn by the MythTV painter, so the mode uses off-screen
+composition on every platform: on X11 the live view is only used with
+"WebBrowserNoRemoteMouse" set. The pointer of the
+keyboard mouse emulation is now drawn as an arrow instead of a cross.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mythtv/libs/libmythui/mythuiwebbrowser.cpp | 183 +++++++++++++++++++--
+ mythtv/libs/libmythui/mythuiwebbrowser.h   |   5 +
+ 2 files changed, 178 insertions(+), 10 deletions(-)
+
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.cpp b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+index a1e6413..da00a1a 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.cpp
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+@@ -8,6 +8,7 @@
+ 
+ // c++
+ #include <algorithm>
++#include <array>
+ #include <chrono> // for milliseconds
+ #include <thread> // for sleep_for
+ 
+@@ -45,6 +46,7 @@
+ #include "mythdialogbox.h"
+ #include "mythprogressdialog.h"
+ #include "mythuiscrollbar.h"
++#include "mythuiactions.h"
+ #include <qlogging.h>
+ 
+ /*! \brief Parent widget of the off-screen view, receives its unhandled keys.
+@@ -710,7 +712,11 @@ void MythUIWebBrowser::Init(void)
+     if (!m_actualBrowserArea.isValid())
+         m_actualBrowserArea = m_area;
+ 
+-    m_offscreen = UseOffscreenComposition();
++    // Mouse emulation with the remote control draws its pointer with the
++    // MythTV painter, which needs off-screen composition on every platform.
++    // It is on unless switched off with "WebBrowserNoRemoteMouse".
++    m_remoteMouse = !gCoreContext->GetBoolSetting("WebBrowserNoRemoteMouse", false);
++    m_offscreen = UseOffscreenComposition() || m_remoteMouse;
+ 
+     if (m_offscreen)
+     {
+@@ -765,9 +771,11 @@ void MythUIWebBrowser::Init(void)
+         m_paintWindowFiltered = GetMythMainWindow()->GetPaintWindow();
+         m_paintWindowFiltered->installEventFilter(this);
+         m_pointerPos = QPoint(m_actualBrowserArea.width() / 2, m_actualBrowserArea.height() / 2);
++        m_pointerVisible = m_remoteMouse;
+ 
+-        LOG(VB_GENERAL, LOG_INFO, QString("MythUIWebBrowser: using off-screen composition on '%1'")
+-            .arg(QGuiApplication::platformName()));
++        LOG(VB_GENERAL, LOG_INFO, QString("MythUIWebBrowser: using off-screen composition on '%1'%2")
++            .arg(QGuiApplication::platformName(),
++                 m_remoteMouse ? " with remote control mouse emulation" : ""));
+     }
+     else
+     {
+@@ -968,6 +976,12 @@ MythUIWebBrowser::~MythUIWebBrowser()
+         m_image->DecrRef();
+         m_image = nullptr;
+     }
++
++    if (m_pointerImage)
++    {
++        m_pointerImage->DecrRef();
++        m_pointerImage = nullptr;
++    }
+ }
+ 
+ /** \fn MythUIWebBrowser::LoadPage(QUrl)
+@@ -1657,6 +1671,11 @@ bool MythUIWebBrowser::keyPressEvent(QKeyEvent *event)
+     QStringList actions;
+     bool handled = GetMythMainWindow()->TranslateKeyPress("Browser", event, actions);
+ 
++    // With input toggled to the web page all keys go there, e.g. to type
++    // digits into a form.
++    if (!handled && m_remoteMouse && !m_inputToggled && HandleRemoteMouseKey(actions))
++        return true;
++
+     for (int i = 0; i < actions.size() && !handled; i++)
+     {
+         const QString& action = actions[i];
+@@ -1738,6 +1757,141 @@ bool MythUIWebBrowser::keyPressEvent(QKeyEvent *event)
+     return true;
+ }
+ 
++/*! \brief Remote control mouse emulation (on unless "WebBrowserNoRemoteMouse" is set).
++ *
++ * - LEFT/RIGHT/UP/DOWN move the pointer (faster while held down)
++ * - SELECT clicks the left mouse button at the pointer
++ * - PAGEUP/PAGEDOWN scroll by a whole page
++ * - 1/7 zoom in/out, 3/9 go to the next/previous page in the history
++ * - 2 moves the focus to the next element (Tab)
++ *
++ * Digits are checked first: the "Browser" context binds the digits to other
++ * actions by default (e.g. 3 and 9 to PAGEUP and PAGEDOWN), and these come
++ * before the global digit actions in \a Actions.
++ *
++ * \return true if the key was handled.
++ */
++bool MythUIWebBrowser::HandleRemoteMouseKey(const QStringList &Actions)
++{
++    for (const auto & action : Actions)
++    {
++        if (action == ACTION_1)
++        {
++            ZoomIn();
++            return true;
++        }
++        if (action == ACTION_7)
++        {
++            ZoomOut();
++            return true;
++        }
++        if (action == ACTION_3)
++        {
++            Forward();
++            return true;
++        }
++        if (action == ACTION_9)
++        {
++            Back();
++            return true;
++        }
++        if (action == ACTION_2)
++        {
++            SendKeyToPage(Qt::Key_Tab, Qt::NoModifier, QString('\t'));
++            return true;
++        }
++    }
++
++    for (const auto & action : Actions)
++    {
++        if (action == ACTION_UP)
++            HandleMouseAction("MOUSEUP");
++        else if (action == ACTION_DOWN)
++            HandleMouseAction("MOUSEDOWN");
++        else if (action == ACTION_LEFT)
++            HandleMouseAction("MOUSELEFT");
++        else if (action == ACTION_RIGHT)
++            HandleMouseAction("MOUSERIGHT");
++        else if (action == ACTION_SELECT)
++            HandleMouseAction("MOUSELEFTBUTTON");
++        else if (action == "PAGEUP")
++            ScrollPage(-1);
++        else if (action == "PAGEDOWN")
++            ScrollPage(1);
++        else
++            continue;
++        return true;
++    }
++
++    return false;
++}
++
++/*! \brief Scroll by a whole page, \a Direction is 1 (down) or -1 (up).
++ *
++ * Scrolls the scrollable element under the pointer, so that pages which
++ * scroll an inner element rather than the document work too, and falls
++ * back to the document. A PageUp/PageDown key would scroll the focused
++ * element instead, and less than a page.
++ */
++void MythUIWebBrowser::ScrollPage(int Direction)
++{
++    if (!m_webEngine)
++        return;
++
++    // The pointer is in widget pixels, elementFromPoint() wants CSS pixels
++    qreal zoom = m_webEngine->zoomFactor() > 0.0 ? m_webEngine->zoomFactor() : 1.0;
++    QString script = QString::fromLatin1(
++        "(function(x, y, dir) {"
++        "    function scrolls(e) {"
++        "        var o = getComputedStyle(e).overflowY;"
++        "        return (o === 'auto' || o === 'scroll' || o === 'overlay') &&"
++        "               e.scrollHeight > e.clientHeight;"
++        "    }"
++        "    var root = document.scrollingElement || document.documentElement;"
++        "    var e = document.elementFromPoint(x, y);"
++        "    while (e && e !== root && e !== document.body && !scrolls(e))"
++        "        e = e.parentElement;"
++        "    if (e && e !== root && e !== document.body)"
++        "        e.scrollBy(0, dir * e.clientHeight);"
++        "    else"
++        "        window.scrollBy(0, dir * window.innerHeight);"
++        "})(%1, %2, %3);")
++        .arg(m_pointerPos.x() / zoom).arg(m_pointerPos.y() / zoom).arg(Direction);
++
++    m_webEngine->page()->runJavaScript(script, QWebEngineScript::ApplicationWorld);
++}
++
++/// The mouse emulation pointer: an arrow scaled to the browser height.
++MythImage *MythUIWebBrowser::GetPointerImage(void)
++{
++    if (m_pointerImage)
++        return m_pointerImage;
++
++    // Classic arrow outline, 21 units high
++    static const std::array<QPointF,7> kArrow {{
++        { 0.0, 0.0 }, { 0.0, 17.0 }, { 4.0, 13.0 }, { 7.0, 20.0 },
++        { 10.0, 19.0 }, { 7.0, 12.0 }, { 12.0, 12.0 } }};
++
++    const int height = std::clamp(m_actualBrowserArea.height() / 36, 16, 48);
++    const qreal scale = height / 21.0;
++
++    QImage image(static_cast<int>(13 * scale) + 2, height + 2, QImage::Format_ARGB32_Premultiplied);
++    image.fill(Qt::transparent);
++    {
++        QPainter painter(&image);
++        painter.setRenderHint(QPainter::Antialiasing);
++        painter.translate(1.0, 1.0);
++        painter.scale(scale, scale);
++        painter.setPen(QPen(Qt::black, 1.5 / scale));
++        painter.setBrush(Qt::white);
++        painter.drawPolygon(kArrow.data(), static_cast<int>(kArrow.size()));
++    }
++
++    m_pointerImage = GetPainter()->GetFormatImage();
++    m_pointerImage->Assign(image);
++    return m_pointerImage;
++}
++
+ /*! \brief Forward real mouse input on our area to the page (off-screen mode).
+  *
+  * \return true if the event was consumed.
+@@ -1973,20 +2127,29 @@ void MythUIWebBrowser::DrawSelf(MythPainter *p, int xoffset, int yoffset,
+     p->SetClipRect(clipRect);
+     p->DrawImage(area.x(), area.y(), m_image, alphaMod);
+ 
+-    // Pointer of the keyboard mouse emulation (off-screen mode only)
++    // Pointer of the mouse emulation (off-screen mode only), hot spot at its tip
+     if (m_offscreen && m_active && m_pointerVisible)
+     {
+-        static const QBrush kFill(Qt::white);
+-        static const QPen   kLine(Qt::black, 1);
+-        QPoint pos = area.topLeft() + m_pointerPos;
+-        p->DrawRect(QRect(pos.x() - 8, pos.y() - 1, 17, 3), kFill, kLine, alphaMod);
+-        p->DrawRect(QRect(pos.x() - 1, pos.y() - 8, 3, 17), kFill, kLine, alphaMod);
++        if (MythImage *pointer = GetPointerImage(); pointer)
++        {
++            QPoint pos = area.topLeft() + m_pointerPos;
++            p->DrawImage(pos.x(), pos.y(), pointer, alphaMod);
++        }
+     }
+ }
+ 
+ void MythUIWebBrowser::HandleMouseAction(const QString &action)
+ {
+     int step = 5;
++    int fastStep = 25;
++
++    // The remote control repeats slower than a keyboard: scale the steps to
++    // the browser size (~20 pixels per press on a 1920 wide browser).
++    if (m_remoteMouse)
++    {
++        step = std::max(10, m_actualBrowserArea.width() / 96);
++        fastStep = step * 4;
++    }
+ 
+     // speed up mouse movement if the same key is held down
+     if (action == m_lastMouseAction &&
+@@ -1997,7 +2160,7 @@ void MythUIWebBrowser::HandleMouseAction(const QString &action)
+         m_mouseKeyCount++;
+ 
+         if (m_mouseKeyCount > 5)
+-            step = 25;
++            step = fastStep;
+     }
+     else
+     {
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.h b/mythtv/libs/libmythui/mythuiwebbrowser.h
+index 2ce7e7a..bac489e 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.h
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.h
+@@ -190,6 +190,9 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+     void ForwardKeyToPage(const QKeyEvent *Event);
+     void SendKeyToPage(int Key, Qt::KeyboardModifiers Modifiers, const QString &Text);
+     bool HandleOffscreenMouse(QEvent *Event);
++    bool HandleRemoteMouseKey(const QStringList &Actions);
++    void ScrollPage(int Direction);
++    MythImage *GetPointerImage(void);
+     void SendMouseToPage(QEvent::Type Type, QPoint Pos, Qt::MouseButton Button,
+                          Qt::MouseButtons Buttons, Qt::KeyboardModifiers Modifiers);
+     bool eventFilter(QObject *Watched, QEvent *Event) override; // QObject
+@@ -243,6 +246,8 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+     bool              m_mouseGrabbed       { false   };
+     QPoint            m_pointerPos;
+     QPointer<QWidget> m_paintWindowFiltered;
++    bool              m_remoteMouse        { false   };
++    MythImage        *m_pointerImage       { nullptr };
+     bool              m_pointerVisible     { false   };
+ };
+ 
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

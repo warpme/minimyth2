@@ -1,0 +1,256 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 4399ab016fc61c1a199d30fbc5420fcafc065da5 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 9 Dec 2026 10:43:16 +0100
+Subject: [PATCH] MythTV: mythbrowser: add "No RC remote mouse emulation"
+ setting
+
+Add a checkbox for the "WebBrowserNoRemoteMouse" setting, which switches
+off the remote control mouse emulation of MythUIWebBrowser, to the
+MythBrowser settings screen, with a help text listing the keys. The
+emulation stays on while the checkbox is not checked, which is the
+default.
+
+Add the checkbox to the browserconfig window of the default, default-wide,
+MythCenter, MythCenter-wide and Terra themes, below "Enable plugins",
+which moves up a little to make room. The checkbox is optional: with
+themes that do not have it the setting is just not offered.
+
+The setting is read when a browser is created, so it takes effect the next
+time the browser is opened.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../mythbrowser/bookmarkmanager.cpp           | 21 +++++++++++++++++++
+ .../mythbrowser/mythbrowser/bookmarkmanager.h |  1 +
+ .../theme/default-wide/browser-ui.xml         | 13 ++++++++++--
+ .../mythbrowser/theme/default/browser-ui.xml  | 13 ++++++++++--
+ mythtv/themes/MythCenter-wide/browser-ui.xml  | 13 ++++++++++--
+ mythtv/themes/MythCenter/browser-ui.xml       | 13 ++++++++++--
+ mythtv/themes/Terra/browser-ui.xml            | 13 ++++++++++--
+ 7 files changed, 77 insertions(+), 10 deletions(-)
+
+diff --git a/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.cpp b/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.cpp
+index 099824e..e13463c 100644
+--- a/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.cpp
++++ b/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.cpp
+@@ -39,6 +39,8 @@ bool BrowserConfig::Create()
+     m_commandEdit = dynamic_cast<MythUITextEdit *> (GetChild("command"));
+     m_zoomEdit = dynamic_cast<MythUITextEdit *> (GetChild("zoom"));
+     m_enablePluginsCheck = dynamic_cast<MythUICheckBox *> (GetChild("enablepluginscheck"));
++    // Optional, themes without it just don't offer the setting
++    m_noRemoteMouseCheck = dynamic_cast<MythUICheckBox *> (GetChild("noremotemousecheck"));
+ 
+     m_descriptionText = dynamic_cast<MythUIText *> (GetChild("description"));
+ 
+@@ -60,12 +62,17 @@ bool BrowserConfig::Create()
+     if (setting == 1)
+         m_enablePluginsCheck->SetCheckState(MythUIStateType::Full);
+ 
++    if (m_noRemoteMouseCheck && gCoreContext->GetBoolSetting("WebBrowserNoRemoteMouse", false))
++        m_noRemoteMouseCheck->SetCheckState(MythUIStateType::Full);
++
+     connect(m_okButton, &MythUIButton::Clicked, this, &BrowserConfig::slotSave);
+     connect(m_cancelButton, &MythUIButton::Clicked, this, &MythScreenType::Close);
+ 
+     connect(m_commandEdit,  &MythUIType::TakingFocus, this, &BrowserConfig::slotFocusChanged);
+     connect(m_zoomEdit   ,  &MythUIType::TakingFocus, this, &BrowserConfig::slotFocusChanged);
+     connect(m_enablePluginsCheck,  &MythUIType::TakingFocus, this, &BrowserConfig::slotFocusChanged);
++    if (m_noRemoteMouseCheck)
++        connect(m_noRemoteMouseCheck, &MythUIType::TakingFocus, this, &BrowserConfig::slotFocusChanged);
+     connect(m_okButton,     &MythUIType::TakingFocus, this, &BrowserConfig::slotFocusChanged);
+     connect(m_cancelButton, &MythUIType::TakingFocus, this, &BrowserConfig::slotFocusChanged);
+ 
+@@ -86,6 +93,11 @@ void BrowserConfig::slotSave(void)
+     if (m_enablePluginsCheck->GetCheckState() == MythUIStateType::Full)
+         checkstate = 1;
+     gCoreContext->SaveSetting("WebBrowserEnablePlugins", checkstate);
++    if (m_noRemoteMouseCheck)
++    {
++        gCoreContext->SaveBoolSetting("WebBrowserNoRemoteMouse",
++            m_noRemoteMouseCheck->GetCheckState() == MythUIStateType::Full);
++    }
+ 
+     Close();
+ }
+@@ -122,6 +134,15 @@ void BrowserConfig::slotFocusChanged(void)
+         msg = tr("If checked this will enable browser plugins if the 'Internal' "
+                  "browser is being used.");
+     }
++    else if (m_noRemoteMouseCheck && GetFocusWidget() == m_noRemoteMouseCheck)
++    {
++        msg = tr("If checked the mouse emulation with the remote control is off in "
++                 "the 'Internal' browser. Otherwise the arrow keys move a pointer, "
++                 "Enter clicks, Page Up/Down scroll by a page, 1/7 zoom in/out, "
++                 "3/9 go to the next/previous page and 2 moves to the next "
++                 "element. F1 sends the keys to the web page instead, e.g. to "
++                 "type digits into a form.");
++    }
+     else if (GetFocusWidget() == m_cancelButton)
+     {
+         msg = tr("Exit without saving settings");
+diff --git a/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.h b/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.h
+index 5459ea6..f25b71b 100644
+--- a/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.h
++++ b/mythplugins/mythbrowser/mythbrowser/bookmarkmanager.h
+@@ -49,6 +49,7 @@ class BrowserConfig : public MythScreenType
+     MythUIText       *m_descriptionText    {nullptr};
+     MythUIText       *m_titleText          {nullptr};
+     MythUICheckBox   *m_enablePluginsCheck {nullptr};
++    MythUICheckBox   *m_noRemoteMouseCheck {nullptr};
+ 
+     MythUIButton     *m_okButton           {nullptr};
+     MythUIButton     *m_cancelButton       {nullptr};
+diff --git a/mythplugins/mythbrowser/theme/default-wide/browser-ui.xml b/mythplugins/mythbrowser/theme/default-wide/browser-ui.xml
+index a260103..c174bcb 100644
+--- a/mythplugins/mythbrowser/theme/default-wide/browser-ui.xml
++++ b/mythplugins/mythbrowser/theme/default-wide/browser-ui.xml
+@@ -337,12 +337,21 @@
+         </textedit>
+ 
+         <textarea name="pluginlabel" from="commandlabel">
+-           <position>130,350</position>
++           <position>130,320</position>
+             <value>Enable plugins:</value>
+         </textarea>
+ 
+         <checkbox name="enablepluginscheck" from="basecheckbox">
+-            <position>445,350</position>
++            <position>445,320</position>
++        </checkbox>
++
++        <textarea name="noremotemouselabel" from="commandlabel">
++            <area>30,370,400,30</area>
++            <value>No RC remote mouse emulation:</value>
++        </textarea>
++
++        <checkbox name="noremotemousecheck" from="basecheckbox">
++            <position>445,370</position>
+         </checkbox>
+ 
+         <shape name="background">
+diff --git a/mythplugins/mythbrowser/theme/default/browser-ui.xml b/mythplugins/mythbrowser/theme/default/browser-ui.xml
+index 9e70bb9..37a89dc 100644
+--- a/mythplugins/mythbrowser/theme/default/browser-ui.xml
++++ b/mythplugins/mythbrowser/theme/default/browser-ui.xml
+@@ -324,12 +324,21 @@
+         </textedit>
+ 
+         <textarea name="pluginlabel" from="commandlabel">
+-           <position>20,350</position>
++           <position>20,320</position>
+             <value>Enable plugins:</value>
+         </textarea>
+ 
+         <checkbox name="enablepluginscheck" from="basecheckbox">
+-            <position>295,350</position>
++            <position>295,320</position>
++        </checkbox>
++
++        <textarea name="noremotemouselabel" from="commandlabel">
++            <area>0,370,280,30</area>
++            <value>No RC remote mouse emulation:</value>
++        </textarea>
++
++        <checkbox name="noremotemousecheck" from="basecheckbox">
++            <position>295,370</position>
+         </checkbox>
+ 
+         <shape name="descbackground" from="basebackground" >
+diff --git a/mythtv/themes/MythCenter-wide/browser-ui.xml b/mythtv/themes/MythCenter-wide/browser-ui.xml
+index 51b84fd..bfc7ed3 100644
+--- a/mythtv/themes/MythCenter-wide/browser-ui.xml
++++ b/mythtv/themes/MythCenter-wide/browser-ui.xml
+@@ -427,12 +427,21 @@
+         </textedit>
+ 
+         <textarea name="pluginlabel" from="commandlabel">
+-           <position>130,350</position>
++           <position>130,320</position>
+             <value>Enable plugins:</value>
+         </textarea>
+ 
+         <checkbox name="enablepluginscheck" from="basecheckbox">
+-            <position>445,350</position>
++            <position>445,320</position>
++        </checkbox>
++
++        <textarea name="noremotemouselabel" from="commandlabel">
++            <area>30,370,400,30</area>
++            <value>No RC remote mouse emulation:</value>
++        </textarea>
++
++        <checkbox name="noremotemousecheck" from="basecheckbox">
++            <position>445,370</position>
+         </checkbox>
+ 
+         <shape name="background">
+diff --git a/mythtv/themes/MythCenter/browser-ui.xml b/mythtv/themes/MythCenter/browser-ui.xml
+index a6f0aed..9cbe904 100644
+--- a/mythtv/themes/MythCenter/browser-ui.xml
++++ b/mythtv/themes/MythCenter/browser-ui.xml
+@@ -414,12 +414,21 @@
+         </textedit>
+ 
+         <textarea name="pluginlabel" from="commandlabel">
+-           <position>20,350</position>
++           <position>20,320</position>
+             <value>Enable plugins:</value>
+         </textarea>
+ 
+         <checkbox name="enablepluginscheck" from="basecheckbox">
+-            <position>295,350</position>
++            <position>295,320</position>
++        </checkbox>
++
++        <textarea name="noremotemouselabel" from="commandlabel">
++            <area>0,370,280,30</area>
++            <value>No RC remote mouse emulation:</value>
++        </textarea>
++
++        <checkbox name="noremotemousecheck" from="basecheckbox">
++            <position>295,370</position>
+         </checkbox>
+ 
+         <shape name="descbackground" from="basebackground" >
+diff --git a/mythtv/themes/Terra/browser-ui.xml b/mythtv/themes/Terra/browser-ui.xml
+index 362b58d..e913705 100644
+--- a/mythtv/themes/Terra/browser-ui.xml
++++ b/mythtv/themes/Terra/browser-ui.xml
+@@ -181,12 +181,21 @@
+         </textedit>
+ 
+         <textarea name="pluginlabel" from="commandlabel">
+-           <position>130,350</position>
++           <position>130,320</position>
+             <value>Enable plugins:</value>
+         </textarea>
+ 
+         <checkbox name="enablepluginscheck" from="basecheckbox">
+-            <position>445,350</position>
++            <position>445,320</position>
++        </checkbox>
++
++        <textarea name="noremotemouselabel" from="commandlabel">
++            <area>30,370,400,30</area>
++            <value>No RC remote mouse emulation:</value>
++        </textarea>
++
++        <checkbox name="noremotemousecheck" from="basecheckbox">
++            <position>445,370</position>
+         </checkbox>
+ 
+         <shape name="background">
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
