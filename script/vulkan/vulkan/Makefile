@@ -8,8 +8,6 @@ endef
 
 DEPENDS = \
 	vulkan/vulkan-icd-loader \
-	vulkan/vulkan-tools \
-	vulkan/vkmark \
 
 include ../../gar.mk
 

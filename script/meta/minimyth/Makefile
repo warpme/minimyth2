@@ -216,6 +216,7 @@ DEPENDS = \
 	$(if $(filter gfxtools,$(mm_SOFTWARE)), \
 		opengl/kmscube \
 		opengl/glmark2 \
+		vulkan/vulkan-tools \
 		vulkan/vkmark) \
 	$(if $(filter xscreensaver,$(mm_SOFTWARE)),X11/xscreensaver) \
 	$(if $(filter monitorix,$(mm_SOFTWARE)),utils/monitorix) \
