@@ -1,0 +1,625 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 1787841f0cb4c4f47068375a81160985f7b00984 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 9 Dec 2026 09:25:14 +0100
+Subject: [PATCH] MythTV: mythui: webbrowser: compose web content off-screen on
+ eglfs/Wayland
+
+MythUIWebBrowser shows the QWebEngineView as a child widget of the MythTV
+paint window. The page is then presented by the Qt backing store flush,
+while the rest of the UI is presented by MythOpenGLPainter with its own
+OpenGL context and swapBuffers() on the same window.
+
+On X11 this works because the X server composes both into the visible
+window. On eglfs there is only one EGL surface, composed by
+QOpenGLCompositor, and on Wayland a native window is a single wl_surface:
+both producers present complete frames of their own to the same surface.
+Each MythTV redraw (progress bar and status text while a page loads,
+scroll bars while it scrolls, the periodic UpdateBuffer() refresh) then
+presents a frame without the web page, the next Qt flush a frame with only
+the web page, and the screen flickers. See #1455.
+
+Add an off-screen composition mode, used by default on eglfs and Wayland
+(MYTHTV_WEBBROWSER_OFFSCREEN=0/1 forces it off/on):
+
+- The view is a top level window with WA_DontShowOnScreen. It is visible
+  for Qt, so Chromium and QQuickWidget keep rendering, but
+  QWidgetRepaintManager never flushes such a window, so the MythTV painter
+  is the only producer of frames.
+- Every repaint of the view posts an UpdateRequest to it; an event filter
+  turns these into a throttled (20 ms) capture of the view into the
+  widget's image, which DrawSelf() always draws in this mode.
+- The view's window is never activated, so the focus changes of the
+  widget are forwarded to the web content widget (the view's focus proxy)
+  explicitly. Without focus Chromium drops key events.
+- SetActive() no longer reparents the view in this mode, and popups can
+  be shown above the browser.
+- Keyboard input of eglfs (evdev/libinput) goes to the focus window, so
+  the never shown windows of the browser must not take it. The view's
+  window gets Qt::WindowDoesNotAcceptFocus and WA_ShowWithoutActivating,
+  and taking the focus on navigation is disabled, the focus of the page
+  is managed explicitly. The focus window from before the browser was
+  created is remembered and restored should the focus window still
+  become the view's window or nothing at all.
+- Hiding and destroying the never shown platform windows when the
+  browser closes can still change the focus window, through queued
+  window system events. On eglfs activating a window also exposes it:
+  Qt then repaints the never painted (white) backing store of the main
+  window and the eglfs compositor presents it over the whole screen
+  until MythTV draws again. For a second after the browser was closed
+  MythWebCloseHelper restores the focus window and makes MythTV redraw
+  the whole screen after each expose of the main or the paint window.
+- With -v gui the focus window, focus widget, active popup and keyboard
+  grabber are logged on every focus window change.
+
+The live (X11) path is unchanged. Keyboard and mouse input for the
+off-screen mode follow in separate patches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mythtv/libs/libmythui/mythuiwebbrowser.cpp | 387 ++++++++++++++++++++-
+ mythtv/libs/libmythui/mythuiwebbrowser.h   |  20 ++
+ 2 files changed, 395 insertions(+), 12 deletions(-)
+
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.cpp b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+index 7ac9461..da0f6bd 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.cpp
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+@@ -13,6 +13,9 @@
+ 
+ // qt
+ #include <QApplication>
++#include <QFocusEvent>
++#include <QGuiApplication>
++#include <QWindow>
+ #include <QWebEngineHistory>
+ #include <QWebEngineSettings>
+ #include <QWebEngineScript>
+@@ -42,6 +45,113 @@
+ #include "mythuiscrollbar.h"
+ #include <qlogging.h>
+ 
++/// The focus window state, for logging.
++static QString FocusState(void)
++{
++    auto name = [](const QObject *Object)
++    {
++        if (!Object)
++            return QString("none");
++        QString objname = Object->objectName();
++        return QString("%1(%2)").arg(Object->metaObject()->className(),
++                                     objname.isEmpty() ? QString("unnamed") : objname);
++    };
++    return QString("focus window %1, focus widget %2, active popup %3, keyboard grabber %4")
++        .arg(name(QGuiApplication::focusWindow()), name(QApplication::focusWidget()),
++             name(QApplication::activePopupWidget()), name(QWidget::keyboardGrabber()));
++}
++
++/*! \brief Give the keyboard back to \a Window (the focus window before the
++ *         off-screen browser was created) or the main window.
++ *
++ * Keyboard input of eglfs (evdev/libinput) goes to the focus window, unlike
++ * remote control input which MythMainWindow posts to the focus widget.
++ */
++static void RestoreFocusWindowTo(QWindow *Window, const char *Reason)
++{
++    QWindow *target = Window;
++    if (!target)
++        target = GetMythMainWindow()->windowHandle();
++    if (!target || QGuiApplication::focusWindow() == target)
++        return;
++
++    LOG(VB_GENERAL, LOG_INFO, QString("MythUIWebBrowser: restoring keyboard focus (%1): %2")
++        .arg(Reason, FocusState()));
++    target->requestActivate();
++}
++
++/*! \brief Cleans up after an off-screen browser has been closed.
++ *
++ * Hiding and destroying the never shown platform windows of the browser,
++ * and giving the focus back, make eglfs activate windows. Activating a
++ * window there also sends it an expose event, upon which Qt repaints the
++ * (never painted, white) backing store of the main window and the eglfs
++ * compositor presents it over the whole screen until MythTV draws again.
++ *
++ * For a short while this restores the focus window and makes MythTV redraw
++ * the whole screen after every expose of the main or the paint window.
++ */
++class MythWebCloseHelper : public QObject
++{
++  public:
++    explicit MythWebCloseHelper(QWindow *Saved)
++      : QObject(GetMythMainWindow()),
++        m_saved(Saved)
++    {
++        for (QWidget *widget : { static_cast<QWidget*>(GetMythMainWindow()),
++                                 GetMythMainWindow()->GetPaintWindow() })
++        {
++            if (QWindow *window = widget ? widget->windowHandle() : nullptr; window)
++            {
++                window->installEventFilter(this);
++                m_watched.append(window);
++            }
++        }
++
++        // The window system events queued by the hiding and destroying
++        // above are processed after this, so restore once now and again
++        // a little later.
++        QTimer::singleShot(0, this, [this]() { Restore(); });
++        QTimer::singleShot(250, this, [this]() { Restore(); });
++        QTimer::singleShot(1000, this, [this]() { deleteLater(); });
++    }
++
++    ~MythWebCloseHelper() override
++    {
++        for (const auto & window : std::as_const(m_watched))
++            if (window)
++                window->removeEventFilter(this);
++    }
++
++  protected:
++    bool eventFilter(QObject *Watched, QEvent *Event) override
++    {
++        // Redraw once the compositor has presented the exposed window
++        if (Event->type() == QEvent::Expose)
++            QTimer::singleShot(0, this, &MythWebCloseHelper::Repaint);
++        return QObject::eventFilter(Watched, Event);
++    }
++
++  private:
++    void Restore(void)
++    {
++        RestoreFocusWindowTo(m_saved, "browser closed");
++        Repaint();
++    }
++
++    static void Repaint(void)
++    {
++        if (QWidget *paint = GetMythMainWindow()->GetPaintWindow(); paint)
++            paint->update();
++    }
++
++    QPointer<QWindow>         m_saved;
++    QList<QPointer<QWindow>>  m_watched;
++};
++
++// Off-screen frames are captured at most this often (~50fps).
++static constexpr std::chrono::milliseconds kOffscreenCaptureInterval { 20 };
++
+ struct MimeType
+ {
+     QString m_mimeType;
+@@ -499,6 +609,12 @@ QWebEngineView *MythWebEngineView::createWindow(QWebEnginePage::WebWindowType /*
+  * One thing to be aware of is you cannot show popups above this widget when it
+  * is in active mode and has focus so either call Active(false) or move the
+  * focus to another widget before showing the popup.
++ *
++ * On platforms where the window system does not compose native child windows
++ * itself (eglfs, Wayland) the widget runs in off-screen composition mode, see
++ * UseOffscreenComposition(). The QWebEngineView is then never shown on screen;
++ * its contents are always captured into an image and drawn by the MythTV
++ * painter, which also removes the popup restriction above.
+ */
+ 
+ 
+@@ -551,15 +667,60 @@ void MythUIWebBrowser::Init(void)
+     if (!m_actualBrowserArea.isValid())
+         m_actualBrowserArea = m_area;
+ 
+-    m_webEngine = new MythWebEngineView(GetMythMainWindow()->GetPaintWindow(), this);
+-    m_webEngine->setPalette(QApplication::style()->standardPalette());
+-    m_webEngine->setGeometry(m_actualBrowserArea);
+-    m_webEngine->setFixedSize(m_actualBrowserArea.size());
+-    m_webEngine->move(m_actualBrowserArea.x(), m_actualBrowserArea.y());
+-    m_webEngine->show();
+-    m_webEngine->raise();
+-    m_webEngine->setFocus();
+-    m_webEngine->update();
++    m_offscreen = UseOffscreenComposition();
++
++    if (m_offscreen)
++    {
++        // Remember who has the keyboard, see RestoreFocusWindow()
++        m_savedFocusWindow = QGuiApplication::focusWindow();
++        if (!m_savedFocusWindow)
++            m_savedFocusWindow = GetMythMainWindow()->windowHandle();
++        connect(qApp, &QGuiApplication::focusWindowChanged,
++                this, &MythUIWebBrowser::slotFocusWindowChanged);
++        LOG(VB_GUI, LOG_INFO, "MythUIWebBrowser: before creating the view: " + FocusState());
++
++        // The view is a top level window that Qt never puts on screen
++        // (WA_DontShowOnScreen). It is still 'visible' so Chromium keeps
++        // producing frames and QQuickWidget keeps rendering them, but the
++        // QWidgetRepaintManager never flushes such a window, so nothing but
++        // the MythTV painter ever presents to our surface. Every repaint of
++        // the view ends up as an UpdateRequest which triggers a capture, see
++        // eventFilter().
++        m_webEngine = new MythWebEngineView(nullptr, this);
++        m_webEngine->setAttribute(Qt::WA_DontShowOnScreen);
++        // The view must never become the focus window. On eglfs the default
++        // QPlatformWindow::requestActivateWindow() makes any window the focus
++        // window, hidden or not, and QtWebEngine activates the view's window
++        // e.g. on navigation. The keyboard then goes to the view and, once it
++        // is deleted, nowhere at all.
++        m_webEngine->setWindowFlags(Qt::Window | Qt::FramelessWindowHint |
++                                    Qt::WindowDoesNotAcceptFocus);
++        m_webEngine->setAttribute(Qt::WA_ShowWithoutActivating);
++        m_webEngine->setPalette(QApplication::style()->standardPalette());
++        m_webEngine->setFixedSize(m_actualBrowserArea.size());
++        m_webEngine->move(GetMythMainWindow()->GetPaintWindow()->mapToGlobal(m_actualBrowserArea.topLeft()));
++        m_webEngine->installEventFilter(this);
++        m_webEngine->show();
++
++        m_captureTimer.setSingleShot(true);
++        m_captureTimer.setInterval(kOffscreenCaptureInterval);
++        connect(&m_captureTimer, &QTimer::timeout, this, &MythUIWebBrowser::slotCaptureFrame);
++
++        LOG(VB_GENERAL, LOG_INFO, QString("MythUIWebBrowser: using off-screen composition on '%1'")
++            .arg(QGuiApplication::platformName()));
++    }
++    else
++    {
++        m_webEngine = new MythWebEngineView(GetMythMainWindow()->GetPaintWindow(), this);
++        m_webEngine->setPalette(QApplication::style()->standardPalette());
++        m_webEngine->setGeometry(m_actualBrowserArea);
++        m_webEngine->setFixedSize(m_actualBrowserArea.size());
++        m_webEngine->move(m_actualBrowserArea.x(), m_actualBrowserArea.y());
++        m_webEngine->show();
++        m_webEngine->raise();
++        m_webEngine->setFocus();
++        m_webEngine->update();
++    }
+ 
+     SetRedraw();
+ 
+@@ -664,7 +825,9 @@ void MythUIWebBrowser::Init(void)
+ 
+     m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::ScreenCaptureEnabled, true);
+     m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::AutoLoadIconsForPage, true);
+-    m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::FocusOnNavigationEnabled, true);
++    // In off-screen mode the focus is managed by SetWebContentFocus(). Taking
++    // the focus on navigation would also try to activate the view's window.
++    m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::FocusOnNavigationEnabled, !m_offscreen);
+     m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::ScrollAnimatorEnabled, true);
+     m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::Accelerated2dCanvasEnabled, true);
+     m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::FullScreenSupportEnabled, true);
+@@ -672,7 +835,8 @@ void MythUIWebBrowser::Init(void)
+     if (m_horizontalScrollbar || m_verticalScrollbar)
+         m_webEngine->page()->settings()->setAttribute(QWebEngineSettings::ShowScrollBars, false);
+ 
+-    m_webEngine->setWindowFlag(Qt::WindowStaysOnTopHint, true);
++    if (!m_offscreen)
++        m_webEngine->setWindowFlag(Qt::WindowStaysOnTopHint, true);
+ 
+     QImage image = QImage(m_actualBrowserArea.size(), QImage::Format_ARGB32);
+     m_image = GetPainter()->GetFormatImage();
+@@ -695,10 +859,34 @@ void MythUIWebBrowser::Init(void)
+  */
+ MythUIWebBrowser::~MythUIWebBrowser()
+ {
++    m_captureTimer.stop();
++
+     if (m_webEngine)
+     {
++        m_webEngine->removeEventFilter(this);
++
++        if (m_offscreen)
++        {
++            disconnect(qApp, &QGuiApplication::focusWindowChanged,
++                       this, &MythUIWebBrowser::slotFocusWindowChanged);
++            LOG(VB_GUI, LOG_INFO, "MythUIWebBrowser: closing: " + FocusState());
++        }
++
+         m_webEngine->hide();
+         m_webEngine->disconnect();
++
++        if (m_offscreen)
++        {
++            // Once the view is gone give the keyboard back to its previous
++            // owner and make sure MythTV, not the eglfs compositor, has the
++            // last word on the screen, see MythWebCloseHelper.
++            QPointer<QWindow> saved = m_savedFocusWindow;
++            connect(m_webEngine, &QObject::destroyed, GetMythMainWindow(), [saved]()
++            {
++                new MythWebCloseHelper(saved); // deletes itself
++            });
++        }
++
+         m_webEngine->deleteLater();
+         m_webEngine = nullptr;
+     }
+@@ -870,6 +1058,14 @@ void MythUIWebBrowser::SetActive(bool active)
+     m_active = active;
+     m_wasActive = active;
+ 
++    if (m_offscreen)
++    {
++        // Nothing to reparent, the view is never on screen.
++        SetWebContentFocus(m_active && m_hasFocus);
++        UpdateBuffer();
++        return;
++    }
++
+     if (m_active)
+     {
+         m_webEngine->setUpdatesEnabled(false);
+@@ -1070,11 +1266,24 @@ void MythUIWebBrowser::SendStatusBarMessage(const QString &text)
+ void MythUIWebBrowser::slotTakingFocus(void)
+ {
+     SetActive(true);
++
++    if (m_offscreen)
++    {
++        SetWebContentFocus(true);
++        return;
++    }
++
+     m_webEngine->setFocus();
+ }
+ 
+ void MythUIWebBrowser::slotLosingFocus(void)
+ {
++    if (m_offscreen)
++    {
++        SetWebContentFocus(false);
++        return;
++    }
++
+      GetMythMainWindow()->GetPaintWindow()->setFocus();
+      m_webEngine->clearFocus();
+ }
+@@ -1199,6 +1408,144 @@ bool MythUIWebBrowser::IsOnTopScreen(void)
+     return false;
+ }
+ 
++/*! \brief Whether MythUIWebBrowser renders the web content off-screen.
++ *
++ * In the default (live) mode the QWebEngineView is a child widget of the
++ * MythTV paint window and presents itself, while the MythTV painter draws
++ * the rest of the UI into the same window with its own OpenGL context.
++ * On X11 that works because the X server composes both into the visible
++ * window. On eglfs (one EGL surface, composed by QOpenGLCompositor) and on
++ * Wayland (one wl_surface per native window) the Qt backing store flush and
++ * the MythTV painter's swapBuffers() each present a complete frame of their
++ * own to the same surface. Every MythTV redraw (progress bar, status text,
++ * scroll bars...) then presents a frame without the web page and the next
++ * Qt flush a frame with only the web page: the screen flickers on page load
++ * and scrolling.
++ *
++ * In off-screen mode the view is never presented by Qt. Its contents are
++ * captured whenever it repaints and drawn by the MythTV painter, which is
++ * then the only producer of frames for the surface.
++ *
++ * Off-screen composition is used on eglfs and Wayland. It can be forced on
++ * or off with MYTHTV_WEBBROWSER_OFFSCREEN=1/0.
++ */
++bool MythUIWebBrowser::UseOffscreenComposition(void)
++{
++    static const bool s_offscreen = []()
++    {
++        if (qEnvironmentVariableIsSet("MYTHTV_WEBBROWSER_OFFSCREEN"))
++            return qEnvironmentVariableIntValue("MYTHTV_WEBBROWSER_OFFSCREEN") != 0;
++
++        const QString platform = QGuiApplication::platformName().toLower();
++        return platform.contains("eglfs") || platform.contains("wayland");
++    }();
++
++    return s_offscreen;
++}
++
++/// The widget Chromium renders into and receives input through. It is
++/// created by QtWebEngine on demand (and recreated e.g. after a renderer
++/// crash) and set as focus proxy of the view.
++QWidget *MythUIWebBrowser::GetWebContentWidget(void) const
++{
++    if (!m_webEngine)
++        return nullptr;
++
++    QWidget *content = m_webEngine->focusProxy();
++    return content ? content : m_webEngine;
++}
++
++/*! \brief Give or take the keyboard focus of the web content.
++ *
++ * In off-screen mode the view's window is never activated, so Qt never sends
++ * it focus events. Without them Chromium has no focused element and drops
++ * key events, so the focus changes of this widget are forwarded explicitly.
++ */
++void MythUIWebBrowser::SetWebContentFocus(bool Focus)
++{
++    m_wantContentFocus = Focus;
++    SyncWebContentFocus();
++}
++
++void MythUIWebBrowser::SyncWebContentFocus(void)
++{
++    if (!m_offscreen || !m_webEngine)
++        return;
++
++    QWidget *content = GetWebContentWidget();
++
++    if (content == m_focusedContent && m_wantContentFocus == m_contentHasFocus)
++        return;
++
++    if (m_focusedContent && m_contentHasFocus && m_focusedContent != content)
++    {
++        QFocusEvent out(QEvent::FocusOut, Qt::ActiveWindowFocusReason);
++        QCoreApplication::sendEvent(m_focusedContent, &out);
++    }
++
++    if (content && (content != m_focusedContent || m_wantContentFocus != m_contentHasFocus))
++    {
++        QFocusEvent event(m_wantContentFocus ? QEvent::FocusIn : QEvent::FocusOut,
++                          Qt::ActiveWindowFocusReason);
++        QCoreApplication::sendEvent(content, &event);
++    }
++
++    m_focusedContent = content;
++    m_contentHasFocus = m_wantContentFocus;
++}
++
++bool MythUIWebBrowser::eventFilter(QObject *Watched, QEvent *Event)
++{
++    if (m_offscreen && m_webEngine && Watched == m_webEngine)
++    {
++        switch (Event->type())
++        {
++            case QEvent::UpdateRequest:
++                // The view (or the content widget) repainted. Qt will not
++                // flush it anywhere, so pick the new frame up ourselves.
++                if (!m_captureTimer.isActive())
++                    m_captureTimer.start();
++                break;
++            case QEvent::WindowActivate:
++                // Should not happen (Qt::WindowDoesNotAcceptFocus), but if
++                // anything still activates the view hand the keyboard back.
++                LOG(VB_GENERAL, LOG_WARNING, "MythUIWebBrowser: off-screen view was activated, "
++                    "restoring the keyboard focus");
++                QTimer::singleShot(0, this, &MythUIWebBrowser::RestoreFocusWindow);
++                break;
++            case QEvent::ChildAdded:
++                // A new content widget may be about to become the focus
++                // proxy; hand the focus over once QtWebEngine has set it up.
++                QTimer::singleShot(0, this, &MythUIWebBrowser::SyncWebContentFocus);
++                break;
++            default:
++                break;
++        }
++    }
++
++    return MythUIType::eventFilter(Watched, Event);
++}
++
++void MythUIWebBrowser::RestoreFocusWindow(void)
++{
++    RestoreFocusWindowTo(m_savedFocusWindow, "view activated");
++}
++
++/// Keep the keyboard with MythTV while the off-screen view exists.
++void MythUIWebBrowser::slotFocusWindowChanged(QWindow *Window)
++{
++    LOG(VB_GUI, LOG_INFO, "MythUIWebBrowser: focus window changed: " + FocusState());
++
++    // Nobody or our never shown view having the keyboard means MythTV lost it
++    if (!Window || (m_webEngine && Window == m_webEngine->windowHandle()))
++        QTimer::singleShot(0, this, &MythUIWebBrowser::RestoreFocusWindow);
++}
++
++void MythUIWebBrowser::slotCaptureFrame(void)
++{
++    UpdateBuffer();
++}
++
+ 
+ void MythUIWebBrowser::UpdateScrollBars(void)
+ {
+@@ -1233,6 +1580,19 @@ void MythUIWebBrowser::UpdateBuffer(void)
+         return;
+     }
+ 
++    if (m_offscreen)
++    {
++        // Always capture: the image is the only way the page gets on screen.
++        // Hidden widgets (e.g. inactive tabs) are captured once shown again.
++        if (!IsVisible(true))
++            return;
++
++        m_webEngine->render(m_image);
++        m_image->SetChanged();
++        Refresh();
++        return;
++    }
++
+     if (!m_active || (m_active && m_webEngine->hasFocus()))
+     {
+         m_webEngine->render(m_image);
+@@ -1266,8 +1626,11 @@ void MythUIWebBrowser::Pulse(void)
+ void MythUIWebBrowser::DrawSelf(MythPainter *p, int xoffset, int yoffset,
+                                 int alphaMod, QRect clipRect)
+ {
+-    if (!m_image || m_image->isNull() || !m_webEngine || m_webEngine->hasFocus())
++    if (!m_image || m_image->isNull() || !m_webEngine ||
++        (!m_offscreen && m_webEngine->hasFocus()))
++    {
+         return;
++    }
+ 
+     QRect area = m_actualBrowserArea;
+     area.translate(xoffset, yoffset);
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.h b/mythtv/libs/libmythui/mythuiwebbrowser.h
+index 8d1385f..59eb22b 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.h
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.h
+@@ -9,12 +9,15 @@
+ #include <QElapsedTimer>
+ #include <QColor>
+ #include <QIcon>
++#include <QPointer>
++#include <QTimer>
+ #include <QWebEngineView>
+ #include <QWebEnginePage>
+ #include <QWebEngineProfile>
+ #include <QNetworkRequest>
+ #include <QNetworkReply>
+ #include <QWebEngineFullScreenRequest>
++#include <QWindow>
+ //#include <QWebEngineDownloadRequest>
+ 
+ // mythtv
+@@ -128,6 +131,8 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+ 
+     MythScreenType *GetParentScreen(void) { return m_parentScreen; }
+ 
++    static bool UseOffscreenComposition(void);
++
+   public slots:
+     void Back(void);
+     void Forward(void);
+@@ -165,12 +170,19 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+     void slotRenderProcessTerminated(QWebEnginePage::RenderProcessTerminationStatus terminationStatus, int exitCode);
+     static void slotFullScreenRequested(QWebEngineFullScreenRequest fullScreenRequest);
+     void slotWindowCloseRequested(void);
++    void slotCaptureFrame(void);
++    void SyncWebContentFocus(void);
+ 
+   protected:
+     void SetBackgroundColor(QColor color);
+     void ResetScrollBars(void);
+     void UpdateScrollBars(void);
+     bool IsOnTopScreen(void);
++    QWidget *GetWebContentWidget(void) const;
++    void SetWebContentFocus(bool Focus);
++    void RestoreFocusWindow(void);
++    void slotFocusWindowChanged(QWindow *Window);
++    bool eventFilter(QObject *Watched, QEvent *Event) override; // QObject
+ 
+     void Finalize(void) override; // MythUIType
+     void DrawSelf(MythPainter *p, int xoffset, int yoffset, int alphaMod, QRect clipRect) override; // MythUIType
+@@ -206,6 +218,14 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+ 
+     MythUIScrollBar *m_horizontalScrollbar { nullptr };
+     MythUIScrollBar *m_verticalScrollbar   { nullptr };
++
++    // Off-screen composition (see UseOffscreenComposition())
++    bool              m_offscreen          { false   };
++    QTimer            m_captureTimer;
++    QPointer<QWidget> m_focusedContent;
++    bool              m_contentHasFocus    { false   };
++    bool              m_wantContentFocus   { false   };
++    QPointer<QWindow> m_savedFocusWindow;
+ };
+ 
+ #endif
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

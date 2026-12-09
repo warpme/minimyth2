@@ -1,0 +1,284 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 5a4789244205494bcaaddb43173bc40045ee6a75 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 9 Dec 2026 09:27:41 +0100
+Subject: [PATCH] MythTV: mythui: webbrowser: route mouse input in off-screen
+ mode
+
+In off-screen mode the view is not under the mouse, mouse events land on
+the MythTV paint window instead. The keyboard mouse emulation does not
+work either: it moves the real cursor with QCursor::setPos(), which is
+not supported on Wayland, and clicks QApplication::widgetAt(), which is
+the paint window.
+
+- Filter the mouse button, move and wheel events of the paint window and
+  send those on the browser area to the web content widget, mapped to
+  its coordinates. A button pressed on the page keeps the events going to
+  the page until it is released. A press also gives the browser the
+  MythUI focus. Moves are not consumed, so MythMainWindow still shows the
+  mouse cursor.
+- Drive the keyboard mouse emulation (MOUSEUP/DOWN/LEFT/RIGHT/LEFTBUTTON)
+  with a pointer of our own: send moves and clicks at its position to the
+  page and draw it as a small cross in DrawSelf().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mythtv/libs/libmythui/mythuiwebbrowser.cpp | 156 +++++++++++++++++++++
+ mythtv/libs/libmythui/mythuiwebbrowser.h   |   8 ++
+ 2 files changed, 164 insertions(+)
+
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.cpp b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+index 56c5b49..a1e6413 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.cpp
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+@@ -24,6 +24,8 @@
+ #include <QDir>
+ #include <QStyle>
+ #include <QKeyEvent>
++#include <QMouseEvent>
++#include <QWheelEvent>
+ #include <QDomDocument>
+ #include <QDebug>
+ 
+@@ -759,6 +761,11 @@ void MythUIWebBrowser::Init(void)
+         m_mainWindowFiltered = GetMythMainWindow();
+         m_mainWindowFiltered->installEventFilter(this);
+ 
++        // Mouse events land on the paint window, forward those for our area
++        m_paintWindowFiltered = GetMythMainWindow()->GetPaintWindow();
++        m_paintWindowFiltered->installEventFilter(this);
++        m_pointerPos = QPoint(m_actualBrowserArea.width() / 2, m_actualBrowserArea.height() / 2);
++
+         LOG(VB_GENERAL, LOG_INFO, QString("MythUIWebBrowser: using off-screen composition on '%1'")
+             .arg(QGuiApplication::platformName()));
+     }
+@@ -916,6 +923,8 @@ MythUIWebBrowser::~MythUIWebBrowser()
+ 
+     if (m_mainWindowFiltered)
+         m_mainWindowFiltered->removeEventFilter(this);
++    if (m_paintWindowFiltered)
++        m_paintWindowFiltered->removeEventFilter(this);
+ 
+     if (m_webEngine)
+     {
+@@ -1585,6 +1594,11 @@ bool MythUIWebBrowser::eventFilter(QObject *Watched, QEvent *Event)
+                 break;
+         }
+     }
++    else if (m_offscreen && m_webEngine && Watched == m_paintWindowFiltered)
++    {
++        if (HandleOffscreenMouse(Event))
++            return true;
++    }
+     else if (m_offscreen && m_webEngine && Event->type() == QEvent::KeyRelease &&
+              Watched == m_mainWindowFiltered && !m_inKeyBounce)
+     {
+@@ -1724,6 +1738,104 @@ bool MythUIWebBrowser::keyPressEvent(QKeyEvent *event)
+     return true;
+ }
+ 
++/*! \brief Forward real mouse input on our area to the page (off-screen mode).
++ *
++ * \return true if the event was consumed.
++ */
++bool MythUIWebBrowser::HandleOffscreenMouse(QEvent *Event)
++{
++    switch (Event->type())
++    {
++        case QEvent::MouseButtonPress:
++        case QEvent::MouseButtonRelease:
++        case QEvent::MouseButtonDblClick:
++        case QEvent::MouseMove:
++        {
++            auto *mouse = dynamic_cast<QMouseEvent*>(Event);
++            if (!mouse)
++                return false;
++#if QT_VERSION >= QT_VERSION_CHECK(6,0,0)
++            QPoint pos = mouse->position().toPoint();
++#else
++            QPoint pos = mouse->pos();
++#endif
++            // Keep sending to the page while a button pressed on it is held
++            bool grabbed = m_mouseGrabbed && Event->type() != QEvent::MouseButtonPress;
++            if (!grabbed && (!m_active || !IsVisible(true) || !IsOnTopScreen() ||
++                             !m_actualBrowserArea.contains(pos)))
++            {
++                return false;
++            }
++
++            if (Event->type() == QEvent::MouseButtonPress)
++            {
++                GetMythMainWindow()->ResetIdleTimer();
++                if (!m_hasFocus && m_parentScreen)
++                    m_parentScreen->SetFocusWidget(this);
++                m_mouseGrabbed = true;
++            }
++            else if (Event->type() == QEvent::MouseButtonRelease &&
++                     mouse->buttons() == Qt::NoButton)
++            {
++                m_mouseGrabbed = false;
++            }
++
++            if (m_pointerVisible)
++            {
++                m_pointerVisible = false;
++                SetRedraw();
++            }
++
++            m_pointerPos = pos - m_actualBrowserArea.topLeft();
++            SendMouseToPage(Event->type(), m_pointerPos, mouse->button(),
++                            mouse->buttons(), mouse->modifiers());
++
++            // Let MythMainWindow see moves, it shows the mouse cursor
++            return Event->type() != QEvent::MouseMove;
++        }
++        case QEvent::Wheel:
++        {
++            auto *wheel = dynamic_cast<QWheelEvent*>(Event);
++            QWidget *content = GetWebContentWidget();
++            if (!wheel || !content || !m_active || !IsVisible(true) || !IsOnTopScreen())
++                return false;
++
++            QPoint pos = wheel->position().toPoint();
++            if (!m_actualBrowserArea.contains(pos))
++                return false;
++
++            GetMythMainWindow()->ResetIdleTimer();
++            QPoint local = pos - m_actualBrowserArea.topLeft();
++            QPoint target = (content == m_webEngine) ? local : content->mapFrom(m_webEngine, local);
++            QWheelEvent forward(QPointF(target), QPointF(m_webEngine->mapToGlobal(local)),
++                                wheel->pixelDelta(), wheel->angleDelta(), wheel->buttons(),
++                                wheel->modifiers(), wheel->phase(), wheel->inverted());
++            QCoreApplication::sendEvent(content, &forward);
++            return true;
++        }
++        default:
++            break;
++    }
++
++    return false;
++}
++
++/// Send a mouse event to the page, \a Pos is relative to the browser area.
++void MythUIWebBrowser::SendMouseToPage(QEvent::Type Type, QPoint Pos, Qt::MouseButton Button,
++                                       Qt::MouseButtons Buttons, Qt::KeyboardModifiers Modifiers)
++{
++    QWidget *content = GetWebContentWidget();
++    if (!content)
++        return;
++
++    SyncWebContentFocus();
++
++    QPoint target = (content == m_webEngine) ? Pos : content->mapFrom(m_webEngine, Pos);
++    QMouseEvent event(Type, QPointF(target), QPointF(m_webEngine->mapToGlobal(Pos)),
++                      Button, Buttons, Modifiers);
++    QCoreApplication::sendEvent(content, &event);
++}
++
+ /// A key the page did not consume: let the MythTV screens handle it.
+ void MythUIWebBrowser::HandleUnhandledKey(QKeyEvent *Event)
+ {
+@@ -1860,6 +1972,16 @@ void MythUIWebBrowser::DrawSelf(MythPainter *p, int xoffset, int yoffset,
+ 
+     p->SetClipRect(clipRect);
+     p->DrawImage(area.x(), area.y(), m_image, alphaMod);
++
++    // Pointer of the keyboard mouse emulation (off-screen mode only)
++    if (m_offscreen && m_active && m_pointerVisible)
++    {
++        static const QBrush kFill(Qt::white);
++        static const QPen   kLine(Qt::black, 1);
++        QPoint pos = area.topLeft() + m_pointerPos;
++        p->DrawRect(QRect(pos.x() - 8, pos.y() - 1, 17, 3), kFill, kLine, alphaMod);
++        p->DrawRect(QRect(pos.x() - 1, pos.y() - 8, 3, 17), kFill, kLine, alphaMod);
++    }
+ }
+ 
+ void MythUIWebBrowser::HandleMouseAction(const QString &action)
+@@ -1884,6 +2006,40 @@ void MythUIWebBrowser::HandleMouseAction(const QString &action)
+         m_mouseKeyCount = 1;
+     }
+ 
++    if (m_offscreen)
++    {
++        // QCursor::setPos() is not available on Wayland and the real cursor
++        // is outside of the (never shown) view anyway: drive a pointer of
++        // our own, drawn in DrawSelf().
++        if (action == "MOUSELEFTBUTTON")
++        {
++            SendMouseToPage(QEvent::MouseButtonPress, m_pointerPos, Qt::LeftButton,
++                            Qt::LeftButton, Qt::NoModifier);
++            SendMouseToPage(QEvent::MouseButtonRelease, m_pointerPos, Qt::LeftButton,
++                            Qt::NoButton, Qt::NoModifier);
++        }
++        else
++        {
++            if (action == "MOUSEUP")
++                m_pointerPos.ry() -= step;
++            else if (action == "MOUSEDOWN")
++                m_pointerPos.ry() += step;
++            else if (action == "MOUSELEFT")
++                m_pointerPos.rx() -= step;
++            else if (action == "MOUSERIGHT")
++                m_pointerPos.rx() += step;
++
++            m_pointerPos.setX(std::clamp(m_pointerPos.x(), 0, m_actualBrowserArea.width() - 1));
++            m_pointerPos.setY(std::clamp(m_pointerPos.y(), 0, m_actualBrowserArea.height() - 1));
++            SendMouseToPage(QEvent::MouseMove, m_pointerPos, Qt::NoButton,
++                            Qt::NoButton, Qt::NoModifier);
++        }
++
++        m_pointerVisible = true;
++        SetRedraw();
++        return;
++    }
++
+     if (action == "MOUSEUP")
+     {
+         QPoint curPos = QCursor::pos();
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.h b/mythtv/libs/libmythui/mythuiwebbrowser.h
+index 98e1ee6..2ce7e7a 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.h
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.h
+@@ -7,6 +7,7 @@
+ #include <QUrl>
+ #include <QString>
+ #include <QElapsedTimer>
++#include <QEvent>
+ #include <QColor>
+ #include <QIcon>
+ #include <QPointer>
+@@ -188,6 +189,9 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+     void slotFocusWindowChanged(QWindow *Window);
+     void ForwardKeyToPage(const QKeyEvent *Event);
+     void SendKeyToPage(int Key, Qt::KeyboardModifiers Modifiers, const QString &Text);
++    bool HandleOffscreenMouse(QEvent *Event);
++    void SendMouseToPage(QEvent::Type Type, QPoint Pos, Qt::MouseButton Button,
++                         Qt::MouseButtons Buttons, Qt::KeyboardModifiers Modifiers);
+     bool eventFilter(QObject *Watched, QEvent *Event) override; // QObject
+ 
+     void Finalize(void) override; // MythUIType
+@@ -236,6 +240,10 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+     bool              m_inKeyBounce        { false   };
+     QSet<int>         m_pressedPageKeys;
+     QPointer<QWidget> m_mainWindowFiltered;
++    bool              m_mouseGrabbed       { false   };
++    QPoint            m_pointerPos;
++    QPointer<QWidget> m_paintWindowFiltered;
++    bool              m_pointerVisible     { false   };
+ };
+ 
+ #endif
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

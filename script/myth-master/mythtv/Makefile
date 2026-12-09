@@ -147,6 +147,11 @@ PATCHFILES += 0284-NetworkControl-reduce-connects-logging.patch
 PATCHFILES += 0300-scripts-hardwareprofile-fix-add-aarch64-smolt.patch
 
 # --------Patches 350+ are plugins patches---------------------
+# fix for mythwebbrowser flicking on eglfs and wayland
+PATCHFILES += 0400-MythTV-mythui-webbrowser-compose-web-content-off-scr.patch
+PATCHFILES += 0401-MythTV-mythui-webbrowser-route-keyboard-input-in-off.patch
+PATCHFILES += 0402-MythTV-mythui-webbrowser-route-mouse-input-in-off-sc.patch
+
 # Various mythzoneminder patches
 PATCHFILES += 0500-mythzmserver-update-to-support-zm1.36.13.patch
 

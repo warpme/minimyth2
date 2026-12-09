@@ -1,0 +1,385 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From e8cf628a347931b018fc01f12b6988676893f3cc Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 9 Dec 2026 11:59:56 +0100
+Subject: [PATCH] MythTV: mythui: webbrowser: route keyboard input in
+ off-screen mode
+
+In live mode the QWebEngineView has the Qt keyboard focus: it gets the
+keys directly, MythWebEngineView handles the browser actions in its
+ShortcutOverride filter, and QtWebEngine hands keys the page did not
+consume to the view's parent widget, from where they propagate up to
+MythMainWindow and the MythTV screens (MENU, INFO, tab switching...).
+
+The off-screen view's window is never activated, so none of this happens
+and the keyboard does not work. In off-screen mode:
+
+- Implement MythUIWebBrowser::keyPressEvent(). Keys arrive there through
+  the parent screen when the browser has the MythUI focus. Browser actions
+  are handled like MythWebEngineView::handleKeyPress() does, all other
+  keys are sent to the web content widget with their native codes
+  (Chromium uses the scan code for KeyboardEvent.code).
+- Forward the matching key releases, picked up by an event filter on the
+  main window, for keys that were pressed on the page.
+- Give the view a hidden parent widget (MythWebKeyBounce) which receives
+  the keys the page did not consume and sends them to MythMainWindow, so
+  the MythTV screens handle them as in live mode. A flag prevents them
+  from being sent to the page again.
+- The key bounce widget gets a platform window once the view is created
+  in it. Like the view it gets Qt::WindowDoesNotAcceptFocus and
+  WA_ShowWithoutActivating, and the focus window is restored should it
+  still become the focus window. Otherwise, on eglfs, all keyboard input
+  would go to it, be taken as keys the page did not handle, and be lost
+  once the browser is closed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mythtv/libs/libmythui/mythuiwebbrowser.cpp | 229 ++++++++++++++++++++-
+ mythtv/libs/libmythui/mythuiwebbrowser.h   |  10 +
+ 2 files changed, 236 insertions(+), 3 deletions(-)
+
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.cpp b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+index da0f6bd..56c5b49 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.cpp
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.cpp
+@@ -45,6 +45,47 @@
+ #include "mythuiscrollbar.h"
+ #include <qlogging.h>
+ 
++/*! \brief Parent widget of the off-screen view, receives its unhandled keys.
++ *
++ * QtWebEngine hands keys the page did not consume to the parent widget of
++ * the view. In live mode that is the paint window and the key propagates up
++ * to MythMainWindow, which gives MythTV screens a chance to handle it (MENU,
++ * INFO, tab switching...). The off-screen view is a top level window, so it
++ * gets this hidden parent which routes such keys back into MythTV.
++ */
++class MythWebKeyBounce : public QWidget
++{
++  public:
++    explicit MythWebKeyBounce(MythUIWebBrowser *Browser)
++      : m_browser(Browser)
++    {
++        setAttribute(Qt::WA_DontShowOnScreen);
++    }
++
++  protected:
++    bool event(QEvent *Event) override
++    {
++        switch (Event->type())
++        {
++            case QEvent::KeyPress:
++                if (auto *key = dynamic_cast<QKeyEvent*>(Event); key && m_browser)
++                    m_browser->HandleUnhandledKey(key);
++                Event->accept();
++                return true;
++            case QEvent::KeyRelease:
++            case QEvent::ShortcutOverride:
++                Event->accept();
++                return true;
++            default:
++                break;
++        }
++        return QWidget::event(Event);
++    }
++
++  private:
++    QPointer<MythUIWebBrowser> m_browser;
++};
++
+ /// The focus window state, for logging.
+ static QString FocusState(void)
+ {
+@@ -686,7 +727,14 @@ void MythUIWebBrowser::Init(void)
+         // the MythTV painter ever presents to our surface. Every repaint of
+         // the view ends up as an UpdateRequest which triggers a capture, see
+         // eventFilter().
+-        m_webEngine = new MythWebEngineView(nullptr, this);
++        // The key bounce widget gets a platform window too once the view is
++        // created in it, and on eglfs it would become the focus window: all
++        // keyboard input would then be taken as keys the page did not handle.
++        m_keyBounce = new MythWebKeyBounce(this);
++        m_keyBounce->setWindowFlags(Qt::Window | Qt::FramelessWindowHint |
++                                    Qt::WindowDoesNotAcceptFocus);
++        m_keyBounce->setAttribute(Qt::WA_ShowWithoutActivating);
++        m_webEngine = new MythWebEngineView(m_keyBounce, this);
+         m_webEngine->setAttribute(Qt::WA_DontShowOnScreen);
+         // The view must never become the focus window. On eglfs the default
+         // QPlatformWindow::requestActivateWindow() makes any window the focus
+@@ -706,6 +754,11 @@ void MythUIWebBrowser::Init(void)
+         m_captureTimer.setInterval(kOffscreenCaptureInterval);
+         connect(&m_captureTimer, &QTimer::timeout, this, &MythUIWebBrowser::slotCaptureFrame);
+ 
++        // Key releases are not routed to the focused MythUI widget; pick them
++        // up from the main window to keep Chromium's key state consistent.
++        m_mainWindowFiltered = GetMythMainWindow();
++        m_mainWindowFiltered->installEventFilter(this);
++
+         LOG(VB_GENERAL, LOG_INFO, QString("MythUIWebBrowser: using off-screen composition on '%1'")
+             .arg(QGuiApplication::platformName()));
+     }
+@@ -861,6 +914,9 @@ MythUIWebBrowser::~MythUIWebBrowser()
+ {
+     m_captureTimer.stop();
+ 
++    if (m_mainWindowFiltered)
++        m_mainWindowFiltered->removeEventFilter(this);
++
+     if (m_webEngine)
+     {
+         m_webEngine->removeEventFilter(this);
+@@ -891,6 +947,13 @@ MythUIWebBrowser::~MythUIWebBrowser()
+         m_webEngine = nullptr;
+     }
+ 
++    // Owns the off-screen view, which is deleted with it.
++    if (m_keyBounce)
++    {
++        m_keyBounce->deleteLater();
++        m_keyBounce = nullptr;
++    }
++
+     if (m_image)
+     {
+         m_image->DecrRef();
+@@ -1522,6 +1585,17 @@ bool MythUIWebBrowser::eventFilter(QObject *Watched, QEvent *Event)
+                 break;
+         }
+     }
++    else if (m_offscreen && m_webEngine && Event->type() == QEvent::KeyRelease &&
++             Watched == m_mainWindowFiltered && !m_inKeyBounce)
++    {
++        // Only release what was pressed on the page
++        if (auto *key = dynamic_cast<QKeyEvent*>(Event); key && m_pressedPageKeys.contains(key->key()))
++        {
++            if (!key->isAutoRepeat())
++                m_pressedPageKeys.remove(key->key());
++            ForwardKeyToPage(key);
++        }
++    }
+ 
+     return MythUIType::eventFilter(Watched, Event);
+ }
+@@ -1536,9 +1610,13 @@ void MythUIWebBrowser::slotFocusWindowChanged(QWindow *Window)
+ {
+     LOG(VB_GUI, LOG_INFO, "MythUIWebBrowser: focus window changed: " + FocusState());
+ 
+-    // Nobody or our never shown view having the keyboard means MythTV lost it
+-    if (!Window || (m_webEngine && Window == m_webEngine->windowHandle()))
++    // Nobody or one of our never shown windows having the keyboard means
++    // MythTV lost it
++    if (!Window || (m_webEngine && Window == m_webEngine->windowHandle()) ||
++        (m_keyBounce && Window == m_keyBounce->windowHandle()))
++    {
+         QTimer::singleShot(0, this, &MythUIWebBrowser::RestoreFocusWindow);
++    }
+ }
+ 
+ void MythUIWebBrowser::slotCaptureFrame(void)
+@@ -1546,6 +1624,151 @@ void MythUIWebBrowser::slotCaptureFrame(void)
+     UpdateBuffer();
+ }
+ 
++/*! \brief Keyboard handling in off-screen mode.
++ *
++ * In live mode the view has the Qt keyboard focus and MythWebEngineView
++ * handles the browser actions itself. In off-screen mode keys arrive here
++ * through the parent screen instead. Browser actions are handled the same
++ * way as MythWebEngineView::handleKeyPress() does, everything else is sent
++ * to the page. Keys the page does not consume come back through
++ * MythWebKeyBounce / HandleUnhandledKey().
++ */
++bool MythUIWebBrowser::keyPressEvent(QKeyEvent *event)
++{
++    if (!m_offscreen || !m_webEngine || !m_active || m_inKeyBounce)
++        return false;
++
++    SyncWebContentFocus();
++
++    QStringList actions;
++    bool handled = GetMythMainWindow()->TranslateKeyPress("Browser", event, actions);
++
++    for (int i = 0; i < actions.size() && !handled; i++)
++    {
++        const QString& action = actions[i];
++        handled = true;
++
++        if (action == "ESCAPE")
++        {
++            // Without history let the screen close itself
++            if (!CanGoBack())
++                return false;
++            Back();
++        }
++        else if (action == "NEXTLINK")
++        {
++            if (event->key() == Qt::Key_Tab)
++                handled = false;
++            else
++                SendKeyToPage(Qt::Key_Tab, Qt::NoModifier, QString('\t'));
++        }
++        else if (action == "PREVIOUSLINK")
++        {
++            if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab)
++                handled = false;
++            else
++                SendKeyToPage(Qt::Key_Tab, Qt::ShiftModifier, QString('\t'));
++        }
++        else if (action == "FOLLOWLINK")
++        {
++            if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
++                handled = false;
++            else
++                SendKeyToPage(Qt::Key_Return, Qt::NoModifier, QString('\r'));
++        }
++        else if (action == "TOGGLEINPUT")
++        {
++            m_inputToggled = !m_inputToggled;
++            SendStatusBarMessage(m_inputToggled ? tr("Sending key presses to web page")
++                                                : tr("Sending key presses to MythTV"));
++        }
++        else if (action == "ZOOMIN")
++        {
++            ZoomIn();
++        }
++        else if (action == "ZOOMOUT")
++        {
++            ZoomOut();
++        }
++        else if (action == "RELOAD")
++        {
++            Reload(true);
++        }
++        else if (action == "FULLRELOAD")
++        {
++            Reload(false);
++        }
++        else if (action == "MOUSEUP" || action == "MOUSEDOWN" ||
++                 action == "MOUSELEFT" || action == "MOUSERIGHT" ||
++                 action == "MOUSELEFTBUTTON")
++        {
++            HandleMouseAction(action);
++        }
++        else if (action == "HISTORYBACK")
++        {
++            Back();
++        }
++        else if (action == "HISTORYFORWARD")
++        {
++            Forward();
++        }
++        else
++        {
++            handled = false;
++        }
++    }
++
++    if (!handled)
++        ForwardKeyToPage(event);
++
++    return true;
++}
++
++/// A key the page did not consume: let the MythTV screens handle it.
++void MythUIWebBrowser::HandleUnhandledKey(QKeyEvent *Event)
++{
++    if (!Event || m_inKeyBounce)
++        return;
++
++    QKeyEvent key(Event->type(), Event->key(), Event->modifiers(),
++                  Event->nativeScanCode(), Event->nativeVirtualKey(),
++                  Event->nativeModifiers(), Event->text(),
++                  Event->isAutoRepeat(), static_cast<quint16>(Event->count()));
++    m_inKeyBounce = true;
++    QCoreApplication::sendEvent(GetMythMainWindow(), &key);
++    m_inKeyBounce = false;
++}
++
++void MythUIWebBrowser::ForwardKeyToPage(const QKeyEvent *Event)
++{
++    QWidget *content = GetWebContentWidget();
++    if (!Event || !content)
++        return;
++
++    if (Event->type() == QEvent::KeyPress)
++        m_pressedPageKeys.insert(Event->key());
++
++    // Keep the native codes, Chromium uses the scan code for KeyboardEvent.code
++    QKeyEvent key(Event->type(), Event->key(), Event->modifiers(),
++                  Event->nativeScanCode(), Event->nativeVirtualKey(),
++                  Event->nativeModifiers(), Event->text(),
++                  Event->isAutoRepeat(), static_cast<quint16>(Event->count()));
++    QCoreApplication::sendEvent(content, &key);
++}
++
++void MythUIWebBrowser::SendKeyToPage(int Key, Qt::KeyboardModifiers Modifiers,
++                                     const QString &Text)
++{
++    QWidget *content = GetWebContentWidget();
++    if (!content)
++        return;
++
++    QKeyEvent press(QEvent::KeyPress, Key, Modifiers, Text);
++    QCoreApplication::sendEvent(content, &press);
++    QKeyEvent release(QEvent::KeyRelease, Key, Modifiers, Text);
++    QCoreApplication::sendEvent(content, &release);
++}
++
+ 
+ void MythUIWebBrowser::UpdateScrollBars(void)
+ {
+diff --git a/mythtv/libs/libmythui/mythuiwebbrowser.h b/mythtv/libs/libmythui/mythuiwebbrowser.h
+index 59eb22b..98e1ee6 100644
+--- a/mythtv/libs/libmythui/mythuiwebbrowser.h
++++ b/mythtv/libs/libmythui/mythuiwebbrowser.h
+@@ -10,6 +10,7 @@
+ #include <QColor>
+ #include <QIcon>
+ #include <QPointer>
++#include <QSet>
+ #include <QTimer>
+ #include <QWebEngineView>
+ #include <QWebEnginePage>
+@@ -133,6 +134,9 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+ 
+     static bool UseOffscreenComposition(void);
+ 
++    bool keyPressEvent(QKeyEvent *event) override; // MythUIType
++    void HandleUnhandledKey(QKeyEvent *Event);
++
+   public slots:
+     void Back(void);
+     void Forward(void);
+@@ -182,6 +186,8 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+     void SetWebContentFocus(bool Focus);
+     void RestoreFocusWindow(void);
+     void slotFocusWindowChanged(QWindow *Window);
++    void ForwardKeyToPage(const QKeyEvent *Event);
++    void SendKeyToPage(int Key, Qt::KeyboardModifiers Modifiers, const QString &Text);
+     bool eventFilter(QObject *Watched, QEvent *Event) override; // QObject
+ 
+     void Finalize(void) override; // MythUIType
+@@ -226,6 +232,10 @@ class MUI_PUBLIC MythUIWebBrowser : public MythUIType
+     bool              m_contentHasFocus    { false   };
+     bool              m_wantContentFocus   { false   };
+     QPointer<QWindow> m_savedFocusWindow;
++    QWidget          *m_keyBounce          { nullptr };
++    bool              m_inKeyBounce        { false   };
++    QSet<int>         m_pressedPageKeys;
++    QPointer<QWidget> m_mainWindowFiltered;
+ };
+ 
+ #endif
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
