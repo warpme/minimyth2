@@ -139,6 +139,7 @@ PATCHFILES += 1438-media-amlogic-amvdec-allow-4K-HEVC-on-GXBB.patch
 PATCHFILES += 1439-media-amlogic-amvdec-add-S4-support.patch
 PATCHFILES += 1440-media-amlogic-amvdec-add-VC-1-decoding.patch
 PATCHFILES += 1441-media-amlogic-amvdec-add-AV1-decoding-on-S4.patch
+PATCHFILES += 1442-media-amlogic-amvdec-add-VC-1-decoding-on-S4.patch
 endif
 # open tee support
 PATCHFILES += 1450-tee-optee-use-the-reserved-shared-memory-pool-on-Aml.patch
@@ -234,6 +235,7 @@ PATCHFILES += 1675-amvdec-av1-t7-rpm-word-order.patch
 PATCHFILES += 1676-clk-meson-t7-peripherals-add-VPU-and-VPU-CLKB-clocks.patch
 PATCHFILES += 1677-media-meson-di-add-Amlogic-T7-support.patch
 PATCHFILES += 1678-clk-meson-t7-peripherals-add-VAPB-clocks.patch
+PATCHFILES += 1679-media-amvdec-t7-byte-swap-VC-1-output.patch
 # s6 drivers additions
 PATCHFILES += 1700-clk-amlogic-add-s6-clock-controllers.patch
 PATCHFILES += 1701-clk-amlogic-clk-measure-add-support-for-more-SoCs.patch

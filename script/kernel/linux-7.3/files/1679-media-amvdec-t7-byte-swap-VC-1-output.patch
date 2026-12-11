@@ -1,0 +1,45 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 10 Dec 2026 19:08:38 +0100
+Subject: [PATCH] media: amvdec: T7: byte-swap VC-1 output
+
+The VC-1 microcode writes its pictures through canvases built by
+meson_amvdec_canvas_nv12m_spec(), which on dos_canvas platforms point at
+the private frame of each CAPTURE buffer, kept in the decoder's
+byte-reversed layout.
+
+Swap the private frame into the CAPTURE buffer when a picture is
+complete, as for MPEG-2. Other SoCs are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c b/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
+index f4eaff133..ffdde50ae 100644
+--- a/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
++++ b/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
+@@ -811,6 +811,8 @@ static void codec_vc1_tee_picture_done(struct codec_vc1_tee *m, const char *how)
+ 	dev_dbg(core->dev, "vc1 tee: picture done (%s) slot %u anchor %u errors %u\n",
+ 		how, m->slot, m->anchor,
+ 		meson_amvdec_read_dos(core, VC1_ERROR_COUNT));
++	/* T7 and later: the decoder wrote the private frame of the buffer */
++	meson_amvdec_shadow_to_capture(m->sess, &m->dst->vb2_buf, dst);
+ 	codec_vc1_tee_done(m, false);
+ }
+ 
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
