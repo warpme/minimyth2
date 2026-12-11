@@ -496,6 +496,7 @@ pre-configure:
 	@rm -rf $(DESTDIR)$(libdir)/python*/site-packages/MythTV-*
 	@echo 'BRANCH="$(MYTHTV_GARVERSION_SHORT)"' > $(WORKSRC)/mythtv/DESCRIBE
 	@echo 'SOURCE_VERSION="$(MYTHTV_GIT_VERSION)"' >> $(WORKSRC)/mythtv/DESCRIBE
+	@echo 'SOURCE_VERSION=$(MYTHTV_GIT_VERSION)' >> $(WORKSRC)/mythtv/external/FFmpeg/VERSION
 	@cd $(WORKSRC)/mythtv; ./version.sh ./
 	@# solution of chicken-and-egg problem of distro ffmpeg which is mythffmpeg.
 	@# libQt6WebEngineCore.so.6 also uses mythffmpeg. mythtv build needs libavcodec at linking
