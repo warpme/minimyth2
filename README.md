@@ -202,10 +202,10 @@ Amlogic s912     | Beelink GT1                                  | amvdec/v4l2_re
 Amlogic g12a     | Radxa-Zero                                   | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, VC1               | X11, EGLFS, Wayland   | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
 Amlogic g12b     | Khadas VIM3                                  | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, VC1               | X11, EGLFS, Wayland   | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
 Amlogic sm1      | Khadas VIM3L                                 | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, VC1               | X11, EGLFS, Wayland   | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
-Amlogic s4       | Khadas VIM1S                                 | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, AV1               | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
-Amlogic sc2      | X96 MaxPlusUltra                             | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, AV1               | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
-Amlogic t7       | Khadas VIM4                                  | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, AV1               | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
-Amlogic s7       | Tanix TX5                                    | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, AV1               | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
+Amlogic s4       | Khadas VIM1S                                 | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, VC1, AV1          | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
+Amlogic sc2      | X96 MaxPlusUltra                             | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, VC1, AV1          | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
+Amlogic t7       | Khadas VIM4                                  | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, VC1, AV1          | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
+Amlogic s7       | Tanix TX5                                    | amvdec/v4l2_request                   | MPEG2, H.264, HEVC, VP9, VC1, AV1          | X11, EGLFS (14)       | EGL_DMABUF, (15)               | EGL_DMABUF, Direct-to-plane    |
 Broadcom 2837    | Rpi3-b                                       | rpi_dec/v4l2_m2m                      | H.264                                      | X11, EGLFS, Wayland   | EGL_DMABUF, Direct-to-plane    | EGL_DMABUF, Direct-to-plane    |
 Broadcom 2711    | Rpi4-b                                       | rpi_dec/v4l2_m2m, rpivid/v4l2_request | H.264, HEVC                                | X11, EGLFS, Wayland   | EGL_DMABUF, Direct-to-plane    | EGL_DMABUF, Direct-to-plane    |
 Broadcom 2712    | Rpi5-b                                       | rpivid/v4l2_request                   | HEVC                                       | X11, EGLFS, Wayland   | EGL_DMABUF, Direct-to-plane    | EGL_DMABUF, Direct-to-plane    |
@@ -228,8 +228,8 @@ Intel D2550      | ION2                                         | VDPAU,VAAPI   
 
 ### Video Decoding Test results
 
-
-
+- Amlogic S905y4 (s4) [video decoder tests](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s905y4/Khadas-VIM1S_test-video-decoder-results.txt)
+- Rockchip RK3576 [video decoder tests](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/rk3576/Radxa-ROCK-4D_test-video-decoder-results.txt)
 
 # Tests
 
