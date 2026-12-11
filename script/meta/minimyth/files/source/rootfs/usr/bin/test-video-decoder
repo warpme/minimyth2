@@ -1,16 +1,27 @@
 #!/bin/sh
 #
-# test-video-decoder.sh - bit-exactness and speed test of a hardware video decoder
+# test-video-decoder - bit-exactness and speed test of a hardware video decoder
 #
 # Decodes every sample twice, once in software and once with a hwaccel
 # (e.g. v4l2request), compares the per-frame MD5 of the decoded pictures and
-# measures the hwaccel decode speed. Prints a coloured result table and
-# writes it as Markdown. POSIX sh (dash) compatible.
+# measures the hwaccel decode speed. For a sample that is not bit exact the
+# PSNR of the hwaccel output against the software one is measured as well.
+# Prints a coloured result table and writes it as Markdown and as ASCII
+# text. POSIX sh (dash) compatible.
 #
 # Author: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
+# Changes:
+#   1.1  VC-1 in the codec lists of Amlogic S4, SC2, T7, S6 and S7.
+#        PSNR column (average and minimum, dB) for samples that are not
+#        bit exact; PSNR=0 turns the PSNR run off.
+#        Script renamed to test-video-decoder. The results directory name
+#        starts with the device name. Notes on typical PSNR levels at the
+#        end of the result table and of the .md and .txt reports.
+#   1.0  First version.
+#
 # Usage:
-#   test-video-decoder.sh [options] [SAMPLES_DIR] [CODEC[,CODEC...]]
+#   test-video-decoder [options] [SAMPLES_DIR] [CODEC[,CODEC...]]
 #
 #   -d DIR      samples directory (default: /usr/local/share/video_samples)
 #   -c CODECS   only test these codecs, comma separated (e.g. av1 or h264,hevc)
@@ -32,9 +43,13 @@
 #   hwaccel given there. The SoC is the last entry of the device tree
 #   compatible without its vendor prefix, or the CPU model on x86.
 #
+#   For samples that are not bit exact the PSNR of the HW output against the
+#   SW output is reported (average and minimum over the frames, in dB).
+#   Set PSNR=0 in the environment to skip that extra decode.
+#
 
-SCRIPT_NAME="test-video-decoder.sh"
-SCRIPT_VERSION="1.0"
+SCRIPT_NAME="test-video-decoder"
+SCRIPT_VERSION="1.1"
 SCRIPT_AUTHOR="Piotr Oniszczuk <piotr.oniszczuk@gmail.com>"
 SCRIPT_ID="$SCRIPT_NAME v$SCRIPT_VERSION by $SCRIPT_AUTHOR"
 
@@ -109,11 +124,11 @@ SOC_CODECS="
 	g12a:        v4l2request: mpeg2,h264,hevc,vp9,vc1
 	g12b:        v4l2request: mpeg2,h264,hevc,vp9,vc1
 	sm1:         v4l2request: mpeg2,h264,hevc,vp9,vc1
-	s4:          v4l2request: mpeg2,h264,hevc,vp9,av1
-	sc2:         v4l2request: mpeg2,h264,hevc,vp9,av1
-	t7:          v4l2request: mpeg2,h264,hevc,vp9,av1
-	s6:          v4l2request: mpeg2,h264,hevc,vp9,av1
-	s7:          v4l2request: mpeg2,h264,hevc,vp9,av1
+	s4:          v4l2request: mpeg2,h264,hevc,vp9,vc1,av1
+	sc2:         v4l2request: mpeg2,h264,hevc,vp9,vc1,av1
+	t7:          v4l2request: mpeg2,h264,hevc,vp9,vc1,av1
+	s6:          v4l2request: mpeg2,h264,hevc,vp9,vc1,av1
+	s7:          v4l2request: mpeg2,h264,hevc,vp9,vc1,av1
 	# Allwinner; H313 boards use the H616 compatible
 	sun50i-h6:   v4l2request: mpeg2,h264,hevc,vp8,vp9,vc1
 	sun50i-h616: v4l2request: mpeg2,h264,hevc,vp8,vp9,vc1
@@ -159,6 +174,10 @@ KILL_GRACE="${KILL_GRACE:-5}"
 # Measure the HW speed in a separate run without frame download and MD5
 # (pure decode speed). With 0 the speed of the MD5 run is reported.
 SPEED_RUN="${SPEED_RUN:-1}"
+
+# PSNR of the HW output against the SW one, measured only for samples that
+# are not bit exact (one more decode of both). 0: off
+PSNR="${PSNR:-1}"
 
 # Results
 OUT_BASE="${OUT_BASE:-$PWD}"
@@ -440,7 +459,7 @@ fi
 DEV_FILE=$(printf '%s' "${DEV_MODEL:-unknown}" | tr ' /' '--')
 
 RUN_ID=$(date '+%Y%m%d-%H%M%S')
-[ -n "$OUT_DIR" ] || OUT_DIR="$OUT_BASE/test-video-decoder-$RUN_ID"
+[ -n "$OUT_DIR" ] || OUT_DIR="$OUT_BASE/${DEV_FILE}_test-video-decoder-$RUN_ID"
 if [ "$LIST_ONLY" = 1 ]; then
 	WORK_DIR=$(mktemp -d) || exit 1
 	trap 'rm -rf "$WORK_DIR"' EXIT
@@ -658,6 +677,7 @@ if [ "$LIST_ONLY" != 1 ]; then
 	setting "Timeout" "$s_timeout"
 	setting "Watchdog" "$s_watchdog"
 	setting "Speed" "$s_speed"
+	setting "PSNR" "$( [ "$PSNR" = 1 ] && echo "for samples not bit exact" || echo off)"
 	setting "Keep framemd5" "$( [ "$KEEP_FRAMEMD5" = 1 ] && echo yes || echo no)"
 	setting "Output dir" "$OUT_DIR"
 	setting "Log" "$LOG_FILE"
@@ -742,6 +762,48 @@ HW_FALLBACK_RE='hwaccel initialisation returned error|Failed setup for format|No
 
 n_ok=0 n_diff=0 n_fail=0 n_hang=0 i=0
 
+# PSNR of the HW decode against the SW decode of the current sample, both
+# decoded by one ffmpeg and paired by frame number like the framemd5
+# comparison. Sets psnr to "<average> (min <minimum>)" in dB, or "?".
+psnr_run() {
+	psnr="?"
+	# The stats file name goes into the filter graph: only plain paths
+	case $base in
+	*:*|*,*|*\;*|*\'*|*\[*|*\]*|*=*) _stats="" ;;
+	*) _stats=":stats_file=$base.psnr.stats" ;;
+	esac
+	# Only the frames the framemd5 runs compared
+	_trim=""
+	[ "$MAX_FRAMES" -gt 0 ] && _trim=",trim=end_frame=$MAX_FRAMES"
+	run_decode "$base.psnr.log" "$base.psnr.progress" "$HW_FFMPEG" \
+		-hide_banner -nostdin -loglevel info \
+		-i "$f" $hw_in -i "$f" \
+		-filter_complex "[0:v:0]format=$pixfmt$_trim,setpts=N[ref];[1:v:0]format=$pixfmt$_trim,setpts=N[hw];[hw][ref]psnr=eof_action=endall$_stats" \
+		-an -sn -dn $HW_SYNC $FRAME_OPTS -f null -
+	if [ "$DEC_RESULT" != ok ]; then
+		warn "$name: PSNR run $DEC_RESULT, see $base.psnr.log"
+		return
+	fi
+	if [ "$DEC_RC" -ne 0 ]; then
+		warn "$name: PSNR run failed (rc=$DEC_RC), see $base.psnr.log"
+		log_tail "$base.psnr.log"
+		return
+	fi
+	# [Parsed_psnr_4 @ ...] PSNR y:.. u:.. v:.. average:38.52 min:31.20 max:inf
+	_pl=$(grep 'Parsed_psnr' "$base.psnr.log" | grep 'average:' | tail -n 1)
+	_avg=$(printf '%s\n' "$_pl" | sed -n 's/.*average:\([^ ]*\).*/\1/p')
+	_min=$(printf '%s\n' "$_pl" | sed -n 's/.* min:\([^ ]*\).*/\1/p')
+	if [ -z "$_avg" ]; then
+		warn "$name: no PSNR in $base.psnr.log"
+		return
+	fi
+	psnr=$(awk -v a="$_avg" -v m="$_min" 'BEGIN {
+		fa = (a ~ /^[0-9.]+$/) ? sprintf("%.2f", a) : a
+		fm = (m ~ /^[0-9.]+$/) ? sprintf("%.2f", m) : m
+		if (m == "") print fa; else printf "%s (min %s)\n", fa, fm
+	}')
+}
+
 # Handle a decode that did not end by itself; sets status and note
 dec_stopped() {
 	if [ "$DEC_RESULT" = hang ]; then
@@ -763,7 +825,7 @@ while IFS="$SEP" read -r f codec profile res src_pixfmt <&3; do
 	tag=$(printf '%03d' "$i")
 	base="$OUT_DIR/logs/$tag-$(printf '%s' "${f##*/}" | tr -c 'A-Za-z0-9._-' '_')"
 	pixfmt=$(cmp_pixfmt "$src_pixfmt")
-	status="" fps="-" rel="-" note="" frames="" hw_time=0 hw_fps=""
+	status="" fps="-" rel="-" note="" frames="" hw_time=0 hw_fps="" psnr=""
 	hw=$(hw_for "$codec")
 	hw_in=$(hw_input_opts "$codec" "$hw")
 	hw_out=$(hw_output_format "$hw")
@@ -834,6 +896,10 @@ while IFS="$SEP" read -r f codec profile res src_pixfmt <&3; do
 			note="$bad/$sw_n frames differ, first at frame ${first:-?}"
 			[ "$sw_n" -ne "$hw_n" ] && note="$note, frame count SW $sw_n HW $hw_n"
 			warn "$name: not bit exact: $note"
+			if [ "$PSNR" = 1 ]; then
+				psnr_run
+				info "$name: PSNR $psnr dB"
+			fi
 		fi
 
 		# Speed: separate decode-only run, or the MD5 run
@@ -885,11 +951,12 @@ while IFS="$SEP" read -r f codec profile res src_pixfmt <&3; do
 	info_str=$codec
 	[ -n "$profile" ] && info_str="$info_str $profile"
 	info_str="$info_str $res $src_pixfmt"
-	printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$f" "$info_str" "$status" \
-		"$fps" "$rel" "$hw" "$note" >> "$RESULTS_LIST"
+	printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$f" "$info_str" "$status" \
+		"$fps" "$rel" "$hw" "$note" "$psnr" >> "$RESULTS_LIST"
 
 	if [ "$KEEP_FRAMEMD5" != 1 ]; then
-		rm -f "$base.sw.framemd5" "$base.hw.framemd5" "$base.sw.md5" "$base.hw.md5"
+		rm -f "$base.sw.framemd5" "$base.hw.framemd5" "$base.sw.md5" "$base.hw.md5" \
+			"$base.psnr.stats"
 	fi
 done
 exec 3<&-
@@ -898,35 +965,58 @@ exec 3<&-
 # Results
 # ---------------------------------------------------------------------------
 
-w_file=4 w_prof=7 w_res=13 w_fps=3 w_rel=14
-while IFS="$SEP" read -r f prof status fps rel hw note; do
+# Notes at the end of the result table and of the .md and .txt reports
+results_notes() {
+	cat <<'EOF'
+Note 1: If 10-bit samples are "not bit exact" with a flat PSNR of about
+58.5 dB, it is most probably due to the hardware decoder's post-processing /
+memory write-out pipeline and its internal 10-bit reconstruction. The decoder
+may re-convert, truncate or round its internal 10-bit sample format into the
+P010 pixel format the script uses. A PSNR of about 58 dB is quite high: it is
+the level of 10-bit-to-8-bit quantization/rounding noise rather than of
+corrupted macroblocks, broken motion vectors or reference frame drift.
+
+Note 2: If MPEG-2 decoding is "not bit exact" with a PSNR of 64-69 dB, it is
+most probably due to IDCT rounding differences: MPEG-2 defines the inverse
+DCT mathematically, but implementations vary slightly in fixed-point
+precision. A PSNR of 64-69 dB is far above typical video compression or real
+decode-error levels. It reflects tiny, near-LSB sample differences rather than
+macroblock artifacts, bad motion compensation or lost sync.
+EOF
+}
+
+w_file=4 w_prof=7 w_res=13 w_fps=3 w_rel=14 w_psnr=9
+while IFS="$SEP" read -r f prof status fps rel hw note psnr; do
 	l=$(relname "$f")
 	[ ${#l} -gt $w_file ] && w_file=${#l}
 	[ ${#prof} -gt $w_prof ] && w_prof=${#prof}
 	[ ${#fps} -gt $w_fps ] && w_fps=${#fps}
+	[ ${#psnr} -gt $w_psnr ] && w_psnr=${#psnr}
 done < "$RESULTS_LIST"
 [ $w_file -gt 60 ] && w_file=60
 [ $w_prof -gt 50 ] && w_prof=50
 
 echo
-printf "%s%-${w_file}s  %-${w_prof}s  %-${w_res}s  %${w_fps}s  %${w_rel}s%s\n" "$C_HEAD" \
-	file profile result fps "relative speed" "$C_OFF"
-awk -v n=$((w_file + w_prof + w_res + w_fps + w_rel + 8)) \
+printf "%s%-${w_file}s  %-${w_prof}s  %-${w_res}s  %${w_fps}s  %${w_rel}s  %-${w_psnr}s%s\n" "$C_HEAD" \
+	file profile result fps "relative speed" "PSNR [dB]" "$C_OFF"
+awk -v n=$((w_file + w_prof + w_res + w_fps + w_rel + w_psnr + 10)) \
 	'BEGIN { while (n-- > 0) printf "-"; print "" }'
-while IFS="$SEP" read -r f prof status fps rel hw note; do
+while IFS="$SEP" read -r f prof status fps rel hw note psnr; do
 	case $status in
 	"bit exact")     col=$C_OK ;;
 	"not bit exact") col=$C_DIFF ;;
 	*)               col=$C_FAIL ;;
 	esac
-	printf "%-${w_file}s  %-${w_prof}s  %s%-${w_res}s%s  %${w_fps}s  %${w_rel}s\n" \
+	printf "%-${w_file}s  %-${w_prof}s  %s%-${w_res}s%s  %${w_fps}s  %${w_rel}s  %-${w_psnr}s\n" \
 		"$(short "$(relname "$f")" "$w_file")" "$(short "$prof" "$w_prof")" \
-		"$col" "$status" "$C_OFF" "$fps" "$rel"
+		"$col" "$status" "$C_OFF" "$fps" "$rel" "${psnr:--}"
 done < "$RESULTS_LIST"
 echo
 printf 'Total %s: %s%s bit exact%s, %s%s not bit exact%s, %s%s failed%s, %s%s decoder hang%s\n' "$N" \
 	"$C_OK" "$n_ok" "$C_OFF" "$C_DIFF" "$n_diff" "$C_OFF" "$C_FAIL" "$n_fail" "$C_OFF" \
 	"$C_FAIL" "$n_hang" "$C_OFF"
+echo
+results_notes
 echo
 
 md_cell() {
@@ -960,21 +1050,24 @@ md_samples="\`$SAMPLES_DIR\`, codecs: ${TEST_CODECS:-all}"
 	echo "| Samples | $md_samples |"
 	echo "| Frames | $md_frames |"
 	echo "| Speed | $md_speed |"
+	echo "| PSNR | $( [ "$PSNR" = 1 ] && echo "HW vs SW output, only for samples not bit exact: average (min) in dB" || echo off) |"
 	echo "| Watchdog | $s_watchdog |"
 	echo
 	echo "**$N tested: $n_ok bit exact, $n_diff not bit exact, $n_fail failed, $n_hang decoder hang**"
 	echo
-	echo "| File | Profile | hwaccel | Result | fps | Relative speed | Notes |"
-	echo "|---|---|---|---|--:|--:|---|"
-	while IFS="$SEP" read -r f prof status fps rel hw note; do
+	echo "| File | Profile | hwaccel | Result | fps | Relative speed | PSNR [dB] | Notes |"
+	echo "|---|---|---|---|--:|--:|--:|---|"
+	while IFS="$SEP" read -r f prof status fps rel hw note psnr; do
 		case $status in
 		"bit exact")     md_res="🟢 bit exact" ;;
 		"not bit exact") md_res="⚫ not bit exact" ;;
 		"decoder hang")  md_res="🔴 decoder hang" ;;
 		*)               md_res="🔴 failed" ;;
 		esac
-		echo "| $(md_cell "$(relname "$f")") | $(md_cell "$prof") | $hw | $md_res | $(md_cell "$fps") | $(md_cell "$rel") | $(md_cell "$note") |"
+		echo "| $(md_cell "$(relname "$f")") | $(md_cell "$prof") | $hw | $md_res | $(md_cell "$fps") | $(md_cell "$rel") | $(md_cell "$psnr") | $(md_cell "$note") |"
 	done < "$RESULTS_LIST"
+	echo
+	results_notes | sed 's/^\(Note [0-9]*:\)/**\1**/'
 } > "$MD_FILE"
 
 # Same report as plain ASCII text with a bordered table
@@ -994,6 +1087,7 @@ md_samples="\`$SAMPLES_DIR\`, codecs: ${TEST_CODECS:-all}"
 		"Samples" "$SAMPLES_DIR, codecs: ${TEST_CODECS:-all}" \
 		"Frames" "$md_frames" \
 		"Speed" "$md_speed" \
+		"PSNR" "$( [ "$PSNR" = 1 ] && echo "HW vs SW output, only for samples not bit exact: average (min) in dB" || echo off)" \
 		"Watchdog" "$s_watchdog"
 	echo
 	echo "$N tested: $n_ok bit exact, $n_diff not bit exact, $n_fail failed, $n_hang decoder hang"
@@ -1016,18 +1110,18 @@ md_samples="\`$SAMPLES_DIR\`, codecs: ${TEST_CODECS:-all}"
 			print s
 		}
 		BEGIN {
-			nc = split("File|Profile|hwaccel|Result|fps|Relative speed|Notes", h, "|")
+			nc = split("File|Profile|hwaccel|Result|fps|Relative speed|PSNR [dB]|Notes", h, "|")
 			for (i = 1; i <= nc; i++) { c[0, i] = h[i]; w[i] = length(h[i]) }
-			right[5] = right[6] = 1
+			right[5] = right[6] = right[7] = 1
 		}
 		{
-			# f prof status fps rel hw note
+			# f prof status fps rel hw note psnr
 			n++
 			f = $1
 			if (index(f, pre) == 1) f = substr(f, length(pre) + 1)
 			c[n, 1] = f; c[n, 2] = cell($2); c[n, 3] = cell($6)
 			c[n, 4] = cell($3); c[n, 5] = cell($4); c[n, 6] = cell($5)
-			c[n, 7] = cell($7)
+			c[n, 7] = cell($8); c[n, 8] = cell($7)
 			for (i = 1; i <= nc; i++) if (length(c[n, i]) > w[i]) w[i] = length(c[n, i])
 		}
 		END {
@@ -1035,6 +1129,8 @@ md_samples="\`$SAMPLES_DIR\`, codecs: ${TEST_CODECS:-all}"
 			for (r = 1; r <= n; r++) row(r)
 			line()
 		}' "$RESULTS_LIST"
+	echo
+	results_notes
 } > "$TXT_FILE"
 
 info "Done: $n_ok bit exact, $n_diff not bit exact, $n_fail failed, $n_hang decoder hang"
