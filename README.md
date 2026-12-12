@@ -230,6 +230,7 @@ Intel D2550      | ION2                                         | VDPAU,VAAPI   
 
 - [Allwinner h6](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/h6/OrangePi-3-LTS_test-video-decoder-results.txt)
 - [Allwinner h618](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/h618/OrangePi-Zero3_test-video-decoder-results.txt)
+- [Allwinner a523](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/a523/OrangePi-4A_test-video-decoder-results.txt)
 
 - [Rockchip rk3528](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/rk3528/Vontar-R3_test-video-decoder-results.txt)
 - [Rockchip rk3576](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/rk3576/Radxa-ROCK-4D_test-video-decoder-results.txt)
