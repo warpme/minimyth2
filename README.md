@@ -226,14 +226,20 @@ Intel D2550      | ION2                                         | VDPAU,VAAPI   
 - (15) - playback is with black screen; OSD works ok
 - (18) - video rednering shows ghost of GUI
 
-### Video Decoding Test results
+## Playback HW video decode tests on supported hardware.
 
-- Amlogic S905y4 (s4) [video decoder tests](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s905y4/Khadas-VIM1S_test-video-decoder-results.txt)
-- Rockchip RK3576 [video decoder tests](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/rk3576/Radxa-ROCK-4D_test-video-decoder-results.txt)
+- [Allwinner h6](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/h6/OrangePi-3-LTS_test-video-decoder-results.txt)
+- [Allwinner h618](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/h618/OrangePi-Zero3_test-video-decoder-results.txt)
 
-# Tests
+- [Rockchip rk3528](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/rk3528/Vontar-R3_test-video-decoder-results.txt)
+- [Rockchip rk3576](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/rk3576/Radxa-ROCK-4D_test-video-decoder-results.txt)
+- [Rockchip rk3588](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/rk3588/Radxa-ROCK-5C_test-video-decoder-results.txt)
 
-## Playback HW video decode tests on various HW.
-
-This is summary of video samples tests conducted on current MiniMyth2 code (wip, needs update)): [Video test summary](https://github.com/warpme/minimyth2/blob/master/video-test-summary.txt)
-
+- [Amlogic s905w (gxl)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s905w/Oranth-Tanix-TX3-Mini_test-video-decoder-results.txt) 
+- [Amlogic s912 (gxm)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s912/Beelink-GT1_test-video-decoder-results.txt)
+- [Amlogic a311 (g12b)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/g12b/Khadas-VIM3_test-video-decoder-results.txt)
+- [Amlogic s905x3 (sm1)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s905x3/Khadas-VIM3L_test-video-decoder-results.txt)
+- [Amlogic s905x4 (sc2)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s905x4/RBox-HK1_test-video-decoder-results.txt)
+- [Amlogic S905y4 (s4)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s905y4/Khadas-VIM1S_test-video-decoder-results.txt)
+- [Amlogic s905y5 (s7)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/s905y5/Tanix-TX5_test-video-decoder-results.txt)
+- [Amlogic a311d2 (t7)](https://raw.githubusercontent.com/warpme/minimyth2/refs/heads/master/html/minimyth/video-tests/a311d2/Khadas-VIM4_test-video-decoder-results.txt)
