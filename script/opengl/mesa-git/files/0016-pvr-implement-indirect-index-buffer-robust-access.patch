@@ -1,0 +1,69 @@
+From 31da977a8fb25b6945582461104bcb7c34718c46 Mon Sep 17 00:00:00 2001
+From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Date: Sat, 12 Dec 2026 03:24:59 +0800
+Subject: [PATCH] pvr: implement indirect index buffer robust access
+
+Use the robust variant of indexed indirect draw PDS program to implement
+indirect index buffer robust access.
+
+Signed-off-by: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 21 +++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index a3a1aab10640..8a20b0ce2a9c 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -8823,6 +8823,7 @@ static VkResult
+ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_csb *const csb,
+                                    pvr_dev_addr_t idx_buffer_addr,
++                                   VkDeviceSize idx_buffer_size,
+                                    uint32_t idx_stride,
+                                    struct ROGUE_VDMCTRL_INDEX_LIST0 *list_hdr,
+                                    struct pvr_buffer *buffer,
+@@ -8864,11 +8865,19 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
+       uint32_t code_offset;
+ 
+       if (state->draw_state.draw_indexed) {
+-         p = cmd_buffer->device->pdsc_precomp_programs
+-                .draw_indexed_indirect[align];
+-         code_offset = cmd_buffer->device->pdsc_precomp_programs
+-                          .draw_indexed_indirect_code[align]
+-                          .code_offset;
++         if (idx_buffer_size) {
++            p = cmd_buffer->device->pdsc_precomp_programs
++                   .draw_indexed_robust_indirect[align];
++            code_offset = cmd_buffer->device->pdsc_precomp_programs
++                             .draw_indexed_robust_indirect_code[align]
++                             .code_offset;
++         } else {
++            p = cmd_buffer->device->pdsc_precomp_programs
++                   .draw_indexed_indirect[align];
++            code_offset = cmd_buffer->device->pdsc_precomp_programs
++                             .draw_indexed_indirect_code[align]
++                             .code_offset;
++         }
+       } else {
+          p = cmd_buffer->device->pdsc_precomp_programs.draw_indirect[align];
+          code_offset =
+@@ -8883,6 +8892,7 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
+          .draw_index = i,
+          .index_buffer_addr =
+             state->draw_state.draw_indexed ? idx_buffer_addr.addr : 0,
++         .index_buffer_size = idx_buffer_size,
+          .index_buffer_stride = idx_stride,
+          .indirect_buffer_addr = addr,
+          .indirect_buffer_align = align,
+@@ -9068,6 +9078,7 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
+       pvr_write_draw_indirect_vdm_stream(cmd_buffer,
+                                          csb,
+                                          index_buffer_addr,
++                                         index_buffer_size,
+                                          index_stride,
+                                          &list_hdr,
+                                          buffer,
+-- 
+GitLab
+

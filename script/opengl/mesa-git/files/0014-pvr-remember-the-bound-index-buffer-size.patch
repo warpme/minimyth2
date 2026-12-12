@@ -1,0 +1,52 @@
+From 634fb9b75f6843d2da45af23f9d4921af6a659d9 Mon Sep 17 00:00:00 2001
+From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Date: Sat, 12 Dec 2026 03:22:13 +0800
+Subject: [PATCH] pvr: remember the bound index buffer size
+
+This would be then used for index buffer fetch robustness.
+
+Signed-off-by: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 6 +++++-
+ src/imagination/vulkan/pvr_cmd_buffer.h      | 1 +
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 44e767bffff5..1dfbeb66fc36 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -3258,7 +3258,7 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
+ void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
+                                        VkBuffer buffer,
+                                        VkDeviceSize offset,
+-                                       ASSERTED VkDeviceSize size,
++                                       VkDeviceSize size,
+                                        VkIndexType indexType)
+ {
+    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+@@ -3275,6 +3275,10 @@ void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
+ 
+    state->index_buffer_binding.buffer = index_buffer;
+    state->index_buffer_binding.offset = offset;
++   if (size == VK_WHOLE_SIZE)
++      state->index_buffer_binding.size = index_buffer->vk.size - offset;
++   else
++      state->index_buffer_binding.size = size;
+    state->index_buffer_binding.type = indexType;
+    state->dirty.index_buffer_binding = true;
+ }
+diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
+index d6320afabb23..c74a5d7bd702 100644
+--- a/src/imagination/vulkan/pvr_cmd_buffer.h
++++ b/src/imagination/vulkan/pvr_cmd_buffer.h
+@@ -490,6 +490,7 @@ struct pvr_cmd_buffer_state {
+    struct {
+       struct pvr_buffer *buffer;
+       VkDeviceSize offset;
++      VkDeviceSize size;
+       VkIndexType type;
+    } index_buffer_binding;
+ 
+-- 
+GitLab
+

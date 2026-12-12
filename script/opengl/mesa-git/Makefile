@@ -12,6 +12,16 @@ GARVERSION   = ce503fb252f52b5b0bf2e935aae56163c007db0a
 MASTER_SITES = https://gitlab.freedesktop.org/mesa/mesa/-/archive/$(GARVERSION)/
 DISTFILES    = mesa-$(DISTNAME).tar.bz2
 PATCHFILES   = 0001-pvr-honour-explicit-DRM-modifier-plane-offset-on-image-import.patch
+# https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47288
+PATCHFILES  += 0010-pco-add-different-flags-for-UBO-SSBO-robustness.patch
+PATCHFILES  += 0011-pvr-pass-robustness-when-creating-PDS-vertex-attrib-programs.patch
+PATCHFILES  += 0012-pvr-use-per-pipeline-stage-robustness-information.patch
+PATCHFILES  += 0013-pvr-pdsc-add-draw_indexed_robust_indirect-program-interface-and-wiring.patch
+PATCHFILES  += 0014-pvr-remember-the-bound-index-buffer-size.patch
+PATCHFILES  += 0015-pvr-implement-non-indirect-index-buffer-robust-access.patch
+PATCHFILES  += 0016-pvr-implement-indirect-index-buffer-robust-access.patch
+PATCHFILES  += 0017-pvr-advertise-EXT_pipeline_robustness.patch
+
 WORKSRC      = $(WORKDIR)/mesa-$(GARVERSION)
 CATEGORIES   = $(CATEGORY)
 

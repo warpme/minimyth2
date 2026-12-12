@@ -1,0 +1,92 @@
+From e3df8904fb6b1837eaf6188d194dbd5aae5fdda4 Mon Sep 17 00:00:00 2001
+From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Date: Thu, 10 Dec 2026 13:01:17 +0800
+Subject: [PATCH] pco: add different flags for UBO/SSBO robustness
+
+With VK_EXT_pipeline_robustness, it's possible to have robustness for
+only one kind of shader buffer access but not another.
+
+Change the robust_buffer_access flag in the shader common data to
+robust_{ubo,ssbo}_access for this.
+
+Signed-off-by: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+---
+ src/imagination/pco/pco_data.h             |  3 ++-
+ src/imagination/pco/pco_nir.c              | 14 ++++++++++----
+ src/imagination/vulkan/pvr_arch_pipeline.c |  5 ++++-
+ 3 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index a3ea42738213..e4ae00c6b809 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -233,7 +233,8 @@ typedef struct _pco_common_data {
+       bool preamble; /** Does the shader have a preamble shader? */
+    } uses;
+ 
+-   bool robust_buffer_access;
++   bool robust_ubo_access;
++   bool robust_ssbo_access;
+    bool null_descriptor;
+    bool image_2d_view_of_3d;
+    bool image_sliced_view_of_3d;
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index c0fb791efa24..6b5be32b4377 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -562,8 +562,11 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
+          .cb_data = &data->common,
+       };
+ 
+-      if (data->common.robust_buffer_access)
+-         vectorize_opts.robust_modes = nir_var_mem_ubo | nir_var_mem_ssbo;
++      if (data->common.robust_ubo_access)
++         vectorize_opts.robust_modes |= nir_var_mem_ubo;
++
++      if (data->common.robust_ssbo_access)
++         vectorize_opts.robust_modes |= nir_var_mem_ssbo;
+ 
+       NIR_PASS(progress, nir, nir_opt_load_store_vectorize, &vectorize_opts);
+ 
+@@ -863,9 +866,12 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
+    case nir_intrinsic_store_ssbo:
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_ssbo_atomic_swap:
+-      return true;
++      return common->robust_ssbo_access;
+ 
+    case nir_intrinsic_load_ubo: {
++      if (!common->robust_ubo_access)
++         return false;
++
+       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
+       nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
+       assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
+@@ -993,7 +999,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+             NULL,
+             NULL);
+ 
+-   if (data->common.robust_buffer_access) {
++   if (data->common.robust_ubo_access || data->common.robust_ssbo_access) {
+       NIR_PASS(_,
+                nir,
+                nir_lower_robust_access,
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 34c24e801664..a1beca13813f 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2226,7 +2226,10 @@ static void pvr_early_init_shader_data(pco_data *data,
+ {
+    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
+ 
+-   data->common.robust_buffer_access =
++   data->common.robust_ubo_access =
++      device->vk.enabled_features.robustBufferAccess;
++
++   data->common.robust_ssbo_access =
+       device->vk.enabled_features.robustBufferAccess;
+ 
+    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+-- 
+GitLab
+

@@ -1,0 +1,71 @@
+From 06c89f270b9121db18204695297d0cfc4abf65b8 Mon Sep 17 00:00:00 2001
+From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Date: Sat, 12 Dec 2026 03:23:45 +0800
+Subject: [PATCH] pvr: implement non-indirect index buffer robust access
+
+When the indexed draw isn't indirect, it's possible to just verify the
+parameters against the bound size.
+
+Signed-off-by: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 31 +++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 1dfbeb66fc36..a3a1aab10640 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -8999,7 +8999,11 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
+       VDMCTRL_INDEX_LIST0) };
+    pvr_dev_addr_t index_buffer_addr = PVR_DEV_ADDR_INVALID;
+    struct pvr_csb *const csb = &sub_cmd->control_stream;
++   VkDeviceSize first_index_offset, index_buffer_offset, index_buffer_size = 0;
+    unsigned int index_stride = 0;
++   bool robust_index =
++      state->gfx_pipeline->robustness_state[MESA_SHADER_VERTEX].vertex_inputs !=
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+ 
+    list_hdr.primitive_topology = pvr_get_hw_primitive_topology(topology);
+ 
+@@ -9021,12 +9025,37 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
+          pvr_vdmctrl_index_size_from_type(state->index_buffer_binding.type);
+       index_stride = vk_index_type_to_bytes(state->index_buffer_binding.type);
+ 
++      first_index_offset = first_index * index_stride;
++      index_buffer_offset = state->index_buffer_binding.offset +
++                            first_index_offset;
++
++      if (robust_index) {
++         index_buffer_size = state->index_buffer_binding.size -
++                             first_index_offset;
++
++         /* If the first index is too big, just redirect to 0 */
++         if (first_index_offset >= state->index_buffer_binding.size) {
++            index_buffer_offset = state->index_buffer_binding.offset;
++            index_buffer_size = state->index_buffer_binding.size;
++         }
++      }
++
+       index_buffer_addr = PVR_DEV_ADDR_OFFSET(
+          state->index_buffer_binding.buffer->dev_addr,
+-         state->index_buffer_binding.offset + first_index * index_stride);
++         index_buffer_offset);
+ 
+       list_hdr.index_addr_present = true;
+       list_hdr.index_base_addrmsb = index_buffer_addr;
++
++      if (!state->draw_state.draw_indirect && robust_index &&
++          index_stride * index_count * instance_count > index_buffer_size) {
++         /* Drop out-of-bounds indexes */
++         instance_count = index_buffer_size / (index_stride * index_count);
++         if (!instance_count) {
++            instance_count = 1;
++            index_count = index_buffer_size / index_stride;
++         }
++      }
+    }
+ 
+    list_hdr.degen_cull_enable =
+-- 
+GitLab
+

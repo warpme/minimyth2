@@ -1,0 +1,156 @@
+From f47e95ebd72d15dc77be690ca6de94e8f124037a Mon Sep 17 00:00:00 2001
+From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Date: Thu, 10 Dec 2026 14:15:21 +0800
+Subject: [PATCH] pvr: use per-pipeline-stage robustness information
+
+Vulkan runtime can calculate per-pipeline-stage robustness status for
+VK_EXT_pipeline_robustness.
+
+Wire in such facility to the PVR driver.
+
+Signed-off-by: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+---
+ src/imagination/vulkan/pvr_arch_pipeline.c | 51 ++++++++++++++++------
+ src/imagination/vulkan/pvr_pipeline.h      |  4 ++
+ 2 files changed, 42 insertions(+), 13 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 4f3a76ab0aeb..bdd90785b334 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -420,10 +420,12 @@ static void pvr_pipeline_finish(struct pvr_device *device,
+    vk_object_base_finish(&pipeline->base);
+ }
+ 
+-static void pvr_early_init_shader_data(pco_data *data,
+-                                       nir_shader *nir,
+-                                       const void *pCreateInfo,
+-                                       struct pvr_device *const device);
++static void
++pvr_early_init_shader_data(pco_data *data,
++   nir_shader *nir,
++   const struct vk_pipeline_robustness_state *robustness_state,
++   const void *pCreateInfo,
++   struct pvr_device *const device);
+ 
+ static void
+ pvr_preprocess_shader_data(pco_data *data,
+@@ -515,7 +517,16 @@ static VkResult pvr_compute_pipeline_compile(
+    if (result != VK_SUCCESS)
+       goto err_free_build_context;
+ 
+-   pvr_early_init_shader_data(&shader_data, nir, pCreateInfo, device);
++   vk_pipeline_robustness_state_fill(&device->vk.robustness_state,
++                                     &compute_pipeline->robustness_state,
++                                     pCreateInfo->pNext,
++                                     pCreateInfo->stage.pNext);
++
++   pvr_early_init_shader_data(&shader_data,
++                              nir,
++                              &compute_pipeline->robustness_state,
++                              pCreateInfo,
++                              device);
+    pco_preprocess_nir(pco_ctx, nir, &shader_data);
+    pvr_preprocess_shader_data(&shader_data,
+                               nir,
+@@ -2222,18 +2233,22 @@ static void pvr_postprocess_shader_data(pco_data *data,
+    /* TODO: common things, like large constants being put into shareds. */
+ }
+ 
+-static void pvr_early_init_shader_data(pco_data *data,
+-                                       nir_shader *nir,
+-                                       const void *pCreateInfo,
+-                                       struct pvr_device *const device)
++static void
++pvr_early_init_shader_data(pco_data *data,
++   nir_shader *nir,
++   const struct vk_pipeline_robustness_state *robustness_state,
++   const void *pCreateInfo,
++   struct pvr_device *const device)
+ {
+    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
+ 
+    data->common.robust_ubo_access =
+-      device->vk.enabled_features.robustBufferAccess;
++      robustness_state->uniform_buffers !=
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+ 
+    data->common.robust_ssbo_access =
+-      device->vk.enabled_features.robustBufferAccess;
++      robustness_state->storage_buffers !=
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+ 
+    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+ 
+@@ -2596,10 +2611,13 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+       if (stage_index == ~0)
+          continue;
+ 
++      const struct VkPipelineShaderStageCreateInfo *stage_info =
++         &pCreateInfo->pStages[stage_index];
++
+       result =
+          vk_pipeline_shader_stage_to_nir(&device->vk,
+                                          gfx_pipeline->base.pipeline_flags,
+-                                         &pCreateInfo->pStages[stage_index],
++                                         stage_info,
+                                          pco_spirv_options(),
+                                          pco_nir_options(),
+                                          shader_mem_ctx,
+@@ -2607,8 +2625,14 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+       if (result != VK_SUCCESS)
+          goto err_free_build_context;
+ 
++      vk_pipeline_robustness_state_fill(&device->vk.robustness_state,
++                                        &gfx_pipeline->robustness_state[stage],
++                                        pCreateInfo->pNext,
++                                        stage_info->pNext);
++
+       pvr_early_init_shader_data(&shader_data[stage],
+                                  nir_shaders[stage],
++                                 &gfx_pipeline->robustness_state[stage],
+                                  pCreateInfo,
+                                  device);
+       pco_preprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
+@@ -2795,7 +2819,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+       &gfx_pipeline->vs_data,
+       vtx_dma_descriptions,
+       vtx_dma_count,
+-      device->vk.enabled_features.robustBufferAccess,
++      gfx_pipeline->robustness_state[MESA_SHADER_VERTEX].vertex_inputs !=
++         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED,
+       &vertex_state->pds_attrib_programs);
+    if (result != VK_SUCCESS)
+       goto err_free_fragment_bo;
+diff --git a/src/imagination/vulkan/pvr_pipeline.h b/src/imagination/vulkan/pvr_pipeline.h
+index 091b9366d6e5..ba3590127da4 100644
+--- a/src/imagination/vulkan/pvr_pipeline.h
++++ b/src/imagination/vulkan/pvr_pipeline.h
+@@ -16,6 +16,7 @@
+ 
+ #include "vk_object.h"
+ #include "vk_graphics_state.h"
++#include "vk_pipeline.h"
+ 
+ #include "pvr_common.h"
+ #include "pvr_csb.h"
+@@ -126,6 +127,8 @@ struct pvr_pipeline {
+ struct pvr_compute_pipeline {
+    struct pvr_pipeline base;
+ 
++   struct vk_pipeline_robustness_state robustness_state;
++
+    pco_data cs_data;
+ 
+    struct pvr_compute_shader_state shader_state;
+@@ -143,6 +146,7 @@ struct pvr_graphics_pipeline {
+ 
+    /* Derived and other state */
+    size_t stage_indices[MESA_SHADER_STAGES];
++   struct vk_pipeline_robustness_state robustness_state[MESA_SHADER_STAGES];
+ 
+    pco_data vs_data;
+    pco_data fs_data;
+-- 
+GitLab
+

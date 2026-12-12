@@ -1,0 +1,274 @@
+From 31bf470b1dffa8f24432b20b343a9136830a65de Mon Sep 17 00:00:00 2001
+From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Date: Sat, 12 Dec 2026 03:21:14 +0800
+Subject: [PATCH] pvr, pdsc: add draw_indexed_robust_indirect program interface
+ and wiring
+
+Signed-off-by: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+---
+ src/imagination/pdsc/pdsc_precomp.c           |   1 +
+ .../pdsc/programs/pdsc_draw_indirect.c        | 147 +++++++++++++++++-
+ .../pdsc/programs/pdsc_draw_indirect.h        |   2 +
+ src/imagination/vulkan/pvr_arch_device.c      |   8 +
+ src/imagination/vulkan/pvr_device.h           |   3 +
+ 5 files changed, 160 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/pdsc/pdsc_precomp.c b/src/imagination/pdsc/pdsc_precomp.c
+index fbeb16e9f2b4..cc7cd7d30a0c 100644
+--- a/src/imagination/pdsc/pdsc_precomp.c
++++ b/src/imagination/pdsc/pdsc_precomp.c
+@@ -64,6 +64,7 @@ static const struct pdsc_precomp_info pdsc_precomp_infos[] = {
+    PRECOMP(descriptor, 0),
+    PRECOMP_ALIGNS(draw_indirect, 0),
+    PRECOMP_ALIGNS(draw_indexed_indirect, 0),
++   PRECOMP_ALIGNS(draw_indexed_robust_indirect, 0),
+    PRECOMP(fence, 0),
+    PRECOMP(fence_terminate, 0),
+    PRECOMP(kick_usc, 0),
+diff --git a/src/imagination/pdsc/programs/pdsc_draw_indirect.c b/src/imagination/pdsc/programs/pdsc_draw_indirect.c
+index 6d4e7ec108da..e54a8c084c51 100644
+--- a/src/imagination/pdsc/programs/pdsc_draw_indirect.c
++++ b/src/imagination/pdsc/programs/pdsc_draw_indirect.c
+@@ -52,6 +52,8 @@ enum pvr_draw_indexed_indirect_patch_id {
+    PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_BUFFER_LOAD,
+    PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_VDM_STORE,
+    PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_FLUSH_LOAD,
++
++   PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_INDEX_BUFFER_SIZE,
+ };
+ 
+ enum pvr_draw_indexed_indirect_ref_id {
+@@ -78,7 +80,7 @@ enum pvr_draw_indexed_indirect_ref_id {
+  * word 2: first vertex
+  * word 3: first instance
+  *
+- * The draw elements program handles the indexed variant:
++ * The draw elements program (robust or not) handles the indexed variant:
+  * word 0: index count
+  * word 1: instance count
+  * word 2: first index
+@@ -320,6 +322,141 @@ static pdsc_program *pdsc_draw_indexed_indirect_gen(void *mem_ctx,
+    return p;
+ }
+ 
++static pdsc_program *
++pdsc_draw_indexed_robust_indirect_gen(void *mem_ctx,
++                                      enum pdsc_feature features,
++                                      uint8_t align)
++{
++   pdsc_program *p =
++      pdsc_program_create(mem_ctx, features, "draw_indexed_robust_indirect");
++
++   /* TODO: do not handle view count like this. Surely it's better to do more
++    * draws than increase the index count
++    */
++   ALLOC_CONST32(p, num_views, PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_NUM_VIEWS);
++   ALLOC_CONST32(p,
++                 draw_id_mask,
++                 PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_DRAW_ID_STORE_MASK);
++   ALLOC_CONST64(p,
++                 index_buffer,
++                 PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_INDEX_BUFFER);
++   ALLOC_CONST32(p, index_stride, PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_STRIDE);
++   ALLOC_CONST32(p, header, PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_HEADER);
++   ALLOC_CONST64(p,
++                 index_buffer_size,
++		 PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_INDEX_BUFFER_SIZE);
++   ALLOC_TEMP64(p, zero);
++   ALLOC_TEMP32(p, one);
++   pdsc_limm(p, one, pdsc_ref_imm(1));
++   pdsc_zero64(p, zero);
++
++   DECL_PTEMP32(p, first_vertex_ptemp, PVR_VDM_PTEMP_BASE_VERTEX);
++   DECL_PTEMP32(p, first_instance_ptemp, PVR_VDM_PTEMP_BASE_INSTANCE);
++   DECL_PTEMP32(p, draw_id, PVR_VDM_PTEMP_DRAW_INDEX);
++
++   ALLOC_TEMP64(p, temp64);
++   ALLOC_TEMP64(p, total_index_count);
++
++   ALLOC_TEMP64_ARRAY(p, draw_indirect_command, 4);
++   pdsc_ref refs[] = {
++      pdsc_ref_lo32(pdsc_ref_elem64(draw_indirect_command, 0)),
++      pdsc_ref_hi32(pdsc_ref_elem64(draw_indirect_command, 0)),
++      pdsc_ref_lo32(pdsc_ref_elem64(draw_indirect_command, 1)),
++      pdsc_ref_hi32(pdsc_ref_elem64(draw_indirect_command, 1)),
++      pdsc_ref_lo32(pdsc_ref_elem64(draw_indirect_command, 2)),
++      pdsc_ref_hi32(pdsc_ref_elem64(draw_indirect_command, 2)),
++      pdsc_ref_lo32(pdsc_ref_elem64(draw_indirect_command, 3)),
++      pdsc_ref_hi32(pdsc_ref_elem64(draw_indirect_command, 3)),
++   };
++
++   pdsc_ld(p,
++           draw_indirect_command,
++           PVR_DRAW_INDEXED_INDIRECT_REF_ID_BUFFER_LOAD,
++           PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_BUFFER_LOAD,
++           false);
++   pdsc_wdf(p);
++
++   pdsc_ref index_count = refs[0 + align];
++   pdsc_ref instance_count = refs[1 + align];
++   pdsc_ref first_index = refs[2 + align];
++   pdsc_ref vertex_offset = refs[3 + align];
++   pdsc_ref first_instance = refs[4 + align];
++
++   /* These are read by the vertex input PDS programs */
++   pdsc_mov32(p, first_vertex_ptemp, vertex_offset);
++   pdsc_mov32(p, first_instance_ptemp, first_instance);
++
++   pdsc_add32(p, draw_id, draw_id, one);
++   /* First of a batch needs to reset the draw id */
++   pdsc_mov32(p, pdsc_ref_lo32(temp64), draw_id_mask);
++   pdsc_and32(p, pdsc_ref_lo32(temp64), pdsc_ref_lo32(temp64), draw_id);
++   pdsc_mov32(p, draw_id, pdsc_ref_lo32(temp64));
++
++   /* header is what dictates policy not us so why are we implementing the
++    * mechanism behind that policy?
++    */
++
++   /* for the indexed indirect command we need to write the following:
++    * word 0: the header. this is needed since it contains the index buffer
++    * high bits which change (to what?)
++    */
++   ALLOC_TEMP32_ARRAY(p, vdm, 5);
++   pdsc_ref vdm_header = pdsc_ref_elem32(vdm, 0);
++   pdsc_ref vdm_index_buf_lo = pdsc_ref_elem32(vdm, 1);
++   pdsc_ref vdm_index_count = pdsc_ref_elem32(vdm, 2);
++   pdsc_ref vdm_instance_count = pdsc_ref_elem32(vdm, 3);
++   pdsc_ref vdm_index_offset = pdsc_ref_elem32(vdm, 4);
++
++   /* Use 0 as first_index if it's out of bounds */
++   pdsc_mad(p, temp64, index_stride, first_index, zero);
++   pdsc_setc(p, PDSC_PRED_P0);
++   pdsc_cmp(p, temp64, index_buffer_size, PDSC_COP_LT);
++   pdsc_limm(p, pdsc_ref_lo32(temp64), pdsc_ref_imm(0));
++   pdsc_mov32(p, pdsc_ref_lo32(temp64), first_index, .cc = true);
++   pdsc_mad(p, temp64, index_stride, pdsc_ref_lo32(temp64), index_buffer);
++
++   pdsc_mov32(p, vdm_header, header);
++   pdsc_or32(p, vdm_header, vdm_header, pdsc_ref_hi32(temp64));
++   pdsc_mov32(p, vdm_index_buf_lo, pdsc_ref_lo32(temp64));
++
++   pdsc_add64(p, temp64, temp64, index_buffer, .sna = true);
++   pdsc_mad(p, total_index_count, index_count, instance_count, zero);
++   pdsc_mad(p, temp64, index_stride, pdsc_ref_lo32(total_index_count), temp64);
++   pdsc_setc(p, PDSC_PRED_P0);
++   pdsc_cmp(p, temp64, index_buffer_size, PDSC_COP_LT);
++   /* If oversize, only leave one index */
++   pdsc_mov32(p, instance_count, one, .cc = true);
++   pdsc_mov32(p, index_count, one, .cc = true);
++
++   pdsc_mov32(p, vdm_index_count, index_count);
++
++   pdsc_mad(p, temp64, instance_count, num_views, zero);
++   pdsc_add32(p, vdm_instance_count, pdsc_ref_lo32(temp64), one, .sna = true);
++
++   pdsc_setc(p, PDSC_PRED_P0);
++   pdsc_cmp(p, temp64, zero, PDSC_COP_EQ);
++   pdsc_limm(p, vdm_index_buf_lo, pdsc_ref_imm(0), .cc = true);
++   pdsc_limm(p, vdm_index_count, pdsc_ref_imm(0), .cc = true);
++
++   pdsc_mov32(p, vdm_index_offset, vertex_offset);
++
++   pdsc_st(p,
++           vdm,
++           PVR_DRAW_INDEXED_INDIRECT_REF_ID_VDM_STORE,
++           PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_VDM_STORE,
++           false);
++
++   ALLOC_TEMP64_ARRAY(p, flush, 3);
++   pdsc_ld(p,
++           flush,
++           PVR_DRAW_INDEXED_INDIRECT_REF_ID_FLUSH_LOAD,
++           PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_FLUSH_LOAD,
++           false);
++   pdsc_wdf(p);
++   pdsc_doutv(p, pdsc_ref_lo32(zero), .end = true);
++   return p;
++}
++
+ #define IMPL_ALIGN(name, n)                                          \
+    pdsc_program *pdsc_##name##_##n##_gen(void *mem_ctx,              \
+                                          enum pdsc_feature features) \
+@@ -335,6 +472,7 @@ static pdsc_program *pdsc_draw_indexed_indirect_gen(void *mem_ctx,
+ 
+ IMPL_ALIGNS(draw_indirect)
+ IMPL_ALIGNS(draw_indexed_indirect)
++IMPL_ALIGNS(draw_indexed_robust_indirect)
+ 
+ void pdsc_patch_draw_indirect(pdsc_program *p,
+                               struct pdsc_draw_indirect_arguments *args,
+@@ -407,6 +545,13 @@ void pdsc_patch_draw_indirect(pdsc_program *p,
+          .patch_id = PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_FLUSH_LOAD,
+          .value = pdsc_ld64_src0_pack(p, &vdm_ld_src0),
+       };
++
++      if (args->index_buffer_size) {
++         patches[patch++] = (pdsc_patch){
++            .patch_id = PVR_DRAW_INDEXED_INDIRECT_PATCH_ID_INDEX_BUFFER_SIZE,
++	    .value = args->index_buffer_size,
++	 };
++      }
+    } else {
+       /* Can we avoid writing the vdm header? */
+       patches[patch++] = (pdsc_patch){
+diff --git a/src/imagination/pdsc/programs/pdsc_draw_indirect.h b/src/imagination/pdsc/programs/pdsc_draw_indirect.h
+index f83ab3f45a19..053e2beb6b7e 100644
+--- a/src/imagination/pdsc/programs/pdsc_draw_indirect.h
++++ b/src/imagination/pdsc/programs/pdsc_draw_indirect.h
+@@ -24,11 +24,13 @@ enum pdsc_feature;
+ 
+ DECL_ALIGNS(draw_indirect)
+ DECL_ALIGNS(draw_indexed_indirect)
++DECL_ALIGNS(draw_indexed_robust_indirect)
+ 
+ struct pdsc_draw_indirect_arguments {
+    uint32_t draw_index;
+ 
+    uint64_t index_buffer_addr;
++   uint64_t index_buffer_size;
+    uint32_t index_buffer_stride;
+ 
+    uint64_t indirect_buffer_addr;
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index ce27d59490d3..abfa76aac008 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -530,6 +530,10 @@ pvr_device_finish_pdsc_precomp_programs(struct pvr_device *device)
+       device->pdsc_precomp_programs.p[i] = NULL;                              \
+    } while (0)
+ 
++   finish_align(draw_indexed_robust_indirect, 3);
++   finish_align(draw_indexed_robust_indirect, 2);
++   finish_align(draw_indexed_robust_indirect, 1);
++   finish_align(draw_indexed_robust_indirect, 0);
+    finish_align(draw_indexed_indirect, 3);
+    finish_align(draw_indexed_indirect, 2);
+    finish_align(draw_indexed_indirect, 1);
+@@ -667,6 +671,10 @@ static VkResult pvr_device_init_pdsc_precomp_programs(struct pvr_device *device)
+    upload_align(draw_indexed_indirect, 1);
+    upload_align(draw_indexed_indirect, 2);
+    upload_align(draw_indexed_indirect, 3);
++   upload_align(draw_indexed_robust_indirect, 0);
++   upload_align(draw_indexed_robust_indirect, 1);
++   upload_align(draw_indexed_robust_indirect, 2);
++   upload_align(draw_indexed_robust_indirect, 3);
+ 
+ #undef upload_align
+ #undef upload
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 36c6bad12e9d..153dfea9356b 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -156,6 +156,9 @@ struct pvr_device {
+       pdsc_program *draw_indexed_indirect[4];
+       struct pvr_pds_upload draw_indexed_indirect_code[4];
+ 
++      pdsc_program *draw_indexed_robust_indirect[4];
++      struct pvr_pds_upload draw_indexed_robust_indirect_code[4];
++
+       pdsc_program *fence;
+       struct pvr_pds_upload fence_code;
+ 
+-- 
+GitLab
+
