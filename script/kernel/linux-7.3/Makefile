@@ -140,6 +140,7 @@ PATCHFILES += 1439-media-amlogic-amvdec-add-S4-support.patch
 PATCHFILES += 1440-media-amlogic-amvdec-add-VC-1-decoding.patch
 PATCHFILES += 1441-media-amlogic-amvdec-add-AV1-decoding-on-S4.patch
 PATCHFILES += 1442-media-amlogic-amvdec-add-VC-1-decoding-on-S4.patch
+PATCHFILES += 1443-media-amlogic-amvdec-add-VC-1-Simple-and-Main-profiles.patch
 endif
 # open tee support
 PATCHFILES += 1450-tee-optee-use-the-reserved-shared-memory-pool-on-Aml.patch
