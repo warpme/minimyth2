@@ -141,6 +141,11 @@ PATCHFILES += 1440-media-amlogic-amvdec-add-VC-1-decoding.patch
 PATCHFILES += 1441-media-amlogic-amvdec-add-AV1-decoding-on-S4.patch
 PATCHFILES += 1442-media-amlogic-amvdec-add-VC-1-decoding-on-S4.patch
 PATCHFILES += 1443-media-amlogic-amvdec-add-VC-1-Simple-and-Main-profiles.patch
+PATCHFILES += 1444-media-amlogic-amvdec-s4-cached-input-copy.patch
+PATCHFILES += 1445-media-amlogic-amvdec-s4-hevc-vmalloc-output.patch
+PATCHFILES += 1446-media-amlogic-amvdec-default-hevc-am21c.patch
+PATCHFILES += 1447-media-amlogic-amvdec-s4-vp9-vmalloc-output.patch
+PATCHFILES += 1448-media-amlogic-amvdec-h264-recover-from-damaged-pictures.patch
 endif
 # open tee support
 PATCHFILES += 1450-tee-optee-use-the-reserved-shared-memory-pool-on-Aml.patch

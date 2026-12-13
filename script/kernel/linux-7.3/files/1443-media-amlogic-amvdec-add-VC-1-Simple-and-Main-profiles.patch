@@ -23,7 +23,13 @@ bytes, so that they cannot form a start code.
 Synthesize STRUCT_C (SMPTE 421M Annex J) from the sequence and entry-point
 controls, write the chunks in front of the picture data, and start the
 microcode in the mode of the profile of the stream, restarting it when the
-profile changes. The pictures are completed as in the Advanced profile.
+profile changes.
+
+In WMV3 mode the microcode does not stop with PARAM_CHECK at the 0x1D
+start code which closes an Advanced profile picture: it reads through it
+and waits for the next chunk. It does stop at a frame chunk, so close every
+picture with an empty frame chunk (length 0). The picture is then complete
+at that PARAM_CHECK, as in the Advanced profile.
 The Complex profile and interlaced Simple/Main pictures are refused.
 
 The VC-1 format of the S4 family (SC2, T7, S6, S7) now advertises the
@@ -32,8 +38,8 @@ Simple and Main profiles.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../platform/amlogic/amvdec/amvdec_platform.c |   4 +-
- .../platform/amlogic/amvdec/codec_vc1_tee.c   | 159 ++++++++++++++++--
- 2 files changed, 148 insertions(+), 15 deletions(-)
+ .../platform/amlogic/amvdec/codec_vc1_tee.c   | 169 ++++++++++++++++--
+ 2 files changed, 156 insertions(+), 17 deletions(-)
 
 diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
 index 0fd63429a..025516ff4 100644
@@ -51,10 +57,10 @@ index 0fd63429a..025516ff4 100644
  		.min_buffers = 4,
  		.max_buffers = 24,
 diff --git a/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c b/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
-index f4eaff133..7f410ebb4 100644
+index f4eaff133..a68f651ba 100644
 --- a/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
 +++ b/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
-@@ -20,10 +20,18 @@
+@@ -20,10 +20,20 @@
   * therefore marks the end of its decoding.
   *
   * The protocol follows the Amlogic vvc1 driver with NEW_DRV_VER 3.
@@ -65,8 +71,10 @@ index f4eaff133..7f410ebb4 100644
 + * framing of the Amlogic player: a sequence header chunk carrying the
 + * picture size and STRUCT_C, and in front of every picture a chunk with
 + * the size of the picture data. The fields of these chunks are separated
-+ * by 0x88 marker bytes so that they cannot form a start code. The Complex
-+ * profile is not supported.
++ * by 0x88 marker bytes so that they cannot form a start code. In this mode
++ * the microcode reads through other start codes and stops with PARAM_CHECK
++ * only at a chunk, so a picture is closed by an empty frame chunk. The
++ * Complex profile is not supported.
   */
  
  #include <linux/delay.h>
@@ -74,7 +82,7 @@ index f4eaff133..7f410ebb4 100644
  #include <linux/workqueue.h>
  #include <media/v4l2-mem2mem.h>
  #include <media/videobuf2-dma-contig.h>
-@@ -67,6 +75,7 @@
+@@ -67,6 +77,7 @@
  /* Written to VC1_BUFFEROUT before the start: host protocol version */
  #define VC1_TEE_DRV_VER		3
  /* VC1_FORMAT */
@@ -82,7 +90,7 @@ index f4eaff133..7f410ebb4 100644
  #define VC1_TEE_FORMAT_WVC1	1
  
  #define VC1_TEE_SLOTS		4
-@@ -90,6 +99,13 @@
+@@ -90,6 +101,13 @@
  #define VC1_SC_FRAME		0x0d
  #define VC1_SC_FIELD		0x0c
  #define VC1_SC_FRAME_USER	0x1d
@@ -96,7 +104,7 @@ index f4eaff133..7f410ebb4 100644
  
  /*
   * The microcode stops with PARAM_CHECK at the start code which follows a
-@@ -112,6 +128,8 @@ struct codec_vc1_tee {
+@@ -112,6 +130,8 @@ struct codec_vc1_tee {
  
  	bool running;
  	bool reload;
@@ -105,7 +113,7 @@ index f4eaff133..7f410ebb4 100644
  	bool headers_valid;
  	struct v4l2_ctrl_vc1_sequence seq;
  	struct v4l2_ctrl_vc1_entrypoint_header ep;
-@@ -263,6 +281,92 @@ static void vc1_tee_entrypoint(struct vc1_tee_bits *b,
+@@ -263,6 +283,92 @@ static void vc1_tee_entrypoint(struct vc1_tee_bits *b,
  	vc1_tee_flush(b);
  }
  
@@ -198,7 +206,7 @@ index f4eaff133..7f410ebb4 100644
  static void codec_vc1_tee_timeout(struct work_struct *work);
  static void codec_vc1_tee_field_done(struct work_struct *work);
  
-@@ -394,7 +498,8 @@ static int codec_vc1_tee_run(struct codec_vc1_tee *m)
+@@ -394,7 +500,8 @@ static int codec_vc1_tee_run(struct codec_vc1_tee *m)
  
  	codec_vc1_tee_ring_init(m);
  
@@ -208,7 +216,7 @@ index f4eaff133..7f410ebb4 100644
  	meson_amvdec_write_dos(core, MEM_OFFSET_REG,
  			       (u32)m->ws_paddr - VC1_TEE_WORKSPACE_BASE);
  	meson_amvdec_write_dos(core, PSCALE_CTRL, 0);
-@@ -429,8 +534,8 @@ static int codec_vc1_tee_run(struct codec_vc1_tee *m)
+@@ -429,8 +536,8 @@ static int codec_vc1_tee_run(struct codec_vc1_tee *m)
  	meson_amvdec_read_dos(core, DOS_SW_RESET0);
  	meson_amvdec_write_dos(core, MPSR, 1);
  	m->running = true;
@@ -219,7 +227,7 @@ index f4eaff133..7f410ebb4 100644
  	return 0;
  }
  
-@@ -631,7 +736,8 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+@@ -631,7 +738,8 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
  	const u8 *data = vb2_plane_vaddr(vb, 0);
  	u8 headers[VC1_TEE_HEADERS_MAX];
  	struct vc1_tee_bits b = { .buf = headers, .max = sizeof(headers) };
@@ -229,7 +237,7 @@ index f4eaff133..7f410ebb4 100644
  	struct v4l2_ctrl *ctrl;
  	u32 spec, need;
  	u8 prefix;
-@@ -649,13 +755,22 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+@@ -649,13 +757,22 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
  			      V4L2_CID_STATELESS_VC1_PICTURE_LAYER);
  	pic = ctrl->p_cur.p_vc1_picture_layer;
  
@@ -253,7 +261,7 @@ index f4eaff133..7f410ebb4 100644
  		ret = codec_vc1_tee_run(m);
  		if (ret) {
  			dev_err(core->dev, "vc1 tee: firmware start failed: %d\n", ret);
-@@ -669,15 +784,28 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+@@ -669,15 +786,28 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
  
  	new_headers = !m->headers_valid || memcmp(&m->seq, seq, sizeof(*seq)) ||
  		      memcmp(&m->ep, ep, sizeof(*ep));
@@ -284,12 +292,12 @@ index f4eaff133..7f410ebb4 100644
 -	prefix = codec_vc1_tee_prefix(data, bytes, pic);
  
 -	need = b.len + (prefix ? 4 : 0) + bytes + 4 + VC1_TEE_PADDING;
-+	need = b.len + (wmv3 ? sizeof(chunk) : 0) + (prefix ? 4 : 0) + bytes +
-+	       4 + VC1_TEE_PADDING;
++	need = b.len + (wmv3 ? 2 * sizeof(chunk) : 0) + (prefix ? 4 : 0) +
++	       bytes + 4 + VC1_TEE_PADDING;
  	if (codec_vc1_tee_ring_free(m) < need) {
  		dev_dbg(core->dev, "vc1 tee: stream ring full\n");
  		return -EAGAIN;
-@@ -725,8 +853,11 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+@@ -725,16 +855,23 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
  		m->seq = *seq;
  		m->ep = *ep;
  		m->headers_valid = true;
@@ -302,6 +310,20 @@ index f4eaff133..7f410ebb4 100644
  	if (prefix) {
  		const u8 sc[4] = { 0, 0, 1, prefix };
  
+ 		codec_vc1_tee_ring_write(m, sc, sizeof(sc));
+ 	}
+ 	codec_vc1_tee_ring_write(m, data, bytes);
+-	/* The second field follows the first one directly */
+-	if (vc1_tee_end_sc && !m->first_field) {
++	if (wmv3) {
++		/* An empty frame chunk closes the picture */
++		vc1_wmv3_chunk(chunk, VC1_WMV3_FRAME, 0);
++		codec_vc1_tee_ring_write(m, chunk, sizeof(chunk));
++	} else if (vc1_tee_end_sc && !m->first_field) {
++		/* The second field follows the first one directly */
+ 		const u8 sc[4] = { 0, 0, 1, vc1_tee_end_sc };
+ 
+ 		codec_vc1_tee_ring_write(m, sc, sizeof(sc));
 -- 
 2.43.0
 
