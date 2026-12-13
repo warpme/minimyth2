@@ -5,11 +5,11 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 
 
---- mythtv-3c115a232c586233e81ae7838bdc8b7943c969d9/mythtv/external/FFmpeg/libavutil/hwcontext_v4l2request.c
-+++ mythtv-3c115a232c586233e81ae7838bdc8b7943c969d9/mythtv/external/FFmpeg/libavutil/hwcontext_v4l2request.c
-@@ -34,6 +34,16 @@
- #include "hwcontext_v4l2request_internal.h"
- #include "mem.h"
+--- my-mythtv/mythtv/external/FFmpeg/libavutil/hwcontext_v4l2request.c
++++ my-mythtv/mythtv/external/FFmpeg/libavutil/hwcontext_v4l2request.c
+@@ -118,6 +118,16 @@
+ #define DRM_FORMAT_NV15         fourcc_code('N', 'V', '1', '5')
+ #endif
  
 +/*
 + * Amlogic vdec zero-copy capture format: a single plane carrying the
@@ -21,13 +21,14 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 +#define V4L2_PIX_FMT_MESON_AM21C v4l2_fourcc('A', 'M', '2', '1')
 +#endif
 +
- typedef struct V4L2RequestVideoDecoder {
-     dev_t media_dev;
-     dev_t video_dev;
-@@ -108,6 +118,25 @@
+ #ifndef DRM_FORMAT_NV20
+ #define DRM_FORMAT_NV20         fourcc_code('N', 'V', '2', '0')
+ #endif
+@@ -194,6 +204,27 @@
          .bit_depth = 10,
      },
  #endif
++#if defined(DRM_FORMAT_MOD_AMLOGIC_FBC)
 +    /*
 +     * Amlogic FBC uses one fourcc for both depths, so it needs an entry per
 +     * bit depth - the DRM format and the modifier options differ.
@@ -47,10 +48,11 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 +        .format_modifier = DRM_FORMAT_MOD_AMLOGIC_FBC(AMLOGIC_FBC_LAYOUT_SCATTER, 0),
 +        .bit_depth = 10,
 +    },
++#endif
  #if defined(V4L2_PIX_FMT_NV12_COL128) && defined(V4L2_PIX_FMT_NV12_10_COL128)
-     { V4L2_PIX_FMT_NV12_COL128, AV_PIX_FMT_YUV420P, DRM_FORMAT_NV12, DRM_FORMAT_MOD_BROADCOM_SAND128, 8 },
- #if defined(DRM_FORMAT_P030)
-@@ -116,26 +145,46 @@
+     {
+         .pixelformat = V4L2_PIX_FMT_NV12_COL128,
+@@ -214,26 +245,46 @@
  #endif
  };
  
@@ -107,36 +109,26 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
      for (int i = 0; i < desc->nb_objects; i++) {
          desc->objects[i].format_modifier = format_modifier;
          desc->objects[i].size = V4L2_TYPE_IS_MULTIPLANAR(format->type) ?
-@@ -152,8 +201,9 @@
-                              format->fmt.pix_mp.plane_fmt[0].bytesperline :
-                              format->fmt.pix.bytesperline;
- 
--    // AFBC formats only use 1 plane, remaining use 2 planes
--    if ((desc->objects[0].format_modifier >> 56) != DRM_FORMAT_MOD_VENDOR_ARM) {
-+    // AFBC and Amlogic FBC formats only use 1 plane, remaining use 2 planes
-+    if ((desc->objects[0].format_modifier >> 56) != DRM_FORMAT_MOD_VENDOR_ARM &&
-+        (desc->objects[0].format_modifier >> 56) != DRM_FORMAT_MOD_VENDOR_AMLOGIC) {
-         layer->nb_planes = 2;
-         layer->planes[1].object_index = 0;
-         layer->planes[1].offset = layer->planes[0].pitch *
-@@ -201,6 +251,16 @@
+@@ -299,6 +350,18 @@
      }
  #endif
  
 +    /*
-+     * The Amlogic FBC header plane carries the body page layout itself, so it
-+     * has no meaningful pitch - and it must be 0: the DRM core sizes a cpp==0
-+     * fb as (height-1)*pitch and rejects a nonzero pitch against the
-+     * header-sized GEM object. The meson overlay derives all geometry from
-+     * the fb width and height.
++     * Amlogic FBC is a single plane: the header plane carries the body page
++     * layout itself, so it has no meaningful pitch - and it must be 0: the
++     * DRM core sizes a cpp==0 fb as (height-1)*pitch and rejects a nonzero
++     * pitch against the header-sized GEM object. The meson overlay derives
++     * all geometry from the fb width and height.
 +     */
-+    if (pixelformat == V4L2_PIX_FMT_MESON_AM21C)
++    if (pixelformat == V4L2_PIX_FMT_MESON_AM21C) {
++        layer->nb_planes = 1;
 +        layer->planes[0].pitch = 0;
++    }
 +
      return 0;
  }
  
-@@ -871,7 +931,7 @@
+@@ -975,7 +1038,7 @@
      }
  
      // Set AVDRMFrameDescriptor based on CAPTURE buffer format
@@ -145,7 +137,7 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
          goto fail;
  
      return ref;
-@@ -886,7 +946,7 @@
+@@ -990,7 +1053,7 @@
      V4L2RequestFramesContext *hwctx = hwfc->hwctx;
      AVV4L2RequestFramesContextInternal *fctxi;
      uint32_t pixelformat;
@@ -154,7 +146,7 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
  
      // Set initial default values
      fctxi = &hwctx->internal;
-@@ -914,13 +974,11 @@
+@@ -1018,13 +1081,11 @@
          pixelformat = fctxi->capture.format.fmt.pix.pixelformat;
      }
  
