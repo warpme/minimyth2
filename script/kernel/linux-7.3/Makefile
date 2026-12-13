@@ -146,6 +146,8 @@ PATCHFILES += 1445-media-amlogic-amvdec-s4-hevc-vmalloc-output.patch
 PATCHFILES += 1446-media-amlogic-amvdec-default-hevc-am21c.patch
 PATCHFILES += 1447-media-amlogic-amvdec-s4-vp9-vmalloc-output.patch
 PATCHFILES += 1448-media-amlogic-amvdec-h264-recover-from-damaged-pictures.patch
+PATCHFILES += 1449-media-amlogic-amvdec-s4-av1-vmalloc-output.patch
+PATCHFILES += 1450-media-amlogic-amvdec-h264-keep-the-reference-list-on-a-missing-reference.patch
 endif
 # open tee support
 PATCHFILES += 1450-tee-optee-use-the-reserved-shared-memory-pool-on-Aml.patch

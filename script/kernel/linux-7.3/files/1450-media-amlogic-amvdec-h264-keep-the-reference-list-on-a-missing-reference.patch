@@ -1,0 +1,70 @@
+Patch from MiniMyth2 project
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+From: domeneponuda-beep
+Subject: [PATCH 6/7] media: amlogic: amvdec: h264: keep the initial reference list when a modification names a missing picture
+
+After a seek (or in a damaged stream) a ref_pic_list_modification may name
+a picture that is not in the DPB. h264_refs_modify() then fails and the
+driver aborts the whole decoding session, so playback stops on the first
+seek into such a stream (Kodi freezes).
+
+h264_refs_modify() leaves the list unchanged on error, so keep the initial
+list, warn (ratelimited) and decode on, as libavcodec does (concealment).
+The pictures up to the next IDR may show artefacts, but the session lives.
+
+Tested on S905Y4 (7.3.8, f8f2f99): an IPTV 1080p50 capture, ffmpeg -ss at 6
+points, 100 frames each: before 3 frames, then "invalid reference-list
+modification" + session aborted at every point; after 100/100 at every
+point. Other H.264 samples (TS1globo, PAFF, a 100 min mkv) unchanged; 93
+samples of all codecs from start: identical framecrc.
+
+
+Patch comes from nice findings & great work of domeneponuda-beep done
+in MiniAarch ticket #152.
+Many thx for domeneponuda-beep for this work!
+
+---
+--- a/drivers/media/platform/amlogic/amvdec/codec_h264.c
++++ b/drivers/media/platform/amlogic/amvdec/codec_h264.c
+@@ -650,22 +650,27 @@
+ 		const struct h264_slice_refs *sr = &h264->multi_slice_refs;
+ 		u32 max_pic_num = 1u << (h264->multi_sps.log2_max_frame_num_minus4 + 4);
+ 
+-		int ret = 0;
++		int ret0 = 0, ret1 = 0;
+ 
++		/*
++		 * After a seek (or a broken stream) a modification may name a
++		 * picture that is not in the DPB. The helper leaves the list
++		 * unchanged on error, so keep the initial list and decode on
++		 * (concealment, as libavcodec does) instead of aborting the
++		 * whole session.
++		 */
+ 		if (sr->n_mod[0])
+-			ret = h264_refs_modify(l0, &n0, refs, n, sr, 0,
+-					       max_pic_num);
+-		if (!ret && sr->n_mod[1])
+-			ret = h264_refs_modify(l1, &n1, refs, n, sr, 1,
+-					       max_pic_num);
+-		if (ret) {
+-			dev_err_ratelimited(core->dev_dec,
+-					    "h264 multi: invalid reference-list modification frame_num=%u active=%u/%u mods=%u/%u\n",
++			ret0 = h264_refs_modify(l0, &n0, refs, n, sr, 0,
++						max_pic_num);
++		if (sr->n_mod[1])
++			ret1 = h264_refs_modify(l1, &n1, refs, n, sr, 1,
++						max_pic_num);
++		if (ret0 || ret1)
++			dev_warn_ratelimited(core->dev_dec,
++					     "h264 multi: reference-list modification ignored (missing ref) frame_num=%u active=%u/%u mods=%u/%u err=%d/%d\n",
+ 				sr->frame_num, sr->num_ref_idx_active[0],
+ 				sr->num_ref_idx_active[1], sr->n_mod[0],
+-				sr->n_mod[1]);
+-			return ret;
+-		}
++				sr->n_mod[1], ret0, ret1);
+ 		if (sr->num_ref_idx_active[0] && n0 > sr->num_ref_idx_active[0])
+ 			n0 = sr->num_ref_idx_active[0];
+ 		if (is_b && sr->num_ref_idx_active[1] &&

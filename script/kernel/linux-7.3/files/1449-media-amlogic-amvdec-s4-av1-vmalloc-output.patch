@@ -1,0 +1,57 @@
+Patch from MiniMyth2 project
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+From: domeneponuda-beep
+Subject: [PATCH 7/7] media: amlogic: amvdec: s4: vmalloc OUTPUT buffers for AV1
+
+As 1445/1447 do for HEVC and VP9: S4 has no hardware ESPARSER, so the AV1 OUTPUT
+buffers are only read by the CPU when they are copied into the VIFIFO. Give
+them cached vmalloc memory instead of the non-cacheable dma-contig mapping.
+
+S905Y4 (7.3.8, f8f2f99), ffmpeg v4l2request drm_prime, 600 frames, fps:
+  jf 4K 8-bit           65.4 -> 74.7  (+14 %)
+  jf 4K 10-bit 40M      65.7 -> 75.6  (+15 %)
+  2160p 10-bit (60 fr)  36.0 -> 39.2  (+9 %)
+  aom 1080p (60 fr)     81.5 -> 89.8  (+10 %)
+  jf 1080p 10-bit 10M  214.6 -> 234.4 (+9 %)
+  jf 1080p 8-bit       232.1 -> 240.8 (+4 %)
+Output identical (93 samples of all codecs, framecrc / frame count).
+
+Patch comes from nice findings & great work of domeneponuda-beep done
+in MiniAarch ticket #152.
+Many thx for domeneponuda-beep for this work!
+
+---
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.c
+@@ -793,7 +793,7 @@
+ }
+ 
+ /*
+- * S4 has no hardware ESPARSER: HEVC and VP9 OUTPUT buffers are only read
++ * S4 has no hardware ESPARSER: HEVC, VP9 and AV1 OUTPUT buffers are only read
+  * by the CPU (copied into the VIFIFO), so give them cached vmalloc memory.
+  * Formats whose OUTPUT buffer is read by the hardware (MPEG-2, H.264
+  * direct) keep dma-contig. Callers guarantee the queue has no buffers
+@@ -805,7 +805,8 @@
+ 
+ 	if (!amvdec_has_esparser(sess->core) &&
+ 	    (sess->fmt_out->pixfmt == V4L2_PIX_FMT_HEVC_SLICE ||
+-	     sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9_FRAME))
++	     sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9_FRAME ||
++	     sess->fmt_out->pixfmt == V4L2_PIX_FMT_AV1_FRAME))
+ 		q->mem_ops = &vb2_vmalloc_memops;
+ 	else
+ 		q->mem_ops = &vb2_dma_contig_memops;
+--- a/drivers/media/platform/amlogic/amvdec/esparser.c
++++ b/drivers/media/platform/amlogic/amvdec/esparser.c
+@@ -337,7 +337,7 @@
+ 	u32 payload_size = vb2_get_plane_payload(vb, 0);
+ 	u32 original_payload_size = payload_size;
+ 	/* Only a dma-contig OUTPUT buffer has a DMA address; the vmalloc
+-	 * OUTPUT queue (S4 HEVC, VP9) has no cookie. phy is set again below
++	 * OUTPUT queue (S4 HEVC, VP9, AV1) has no cookie. phy is set again below
+ 	 * before the hardware ESPARSER uses it.
+ 	 */
+ 	dma_addr_t phy = vb->vb2_queue->mem_ops == &vb2_dma_contig_memops ?
