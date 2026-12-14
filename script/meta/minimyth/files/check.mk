@@ -130,8 +130,9 @@ mm-all:
 	done
 	@echo "    mm_OPENGL_PROVIDER"
 	@for opengl in $(mm_OPENGL_PROVIDER) ; do \
-		if [ ! "$${opengl}" = "mesa"     ] && \
-		   [ ! "$${opengl}" = "mesa-git" ] ; then \
+		if [ ! "$${opengl}" = "mesa"         ] && \
+		   [ ! "$${opengl}" = "mesa-powervr" ] && \
+		   [ ! "$${opengl}" = "mesa-git"     ] ; then \
 			echo " " ; \
 			echo "error: mm_OPENGL_PROVIDER=\"$${opengl}\" is an invalid value." ; \
 			echo " " ; \
@@ -249,9 +250,8 @@ mm-all:
 		fi ; \
 	done
 	@echo "    mm_KERNEL_VERSION"
-	@if [ ! "$(mm_KERNEL_VERSION)" = "7.2"            ] && \
-	    [ ! "$(mm_KERNEL_VERSION)" = "7.3"            ] && \
-	    [ ! "$(mm_KERNEL_VERSION)" = "6.18"            ] && \
+	@if [ ! "$(mm_KERNEL_VERSION)" = "7.3"            ] && \
+	    [ ! "$(mm_KERNEL_VERSION)" = "7.4"            ] && \
 	    [ ! "$(mm_KERNEL_VERSION)" = "rpi-5.12"       ] ; then \
 		echo " " ; \
 		echo "error: mm_KERNEL_VERSION=\"$(mm_KERNEL_VERSION)\" is an invalid value." ; \
