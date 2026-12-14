@@ -643,7 +643,6 @@ PATCHFILES += 3550-usb-typec-fusb302-move-gpio_int_n-into-function-loca.patch
 PATCHFILES += 3551-usb-typec-fusb302-rework-gpio_int_n_irq-handling.patch
 PATCHFILES += 3552-usb-typec-fusb302-drop-custom-gpio-interrupt-logic.patch
 PATCHFILES += 3553-usb-typec-fusb302-drop-explicit-DRM-DP-HPD-bridge-su.patch
-PATCHFILES += 3554-usb-typec-mux-initialize-orientation-switch-array.patch
 PATCHFILES += 3555-usb-typec-mux-initialize-mux-switch-array.patch
 # misc additions
 PATCHFILES += 3559-media-rkvdec-fix-PM-runtime-teardown-ordering-in-remove.patch
