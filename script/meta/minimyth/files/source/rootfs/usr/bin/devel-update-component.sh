@@ -72,7 +72,7 @@ src_rsync_module="@MM_DEVEL_IP@::devel-updates"
 log_file="/var/log/online-update.log"
 
 # Prefix in path to store updated files on persistent storage
-persist_store_pref="/initrd/rootfs-ro"
+persist_store_pref="/initrd/rootfs-ro/"
 
 # ---- MythTV dir/files ---
 component_1="MythTV in image"
