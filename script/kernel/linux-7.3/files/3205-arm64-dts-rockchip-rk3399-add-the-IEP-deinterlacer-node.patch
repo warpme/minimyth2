@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Mon, 14 Dec 2026 21:12:02 +0100
+Subject: [PATCH] arm64: dts: rockchip: rk3399: add the IEP deinterlacer node
+
+The RK3399 has the same IEP image enhancement processor as RK3228,
+which the rockchip IEP driver supports as "rockchip,rk3228-iep", but
+the SoC dtsi only describes its IOMMU, and leaves it disabled. With
+no IEP node the deinterlacer never probes on RK3399 boards such as
+the ROCK Pi 4SE.
+
+Add the IEP at 0xff670000 with the RK3228 compatible as fallback, its
+AXI/AHB clocks and the IEP power domain. The IEP shares GIC SPI 42
+with its IOMMU, which the driver already handles. Enable the IOMMU
+and put it in the IEP power domain as well.
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+---
+ arch/arm64/boot/dts/rockchip/rk3399-base.dtsi | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3399-base.dtsi b/arch/arm64/boot/dts/rockchip/rk3399-base.dtsi
+index 28fbb48..b946bef 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3399-base.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rk3399-base.dtsi
+@@ -1481,14 +1481,24 @@
+ 		#iommu-cells = <0>;
+ 	};
+ 
++	iep: iep@ff670000 {
++		compatible = "rockchip,rk3399-iep", "rockchip,rk3228-iep";
++		reg = <0x0 0xff670000 0x0 0x800>;
++		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH 0>;
++		clocks = <&cru ACLK_IEP>, <&cru HCLK_IEP>;
++		clock-names = "axi", "ahb";
++		iommus = <&iep_mmu>;
++		power-domains = <&power RK3399_PD_IEP>;
++	};
++
+ 	iep_mmu: iommu@ff670800 {
+ 		compatible = "rockchip,iommu";
+ 		reg = <0x0 0xff670800 0x0 0x40>;
+ 		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH 0>;
+ 		clocks = <&cru ACLK_IEP>, <&cru HCLK_IEP>;
+ 		clock-names = "aclk", "iface";
++		power-domains = <&power RK3399_PD_IEP>;
+ 		#iommu-cells = <0>;
+-		status = "disabled";
+ 	};
+ 
+ 	rga: rga@ff680000 {

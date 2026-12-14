@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Mon, 14 Dec 2026 21:18:50 +0100
+Subject: [PATCH] arm64: dts: rockchip: rk3328: add the IEP deinterlacer node
+
+The RK3328 has the same IEP image enhancement processor as RK3228,
+which the rockchip IEP driver supports as "rockchip,rk3228-iep", but
+the SoC dtsi describes neither the IEP nor its IOMMU, so the
+deinterlacer never probes on RK3328 boards.
+
+Add the IEP at 0xff3a0000 with the RK3228 compatible as fallback and
+its IOMMU at 0xff3a0800. Both share GIC SPI 31, which the driver
+already handles, use the IEP AXI/AHB clocks and sit in the video
+power domain, as in the node from Alex Bee.
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+---
+ arch/arm64/boot/dts/rockchip/rk3328.dtsi | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3328.dtsi b/arch/arm64/boot/dts/rockchip/rk3328.dtsi
+index 1b5f486..28c6d08 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3328.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rk3328.dtsi
+@@ -789,6 +789,26 @@
+ 		status = "disabled";
+ 	};
+ 
++	iep: iep@ff3a0000 {
++		compatible = "rockchip,rk3328-iep", "rockchip,rk3228-iep";
++		reg = <0x0 0xff3a0000 0x0 0x800>;
++		interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&cru ACLK_IEP>, <&cru HCLK_IEP>;
++		clock-names = "axi", "ahb";
++		iommus = <&iep_mmu>;
++		power-domains = <&power RK3328_PD_VIDEO>;
++	};
++
++	iep_mmu: iommu@ff3a0800 {
++		compatible = "rockchip,iommu";
++		reg = <0x0 0xff3a0800 0x0 0x40>;
++		interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&cru ACLK_IEP>, <&cru HCLK_IEP>;
++		clock-names = "aclk", "iface";
++		power-domains = <&power RK3328_PD_VIDEO>;
++		#iommu-cells = <0>;
++	};
++
+ 	hdmi: hdmi@ff3c0000 {
+ 		compatible = "rockchip,rk3328-dw-hdmi";
+ 		reg = <0x0 0xff3c0000 0x0 0x20000>;

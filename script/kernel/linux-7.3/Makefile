@@ -547,6 +547,8 @@ PATCHFILES += 3201-arm64-dtsi-rockchip-rk3399-enable-dwc3simple-for-usb-boot.pat
 PATCHFILES += 3202-arm64-dtsi-rockchip-rk3399-rise-alert-crit-cpu-temps.patch
 PATCHFILES += 3203-arm64-dtsi-rockchip-rk3328-rk3399-add-soft-reset.patch
 PATCHFILES += 3204-phy-rockchip-phy-add-rockchip-inno-usb3.patch
+PATCHFILES += 3205-arm64-dts-rockchip-rk3399-add-the-IEP-deinterlacer-node.patch
+PATCHFILES += 3206-arm64-dts-rockchip-rk3328-add-the-IEP-deinterlacer-node.patch
 # rk33xx board dts additions
 PATCHFILES += 3300-arm64-dts-rockchip-var-fixes-from-libreelec.patch
 PATCHFILES += 3301-arm64-dts-rockchip-beelink-a1-enable-openvfd.patch
