@@ -315,13 +315,13 @@ clean-all:
 	@rm -f $(DESTDIR)$(bindir)/vtn_bindgen*
 	@rm -f $(DESTDIR)$(libdir)/libGL.*
 	@rm -f $(DESTDIR)$(libdir)/libEGL.*
+	@rm -f $(DESTDIR)$(libdir)/libgallium-*
 	@rm -f $(DESTDIR)$(libdir)/libglapi.*
 	@rm -f $(DESTDIR)$(libdir)/libgbm.*
 	@rm -f $(DESTDIR)$(libdir)/libGLESv2.*
 	@rm -f $(DESTDIR)$(libdir)/libGLESv1_CM.*
 	@rm -f $(DESTDIR)$(libdir)/libxatracker.*
-	@rm -f $(DESTDIR)$(libdir)/libvulkan_radeon.so*
-	@rm -f $(DESTDIR)$(libdir)/libvulkan_intel.so*
+	@rm -f $(DESTDIR)$(libdir)/libvulkan_*
 	@rm -f $(DESTDIR)$(libdir)/dri/gallium_drv_video.*
 	@rm -f $(DESTDIR)$(libdir)/dri/i915_dri.*
 	@rm -f $(DESTDIR)$(libdir)/dri/i965_dri.*
