@@ -1,8 +1,8 @@
 
 GARNAME      = mesa-git
 
-# head @6.12.2026
-GARVERSION   = ce503fb252f52b5b0bf2e935aae56163c007db0a
+# head @14.12.2026
+GARVERSION   = 5a809b0061ec55db8a02846770d17491a1fbfedb
 # 26.0.8 GA
 # GARVERSION   = 60e95b787857afbc9a00b693b91c0d9c8923a430
 # 25.3.6 GA
@@ -21,6 +21,8 @@ PATCHFILES  += 0014-pvr-remember-the-bound-index-buffer-size.patch
 PATCHFILES  += 0015-pvr-implement-non-indirect-index-buffer-robust-access.patch
 PATCHFILES  += 0016-pvr-implement-indirect-index-buffer-robust-access.patch
 PATCHFILES  += 0017-pvr-advertise-EXT_pipeline_robustness.patch
+# misc improvements
+PATCHFILES  += 0018-pco-gate-2D-sampling-of-3D-images-on-sampler2DViewOf3D.patch
 
 WORKSRC      = $(WORKDIR)/mesa-$(GARVERSION)
 CATEGORIES   = $(CATEGORY)

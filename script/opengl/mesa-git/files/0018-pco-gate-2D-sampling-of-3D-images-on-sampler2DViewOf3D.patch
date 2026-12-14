@@ -1,0 +1,55 @@
+From e159e04baf47651f67236bad35fb5f0c6dc17e6d Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 00:51:49 +0100
+Subject: [PATCH] pco: gate 2D sampling of 3D images on sampler2DViewOf3D
+
+The 2D view of 3D image handling in texture sampling was keyed on
+image2DViewOf3D, which only covers storage images. zink enables that
+feature but not sampler2DViewOf3D, so every sampled 2D texture took the
+3D path with its extra coordinate math.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_data.h             | 1 +
+ src/imagination/pco/pco_nir_tex.c          | 2 +-
+ src/imagination/vulkan/pvr_arch_pipeline.c | 2 ++
+ 3 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 77b4fb1025d..55bad6bbd1c 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -280,6 +280,7 @@ typedef struct _pco_common_data {
+    bool robust_ssbo;
+    bool null_descriptor;
+    bool image_2d_view_of_3d;
++   bool sampler_2d_view_of_3d;
+    bool image_sliced_view_of_3d;
+    bool multiview;
+ } pco_common_data;
+diff --git a/src/imagination/pco/pco_nir_tex.c b/src/imagination/pco/pco_nir_tex.c
+index 78a99026c1f..1a4ce7480c1 100644
+--- a/src/imagination/pco/pco_nir_tex.c
++++ b/src/imagination/pco/pco_nir_tex.c
+@@ -543,7 +543,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+          nir_vec2(b,
+                   nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
+                   nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
+-   } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
++   } else if (data->common.sampler_2d_view_of_3d && tex->op != nir_texop_lod &&
+               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
+       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+       params.sampler_dim = tex->sampler_dim;
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index ee66f38afed..0656ff9c294 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2326,6 +2326,8 @@ static void pvr_early_init_shader_data(
+ 
+    data->common.image_2d_view_of_3d =
+       device->vk.enabled_features.image2DViewOf3D;
++   data->common.sampler_2d_view_of_3d =
++      device->vk.enabled_features.sampler2DViewOf3D;
+ 
+    data->common.image_sliced_view_of_3d =
+       device->vk.enabled_features.imageSlicedViewOf3D;
