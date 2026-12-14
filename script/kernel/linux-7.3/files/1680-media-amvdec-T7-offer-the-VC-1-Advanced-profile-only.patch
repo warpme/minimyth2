@@ -1,0 +1,122 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 3031a58f9bd7fd748c7e60410b4d9e860d0a6b78 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Mon, 14 Dec 2026 10:45:33 +0100
+Subject: [PATCH] media: amvdec: T7: offer the VC-1 Advanced profile only
+
+The VC-1 microcode which the secure world loads on T7 does not decode the
+Simple and Main profiles (WMV3) the way the driver feeds them. Started in
+its WMV3 mode it ignores the picture size in the sequence header chunk:
+VC1_PIC_INFO stays 0, and after PIC_HEADER_DONE it reads the picture
+without ever reporting it, so every picture times out. With the driver
+version the Amlogic driver uses for WMV3 (bit 1 cleared) it does not even
+leave its WVC1 mode. The S4 and SC2 microcode decodes the same stream bit
+exact.
+
+Add a vc1_advanced_only platform flag which limits the VC-1 profile menu
+and the accepted sequence controls to the Advanced profile, and set it on
+T7. Userspace then sees that Simple and Main are not supported and can
+decode them in software.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/amlogic/amvdec/amvdec.c    | 22 ++++++++++++++++---
+ .../platform/amlogic/amvdec/amvdec_platform.c |  1 +
+ .../platform/amlogic/amvdec/amvdec_platform.h |  4 ++++
+ 3 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec.c b/drivers/media/platform/amlogic/amvdec/amvdec.c
+index d5c6a2d3e..7d259816e 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.c
+@@ -1081,8 +1081,20 @@ static const struct v4l2_ctrl_ops vdec_mpeg2_ctrl_ops = {
+ 	.try_ctrl = vdec_mpeg2_try_ctrl,
+ };
+ 
++/* The profiles of @fmt this platform decodes */
++static u32 vdec_format_profiles(const struct amvdec_platform *platform,
++				const struct amvdec_format *fmt)
++{
++	if (platform->vc1_advanced_only &&
++	    fmt->pixfmt == V4L2_PIX_FMT_VC1_SLICE)
++		return fmt->profiles &
++		       BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED);
++	return fmt->profiles;
++}
++
+ static int vdec_vc1_try_ctrl(struct v4l2_ctrl *ctrl)
+ {
++	const struct amvdec_core *core = vdec_ctrl_session(ctrl)->core;
+ 	const struct v4l2_ctrl_vc1_sequence *seq = ctrl->p_new.p_vc1_sequence;
+ 	const struct amvdec_format *fmt =
+ 		vdec_format_by_pixfmt(vdec_ctrl_session(ctrl)->core,
+@@ -1094,7 +1106,7 @@ static int vdec_vc1_try_ctrl(struct v4l2_ctrl *ctrl)
+ 	if (ctrl->id != V4L2_CID_STATELESS_VC1_SEQUENCE)
+ 		return 0;
+ 	if (!fmt || seq->profile == V4L2_VC1_PROFILE_COMPLEX ||
+-	    !(fmt->profiles & BIT(profile)) ||
++	    !(vdec_format_profiles(core->platform, fmt) & BIT(profile)) ||
+ 	    seq->max_coded_width > fmt->max_width ||
+ 	    seq->max_coded_height > fmt->max_height)
+ 		return -EINVAL;
+@@ -1394,10 +1406,14 @@ static int vdec_init_ctrls(struct amvdec_session *sess)
+ 	for (unsigned int i = 0; i < sess->core->platform->num_formats; i++) {
+ 		const struct amvdec_format *fmt = &sess->core->platform->formats[i];
+ 
+-		if (fmt->profile_ctrl)
++		if (fmt->profile_ctrl) {
++			u32 profiles = vdec_format_profiles(sess->core->platform,
++							    fmt);
++
+ 			v4l2_ctrl_new_std_menu(ctrl_handler, NULL, fmt->profile_ctrl,
+-					       fls(fmt->profiles) - 1, ~fmt->profiles,
++					       fls(profiles) - 1, ~profiles,
+ 					       fmt->default_profile);
++		}
+ 		if (fmt->level_ctrl)
+ 			v4l2_ctrl_new_std_menu(ctrl_handler, NULL, fmt->level_ctrl,
+ 					       fmt->max_level, 0, fmt->default_level);
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+index b9059a6fa..45d31db53 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+@@ -662,6 +662,7 @@ const struct amvdec_platform meson_amvdec_platform_t7 = {
+ 	.dos_canvas = true,
+ 	.av1_host_parser = true,
+ 	.av1_rpm_swap = true,
++	.vc1_advanced_only = true,
+ };
+ 
+ MODULE_FIRMWARE("amrisc/amrisc_vc1.bin");
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_platform.h b/drivers/media/platform/amlogic/amvdec/amvdec_platform.h
+index 314395099..23a2088b1 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec_platform.h
++++ b/drivers/media/platform/amlogic/amvdec/amvdec_platform.h
+@@ -37,6 +37,9 @@ enum amvdec_revision {
+  *		driver does, or the microcode never finds the sequence header
+  * @av1_rpm_swap: the AV1 microcode writes the RPM parameter block with the
+  *		order of every group of four 16-bit words reversed (T7)
++ * @vc1_advanced_only: the VC-1 microcode does not decode the Simple and Main
++ *		profiles (WMV3) the way the driver feeds them: only the
++ *		Advanced profile is offered
+  */
+ struct amvdec_platform {
+ 	const struct amvdec_format *formats;
+@@ -46,6 +49,7 @@ struct amvdec_platform {
+ 	bool dos_canvas;
+ 	bool av1_host_parser;
+ 	bool av1_rpm_swap;
++	bool vc1_advanced_only;
+ };
+ 
+ extern const struct amvdec_platform meson_amvdec_platform_gxbb;
+--
+
+MiniMyth2
+

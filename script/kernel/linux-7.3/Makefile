@@ -244,6 +244,7 @@ PATCHFILES += 1676-clk-meson-t7-peripherals-add-VPU-and-VPU-CLKB-clocks.patch
 PATCHFILES += 1677-media-meson-di-add-Amlogic-T7-support.patch
 PATCHFILES += 1678-clk-meson-t7-peripherals-add-VAPB-clocks.patch
 PATCHFILES += 1679-media-amvdec-t7-byte-swap-VC-1-output.patch
+PATCHFILES += 1680-media-amvdec-T7-offer-the-VC-1-Advanced-profile-only.patch
 # s6 drivers additions
 PATCHFILES += 1700-clk-amlogic-add-s6-clock-controllers.patch
 PATCHFILES += 1701-clk-amlogic-clk-measure-add-support-for-more-SoCs.patch
@@ -260,6 +261,7 @@ PATCHFILES += 1711-phy-amlogic-add-Amlogic-S6-USB2-USB3-PHY-driver.patch
 PATCHFILES += 1712-usb-xhci-plat-add-Amlogic-S6-CRG-xHCI-support.patch
 PATCHFILES += 1713-tee-optee-use-the-reserved-shared-memory-pool-on-s6.patch
 PATCHFILES += 1714-media-meson-di-add-Amlogic-S6-support.patch
+PATCHFILES += 1716-media-amvdec-S6-offer-the-VC-1-Advanced-profile-only.patch
 # s7 drivers additions
 PATCHFILES += 1730-dt-bindings-clock-add-Amlogic-S7-PLL-clock-controlle.patch
 PATCHFILES += 1731-dt-bindings-clock-add-Amlogic-S7-peripherals-clock-c.patch
@@ -278,6 +280,7 @@ PATCHFILES += 1745-usb-xhci-plat-add-Amlogic-S7-support.patch
 PATCHFILES += 1746-media-amvdec-s7-do-not-swap-the-AV1-RPM-block.patch
 PATCHFILES += 1747-net-stmmac-dwmac-meson8b-add-support-for-Amlogic-S7.patch
 PATCHFILES += 1748-media-meson-di-add-Amlogic-S7-support.patch
+PATCHFILES += 1750-media-amvdec-S7-offer-the-VC-1-Advanced-profile-only.patch
 # di for gxkl/gxm
 PATCHFILES += 1780-dt-bindings-clock-gxbb-clkc-add-VPU-CLKB-clock-IDs.patch
 PATCHFILES += 1781-clk-meson-gxbb-add-VPU-CLKB-clocks.patch
