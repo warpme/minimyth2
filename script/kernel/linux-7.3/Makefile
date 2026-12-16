@@ -914,6 +914,8 @@ PATCHFILES += 6058-drm-sun4i-hdmi-phy-A733-compute-fractional-N-for-TOP-PHY-PLL.
 # di support
 PATCHFILES += 6060-media-sun50i-di300-Add-Allwinner-A733-DI301-support.patch
 PATCHFILES += 6061-drm-sun4i-mixer-Get-A733-DE3.5-resets-as-shared.patch
+# misc additions
+PATCHFILES += 6062-clk-sunxi-ng-a733-Add-the-NSI-interconnect-clock.patch
 # dtsi
 PATCHFILES += 6200-arm64-dtsi-allwinner-a733-add-initial-dtsi.patch
 PATCHFILES += 6201-arm64-dtsi-allwinner-a733-add-cpu-opp-dtsi.patch
@@ -923,6 +925,7 @@ PATCHFILES += 6211-arm64-dts-allwinner-sun60i-a733-Add-I2S3-and-HDMI-au.patch
 PATCHFILES += 6212-arm64-dts-allwinner-sun60i-a733-Add-video-engine-dec.patch
 PATCHFILES += 6213-arm64-dts-allwinner-sun60i-a733-Add-HDMI-CEC-clock.patch
 PATCHFILES += 6214-arm64-dts-allwinner-sun60i-a733-Add-deinterlace-node.patch
+PATCHFILES += 6215-arm64-dts-allwinner-sun60i-a733-Run-the-NSI-intercon.patch
 # boards dts
 PATCHFILES += 6250-arm64-dts-allwinner-add-radxa-ciube-a7a-initial-dts.patch
 PATCHFILES += 6254-arm64-dts-allwinner-cubie-a7a-Keep-EEE-off-on-the-et.patch

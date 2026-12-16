@@ -1,0 +1,90 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+
+clk: sunxi-ng: a733: Add the NSI interconnect clock
+
+The NSI clock (CCU 0x580) feeds the interconnect between the bus masters
+(GPU, VE, DE, ...) and MBUS. The driver did not describe it, so the
+kernel never saw or touched it and it stayed wherever the boot firmware
+left it. On Radxa Cubie A7A that is 100 MHz (pll-periph0-600M / 6,
+register value 0xc3000005), while MBUS runs at 600 MHz.
+
+Describe it as an M divider with a mux, like the NSI clock on A523, so
+that clk_summary shows its real rate and the device tree can raise it
+with assigned-clocks. Its register needs the update bit (bit 27) for a
+new divider or parent to take effect, which ccu_div and the mux helper
+already handle.
+
+Mark it critical: no driver claims it and gating it would stall every
+bus master. Also forbid automatic reparenting on a rate change, so a
+rate request cannot silently move it to pll-ddr or pll-de-3x; the
+parent is chosen explicitly in the device tree.
+
+The new clock gets the next free index, CLK_NSI = 276. No other SoC is
+affected.
+
+--- a/drivers/clk/sunxi-ng/ccu-sun60i-a733.c
++++ b/drivers/clk/sunxi-ng/ccu-sun60i-a733.c
+@@ -457,6 +457,30 @@
+ 
+ static SUNXI_CCU_GATE_DATA(bus_its_pcie0_aclk_clk, "bus-its-pcie0-aclk", hosc, 0x574, BIT(1), 0);
+ 
++/*
++ * NSI is the interconnect between the bus masters (GPU, VE, DE, ...) and
++ * MBUS. The boot firmware leaves it at 100 MHz (pll-periph0-600M / 6).
++ * Register it so that its rate is visible and can be raised from the
++ * device tree. It must never be gated (nothing in the kernel claims it),
++ * and its parent is chosen in DT, so do not let a rate change pick
++ * pll-ddr or pll-de-3x behind our back.
++ */
++static const struct clk_parent_data nsi_parents[] = {
++	{ .hw = &sys_24M_clk.hw },
++	{ .hw = &pll_ddr_clk.common.hw },
++	{ .hw = &pll_periph0_800M_clk.common.hw },
++	{ .hw = &pll_periph0_600M_clk.hw },
++	{ .hw = &pll_periph0_480M_clk.common.hw },
++	{ .hw = &pll_de_3x_clk.common.hw },
++};
++static SUNXI_CCU_M_DATA_WITH_MUX_GATE_FEAT(nsi_clk, "nsi", nsi_parents, 0x580,
++					   0, 5,	/* M */
++					   24, 3,	/* mux */
++					   BIT(31),	/* gate */
++					   CLK_IS_CRITICAL |
++					   CLK_SET_RATE_NO_REPARENT,
++					   CCU_FEATURE_UPDATE_BIT);
++
+ static const struct clk_parent_data mbus_parents[] = {
+ 	{ .hw = &sys_24M_clk.hw },
+ 	{ .hw = &pll_periph1_600M_clk.hw },
+@@ -1698,6 +1722,7 @@
+ 	&apb_uart_clk.common,
+ 	&trace_clk.common,
+ 	&bus_its_pcie0_aclk_clk.common,
++	&nsi_clk.common,
+ 	&mbus_clk.common,
+ 	&mbus_iommu0_sys_clk.common,
+ 	&apb_iommu0_sys_clk.common,
+@@ -2205,8 +2230,9 @@
+ 		[CLK_FANOUT1]		= &fanout1_clk.common.hw,
+ 		[CLK_FANOUT2]		= &fanout2_clk.common.hw,
+ 		[CLK_FANOUT3]		= &fanout3_clk.common.hw,
++		[CLK_NSI]		= &nsi_clk.common.hw,
+ 	},
+-	.num	= CLK_FANOUT3 + 1,
++	.num	= CLK_NSI + 1,
+ };
+ 
+ static struct ccu_reset_map sun60i_a733_ccu_resets[] = {
+--- a/include/dt-bindings/clock/sun60i-a733-ccu.h
++++ b/include/dt-bindings/clock/sun60i-a733-ccu.h
+@@ -286,5 +286,6 @@
+ #define CLK_FANOUT1		273
+ #define CLK_FANOUT2		274
+ #define CLK_FANOUT3		275
++#define CLK_NSI			276
+ 
+ #endif /* _DT_BINDINGS_CLK_SUN60I_A733_CCU_H_ */
