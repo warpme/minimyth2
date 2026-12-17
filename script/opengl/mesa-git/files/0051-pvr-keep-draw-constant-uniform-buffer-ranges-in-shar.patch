@@ -1,0 +1,517 @@
+From 888eb37db7b1fbfde50d4dc73c3818166d2935af Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 07:25:09 +0200
+Subject: [PATCH 12/33] pvr: keep draw-constant uniform buffer ranges in shared
+ registers
+
+A uniform buffer load with a constant descriptor and a constant offset
+fetches the same words for every instance of a draw, yet every instance
+walked the descriptor, formed an address and stalled on the load. On a
+4K fullscreen quad that stall alone cost 11 ms: a fragment shader that
+read one vec4 from a uniform buffer took 17 ms where a literal colour took
+8. Nearly every GLES shader coming through zink reads its uniforms that
+way.
+
+Push constants already arrive in shared registers through a PDS DMA. Do
+the same for these ranges: a NIR pass, run once offsets have been folded,
+gathers the constant-indexed loads per buffer, records the covered range
+and turns the loads into shared register reads. The driver hands the
+ranges their registers when it lays out the rest, adds one buffer per
+range to the descriptor program, and resolves the source address at draw
+time from the bound descriptor - dynamic offset included. A range that
+does not fit its buffer, or a descriptor never written, reads the zero
+page instead, which is what a robust load returns.
+
+Fullscreen 4K quad reading a uniform: 17.0 -> 8.2 ms. Textured, unblended:
+18.9 -> 10.7 ms. 300 small textured draws at 1080p: 70 -> 86 fps.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/meson.build              |   1 +
+ src/imagination/pco/pco_data.h               |  23 ++
+ src/imagination/pco/pco_internal.h           |   1 +
+ src/imagination/pco/pco_nir.c                |   3 +
+ src/imagination/pco/pco_nir_promote_ubos.c   | 283 +++++++++++++++++++
+ src/imagination/pco/pco_trans_nir.c          |  16 ++
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c |  42 +++
+ src/imagination/vulkan/pvr_arch_pipeline.c   |   8 +
+ 8 files changed, 377 insertions(+)
+ create mode 100644 src/imagination/pco/pco_nir_promote_ubos.c
+
+diff --git a/src/imagination/pco/meson.build b/src/imagination/pco/meson.build
+index a247798..62319e2 100644
+--- a/src/imagination/pco/meson.build
++++ b/src/imagination/pco/meson.build
+@@ -21,6 +21,7 @@ libpowervr_compiler_files = files(
+   'pco_nir_io.c',
+   'pco_nir_lower_null_descriptors.c',
+   'pco_nir_preamble.c',
++  'pco_nir_promote_ubos.c',
+   'pco_nir_pvfio.c',
+   'pco_nir_sync.c',
+   'pco_nir_tex.c',
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index e47e938..7552c5c 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -199,6 +199,25 @@ typedef struct _pco_push_const_data {
+    unsigned used;
+ } pco_push_const_data;
+ 
++/** Most uniform buffer ranges a shader may keep in shared registers. */
++#define PCO_MAX_PROMOTED_UBOS 8
++
++/** Longest such range, in dwords; beyond this the load path is kept. */
++#define PCO_PROMOTED_UBO_MAX_DWORDS 64
++
++/**
++ * A uniform buffer range that is constant for a whole draw and so lives in
++ * shared registers, fetched once by the PDS instead of by every instance.
++ */
++typedef struct _pco_ubo_data {
++   pco_range range; /** Shared register range holding the data. */
++
++   unsigned desc_set;
++   unsigned binding;
++   unsigned elem;
++   unsigned offset; /** Byte offset of the range within the buffer. */
++} pco_ubo_data;
++
+ /** PCO common data. */
+ typedef struct _pco_common_data {
+    /** System value mappings. */
+@@ -210,6 +229,10 @@ typedef struct _pco_common_data {
+    /** Push constant data. */
+    pco_push_const_data push_consts;
+ 
++   /** Uniform buffer ranges promoted to shared registers. */
++   pco_ubo_data ubos[PCO_MAX_PROMOTED_UBOS];
++   unsigned ubo_count;
++
+    pco_range point_sampler;
+    pco_range ia_sampler;
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 7ac70ea..c04156b 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1837,6 +1837,7 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+ bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
+ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
+ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
++bool pco_nir_promote_ubos(nir_shader *shader, pco_data *data);
+ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_point_size(nir_shader *shader);
+ bool pco_nir_point_size_xfb(nir_shader *shader);
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index da167ca..80eade1 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1269,6 +1269,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+ 
+    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
+ 
++   /* Offsets are folded now, so draw-constant uniform loads can be spotted. */
++   NIR_PASS(_, nir, pco_nir_promote_ubos, data);
++
+    pco_nir_opt(ctx, nir, data, false);
+ 
+    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+diff --git a/src/imagination/pco/pco_nir_promote_ubos.c b/src/imagination/pco/pco_nir_promote_ubos.c
+new file mode 100644
+index 0000000..5b5939a
+--- /dev/null
++++ b/src/imagination/pco/pco_nir_promote_ubos.c
+@@ -0,0 +1,283 @@
++/*
++ * Copyright © 2026 Jernej Skrabec <jernej.skrabec@gmail.com>
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * \file pco_nir_promote_ubos.c
++ *
++ * \brief Keeps draw-constant uniform buffer ranges in shared registers.
++ *
++ * A uniform buffer load with a constant descriptor and a constant offset
++ * fetches the same words for every instance of the draw, yet each instance
++ * would otherwise walk the descriptor, form an address and stall on a memory
++ * load. The PDS can DMA the range into shared registers once per task
++ * instead, the same way push constants arrive, after which the load is a
++ * register read.
++ *
++ * This only records which ranges are wanted; the driver hands out the shared
++ * registers when it lays out the rest of them.
++ */
++
++#include "nir.h"
++#include "nir_builder.h"
++#include "pco.h"
++#include "pco_internal.h"
++#include "util/macros.h"
++
++#include <stdbool.h>
++
++/* Shared registers all promoted ranges of one shader may take together. */
++#define PCO_PROMOTED_UBO_BUDGET_DWORDS 128
++
++struct ubo_range {
++   unsigned desc_set;
++   unsigned binding;
++   unsigned elem;
++   unsigned start; /* dwords */
++   unsigned end; /* dwords, exclusive */
++};
++
++struct promote_state {
++   struct ubo_range ranges[PCO_MAX_PROMOTED_UBOS];
++   unsigned count;
++};
++
++/* Constants may have been scalarised by now, so look through vecs. */
++static bool src_comp_is_const(nir_src *src, unsigned comp)
++{
++   return nir_scalar_is_const(nir_scalar_resolved(src->ssa, comp));
++}
++
++static unsigned src_comp_as_uint(nir_src *src, unsigned comp)
++{
++   return nir_scalar_as_uint(nir_scalar_resolved(src->ssa, comp));
++}
++
++/* Whether a scalar comes from the size query the robust lowering inserts. */
++static bool is_ubo_size(nir_scalar s)
++{
++   nir_instr *parent = nir_def_instr(s.def);
++
++   return parent->type == nir_instr_type_intrinsic &&
++          nir_instr_as_intrinsic(parent)->intrinsic ==
++             nir_intrinsic_get_ubo_size;
++}
++
++/*
++ * Reads a load's offset as a constant. The robust access lowering turns a
++ * constant offset into `bcsel(uge(offset + len - 1, size), 0, offset)`; the
++ * promoted range is zero-filled when the bound buffer is too small, which
++ * covers that case, so the constant behind the test is what matters here.
++ */
++static bool offset_as_const(nir_src *src, unsigned *offset)
++{
++   nir_scalar s = nir_scalar_resolved(src->ssa, 0);
++
++   if (nir_scalar_is_const(s)) {
++      *offset = nir_scalar_as_uint(s);
++      return true;
++   }
++
++   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_bcsel)
++      return false;
++
++   nir_scalar cond = nir_scalar_chase_alu_src(s, 0);
++   nir_scalar zero = nir_scalar_chase_alu_src(s, 1);
++   nir_scalar val = nir_scalar_chase_alu_src(s, 2);
++
++   if (!nir_scalar_is_const(zero) || nir_scalar_as_uint(zero) != 0 ||
++       !nir_scalar_is_const(val))
++      return false;
++
++   /* Only the bounds test against the buffer size is understood. */
++   if (!nir_scalar_is_alu(cond) || nir_scalar_alu_op(cond) != nir_op_uge)
++      return false;
++
++   if (!is_ubo_size(nir_scalar_chase_alu_src(cond, 1)))
++      return false;
++
++   *offset = nir_scalar_as_uint(val);
++   return true;
++}
++
++static bool is_candidate(nir_intrinsic_instr *intr)
++{
++   unsigned offset;
++
++   if (intr->intrinsic != nir_intrinsic_load_ubo)
++      return false;
++
++   if (intr->def.bit_size != 32)
++      return false;
++
++   if (!src_comp_is_const(&intr->src[0], 0) ||
++       !src_comp_is_const(&intr->src[0], 1) ||
++       !offset_as_const(&intr->src[1], &offset))
++      return false;
++
++   /* The offset must sit on a dword; a misaligned range would be no good. */
++   return !(offset % 4);
++}
++
++static void decode(nir_intrinsic_instr *intr,
++                   unsigned *desc_set,
++                   unsigned *binding,
++                   unsigned *elem,
++                   unsigned *start,
++                   unsigned *end)
++{
++   uint32_t packed_desc = src_comp_as_uint(&intr->src[0], 0);
++
++   unsigned offset = 0;
++
++   pco_unpack_desc(packed_desc, desc_set, binding);
++   *elem = src_comp_as_uint(&intr->src[0], 1);
++   ASSERTED bool ok = offset_as_const(&intr->src[1], &offset);
++   assert(ok);
++   *start = offset / 4;
++   *end = *start + intr->def.num_components;
++}
++
++static struct ubo_range *find_range(struct promote_state *state,
++                                    unsigned desc_set,
++                                    unsigned binding,
++                                    unsigned elem)
++{
++   for (unsigned u = 0; u < state->count; ++u) {
++      struct ubo_range *range = &state->ranges[u];
++      if (range->desc_set == desc_set && range->binding == binding &&
++          range->elem == elem)
++         return range;
++   }
++
++   return NULL;
++}
++
++/* First pass: find the ranges worth promoting. */
++static bool gather(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct promote_state *state = data;
++   unsigned desc_set, binding, elem, start, end;
++   struct ubo_range *range;
++
++   if (!is_candidate(intr))
++      return false;
++
++   decode(intr, &desc_set, &binding, &elem, &start, &end);
++
++   range = find_range(state, desc_set, binding, elem);
++   if (!range) {
++      if (state->count == ARRAY_SIZE(state->ranges))
++         return false;
++
++      state->ranges[state->count++] = (struct ubo_range){
++         .desc_set = desc_set,
++         .binding = binding,
++         .elem = elem,
++         .start = start,
++         .end = end,
++      };
++      return false;
++   }
++
++   range->start = MIN2(range->start, start);
++   range->end = MAX2(range->end, end);
++
++   return false;
++}
++
++/* Second pass: turn the loads into shared register reads. */
++static bool rewrite(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   pco_common_data *common = data;
++   unsigned desc_set, binding, elem, start, end;
++   nir_def *load;
++
++   if (!is_candidate(intr))
++      return false;
++
++   decode(intr, &desc_set, &binding, &elem, &start, &end);
++
++   for (unsigned u = 0; u < common->ubo_count; ++u) {
++      const pco_ubo_data *ubo = &common->ubos[u];
++      unsigned ubo_start = ubo->offset / 4;
++
++      if (ubo->desc_set != desc_set || ubo->binding != binding ||
++          ubo->elem != elem)
++         continue;
++
++      if (start < ubo_start || end > ubo_start + ubo->range.count)
++         continue;
++
++      /* A copy repeats at most four times, so split wider loads. */
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      unsigned num_comps = intr->def.num_components;
++
++      b->cursor = nir_before_instr(&intr->instr);
++      for (unsigned c = 0; c < num_comps; c += 4) {
++         unsigned chunk = MIN2(num_comps - c, 4);
++
++         load = nir_load_ubo_promoted_pco(b,
++                                          chunk,
++                                          nir_imm_int(b, start - ubo_start + c),
++                                          .base = u);
++         for (unsigned i = 0; i < chunk; ++i)
++            comps[c + i] = nir_channel(b, load, i);
++      }
++
++      nir_def_replace(&intr->def, nir_vec(b, comps, num_comps));
++      return true;
++   }
++
++   return false;
++}
++
++/**
++ * \brief Moves draw-constant uniform buffer loads onto shared registers.
++ *
++ * Runs after the offsets have been folded, and before the driver lays out
++ * the shared registers, since it only decides which ranges are wanted.
++ *
++ * \param[in,out] shader NIR shader.
++ * \param[in,out] data Shader data.
++ * \return True if the shader was modified.
++ */
++bool pco_nir_promote_ubos(nir_shader *shader, pco_data *data)
++{
++   pco_common_data *common = &data->common;
++   struct promote_state state = { 0 };
++   unsigned budget = PCO_PROMOTED_UBO_BUDGET_DWORDS;
++
++   nir_shader_intrinsics_pass(shader, gather, nir_metadata_all, &state);
++
++   if (!state.count)
++      return false;
++
++   common->ubo_count = 0;
++   for (unsigned u = 0; u < state.count; ++u) {
++      struct ubo_range *range = &state.ranges[u];
++      unsigned count = range->end - range->start;
++
++      if (count > PCO_PROMOTED_UBO_MAX_DWORDS || count > budget)
++         continue;
++
++      common->ubos[common->ubo_count++] = (pco_ubo_data){
++         .range.count = count,
++         .desc_set = range->desc_set,
++         .binding = range->binding,
++         .elem = range->elem,
++         .offset = range->start * 4,
++      };
++
++      budget -= count;
++   }
++
++   if (!common->ubo_count)
++      return false;
++
++   return nir_shader_intrinsics_pass(shader,
++                                     rewrite,
++                                     nir_metadata_control_flow,
++                                     common);
++}
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index da6c134..6f9ec8b 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -2696,6 +2696,22 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
+                                  &tctx->shader->data.common.push_consts.range);
+       break;
+ 
++   case nir_intrinsic_load_ubo_promoted_pco: {
++      pco_common_data *common = &tctx->shader->data.common;
++      unsigned idx = nir_intrinsic_base(intr);
++
++      assert(idx < common->ubo_count);
++      assert(intr->def.num_components <= 4);
++      instr = trans_load_common_store(tctx,
++                                      intr,
++                                      dest,
++                                      src[0],
++                                      0u,
++                                      false,
++                                      &common->ubos[idx].range);
++      break;
++   }
++
+    case nir_intrinsic_load_blend_const_color_rgba:
+    case nir_intrinsic_load_blend_const_color_r_float:
+    case nir_intrinsic_load_blend_const_color_g_float:
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 29b15fb..5d1eb7e 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -6052,6 +6052,46 @@ static VkResult pvr_setup_descriptor_mappings(
+       buffer++;
+    }
+ 
++   for (unsigned u = 0; u < data->common.ubo_count; ++u) {
++      const pco_ubo_data *ubo = &data->common.ubos[u];
++      const struct pvr_descriptor_set_layout_binding *layout_binding;
++      const struct pvr_descriptor_set *descriptor_set;
++      const struct pvr_buffer_descriptor *desc;
++      uint32_t size = ubo->range.count * sizeof(uint32_t);
++      uint64_t addr;
++
++      assert(ubo->desc_set < PVR_MAX_DESCRIPTOR_SETS);
++      descriptor_set = desc_state->sets[ubo->desc_set];
++      assert(descriptor_set);
++      assert(ubo->binding < descriptor_set->layout->binding_count);
++      layout_binding = &descriptor_set->layout->bindings[ubo->binding];
++
++      if (layout_binding->dynamic_buffer_idx != ~0) {
++         desc = &descriptor_set
++                    ->dynamic_buffers[layout_binding->dynamic_buffer_idx +
++                                      ubo->elem];
++      } else {
++         desc = (const struct pvr_buffer_descriptor *)(
++            (const uint8_t *)descriptor_set->mapping + layout_binding->offset +
++            ubo->elem * layout_binding->stride);
++      }
++
++      /*
++       * The DMA cannot be bounds checked on the GPU. A range that runs past
++       * the buffer, or a buffer that was never written, reads the zero page
++       * instead, which is what a robust load returns.
++       */
++      if (!desc->addr || ubo->offset + size > desc->size)
++         addr = cmd_buffer->device->null_state.zero_bo->vma->dev_addr.addr;
++      else
++         addr = desc->addr + desc->offset + ubo->offset;
++
++      args.buffer[buffer].addr = addr;
++      args.buffer[buffer].start = ubo->range.start;
++      args.buffer[buffer].count = ubo->range.count;
++      buffer++;
++   }
++
+    if (stage == PVR_STAGE_ALLOCATION_FRAGMENT && data->fs.blend_consts.count) {
+       const struct vk_color_blend_state *cb =
+          &cmd_buffer->vk.dynamic_graphics_state.cb;
+@@ -6354,6 +6394,8 @@ static VkResult pvr_setup_descriptor_mappings(
+       buffer++;
+    }
+ 
++   assert(buffer <= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS);
++
+    struct pvr_pds_upload pds_upload;
+ 
+    pvr_cmd_buffer_upload_pds_data(cmd_buffer,
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index b89945e..e1576e3 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2055,6 +2055,14 @@ static void pvr_setup_descriptors(pco_data *data,
+       data->common.shareds += count;
+    }
+ 
++   /* Uniform buffer ranges the compiler wants kept in shared registers. */
++   for (unsigned u = 0; u < data->common.ubo_count; ++u) {
++      pco_ubo_data *ubo = &data->common.ubos[u];
++
++      ubo->range.start = data->common.shareds;
++      data->common.shareds += ubo->range.count;
++   }
++
+    if (data->common.uses.point_sampler) {
+       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+       data->common.point_sampler = (pco_range){
+-- 
+2.43.0
+

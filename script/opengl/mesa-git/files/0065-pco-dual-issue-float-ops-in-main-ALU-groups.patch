@@ -1,0 +1,481 @@
+From 8f9ee6d09d25033e0ca9eb914ed311a2273d83d0 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 00:51:59 +0100
+Subject: [PATCH 26/33] pco: dual issue float ops in main ALU groups
+
+A main ALU group can run a second fadd, fmul or fmad in phase 1, next
+to the one in phase 0, with sources from the upper slots and the result
+written through w1. pco only ever emitted one op per group.
+
+When grouping, look ahead a few instructions for an independent float
+op that may be moved up and whose sources and destination fit the
+phase 1 slots, and pair the two. Add a no_dual_issue debug option to
+turn it off.
+
+The 4K up_bicubic test shader goes from 103 to 77 groups.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_debug.c        |   3 +
+ src/imagination/pco/pco_group_instrs.c | 337 ++++++++++++++++++++++++-
+ src/imagination/pco/pco_internal.h     |   1 +
+ src/imagination/pco/pco_map.h.py       |  26 +-
+ 4 files changed, 359 insertions(+), 8 deletions(-)
+
+diff --git a/src/imagination/pco/pco_debug.c b/src/imagination/pco/pco_debug.c
+index ff7aae0..bac0026 100644
+--- a/src/imagination/pco/pco_debug.c
++++ b/src/imagination/pco/pco_debug.c
+@@ -52,6 +52,9 @@ static const struct debug_named_value pco_debug_options[] = {
+    { "no_schedule",
+      PCO_DEBUG_NO_SCHEDULE,
+      "Skip the register-pressure prepass schedule of vertex shaders." },
++   { "no_dual_issue",
++     PCO_DEBUG_NO_DUAL_ISSUE,
++     "Do not pair float ops into the two main ALU phases." },
+    DEBUG_NAMED_VALUE_END,
+ };
+ 
+diff --git a/src/imagination/pco/pco_group_instrs.c b/src/imagination/pco/pco_group_instrs.c
+index b46a2b1..13b2499 100644
+--- a/src/imagination/pco/pco_group_instrs.c
++++ b/src/imagination/pco/pco_group_instrs.c
+@@ -171,6 +171,299 @@ static inline void calc_align_padding(pco_igrp *last_igrp,
+    }
+ }
+ 
++/* Whether two register references may overlap; anything indexed may. */
++static bool refs_alias(pco_ref a, pco_ref b)
++{
++   if (pco_ref_is_idx_reg(a) || pco_ref_is_idx_reg(b))
++      return true;
++
++   if (!pco_ref_is_reg(a) || !pco_ref_is_reg(b))
++      return false;
++
++   if (pco_ref_get_reg_class(a) != pco_ref_get_reg_class(b))
++      return false;
++
++   unsigned a_start = pco_ref_get_reg_index(a);
++   unsigned a_end = a_start + pco_ref_get_chans(a);
++   unsigned b_start = pco_ref_get_reg_index(b);
++   unsigned b_end = b_start + pco_ref_get_chans(b);
++
++   return a_start < b_end && b_start < a_end;
++}
++
++static bool instr_reads(pco_instr *instr, pco_ref ref)
++{
++   pco_foreach_instr_src (psrc, instr) {
++      if (refs_alias(*psrc, ref))
++         return true;
++   }
++
++   return false;
++}
++
++static bool instr_writes(pco_instr *instr, pco_ref ref)
++{
++   pco_foreach_instr_dest (pdest, instr) {
++      if (refs_alias(*pdest, ref))
++         return true;
++   }
++
++   return false;
++}
++
++static uint32_t instr_mod(const pco_instr *instr, enum pco_op_mod mod)
++{
++   return pco_instr_has_mod(instr, mod) ? pco_instr_get_mod(instr, mod) : 0;
++}
++
++/* Float ops that a main ALU group can also run in its second phase. */
++static bool is_dual_issue_op(const pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++      break;
++
++   default:
++      return false;
++   }
++
++   if (instr_mod(instr, PCO_OP_MOD_RPT) > 1 ||
++       instr_mod(instr, PCO_OP_MOD_OLCHK) || instr_mod(instr, PCO_OP_MOD_END) ||
++       instr_mod(instr, PCO_OP_MOD_ATOM)) {
++      return false;
++   }
++
++   if (!pco_ref_is_reg(instr->dest[0]) ||
++       pco_ref_get_reg_class(instr->dest[0]) != PCO_REG_CLASS_TEMP) {
++      return false;
++   }
++
++   pco_foreach_instr_src (psrc, instr) {
++      if (!pco_ref_is_reg(*psrc))
++         return false;
++   }
++
++   return true;
++}
++
++/* Plain ALU ops a partner may be moved up across. */
++static bool can_hoist_across(const pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++   case PCO_OP_MBYP:
++   case PCO_OP_FRCP:
++   case PCO_OP_FRSQ:
++   case PCO_OP_FEXP:
++   case PCO_OP_FLOG:
++      return true;
++
++   /* Fetch results only arrive at the next wdf, which stays a barrier. */
++   case PCO_OP_SMP:
++      return true;
++
++   default:
++      return false;
++   }
++}
++
++/* Whether a reference's modifiers are all supported in a given source slot. */
++static bool src_mods_fit(const pco_instr *instr, unsigned index, pco_ref ref)
++{
++   if (ref.neg && !pco_instr_src_has_neg(instr, index))
++      return false;
++   if (ref.abs && !pco_instr_src_has_abs(instr, index))
++      return false;
++   if (ref.flr && !pco_instr_src_has_flr(instr, index))
++      return false;
++
++   return true;
++}
++
++/*
++ * Whether an op's sources can be encoded in the upper source slots, which
++ * reach fewer register banks than the lower ones; the first two operands of
++ * these ops commute, so they may have to swap places for it.
++ */
++static bool fits_phase1(const pco_instr *instr, bool *swap)
++{
++   pco_igrp scratch = { 0 };
++   unsigned base = ROGUE_ALU_INPUT_GROUP_SIZE;
++
++   for (unsigned s = 0; s < instr->num_srcs; ++s)
++      scratch.srcs.s[base + s] = instr->src[s];
++
++   *swap = false;
++   if (pco_igrp_src_variant_try(&scratch, true) >= 0)
++      return true;
++
++   if (!src_mods_fit(instr, 0, instr->src[1]) ||
++       !src_mods_fit(instr, 1, instr->src[0])) {
++      return false;
++   }
++
++   scratch.srcs.s[base] = instr->src[1];
++   scratch.srcs.s[base + 1] = instr->src[0];
++
++   *swap = true;
++   return pco_igrp_src_variant_try(&scratch, true) >= 0;
++}
++
++/* Whether two ops can share a group with the second one in phase 1. */
++static bool can_pair(const pco_instr *p0, const pco_instr *p1)
++{
++   pco_igrp scratch = { 0 };
++   bool swap;
++
++   if (!fits_phase1(p1, &swap))
++      return false;
++
++   scratch.dests.w[0] = p0->dest[0];
++   scratch.dests.w[1] = p1->dest[0];
++
++   return pco_igrp_dest_variant_try(&scratch) >= 0;
++}
++
++#define DUAL_ISSUE_WINDOW 8
++
++/*
++ * Looks for an independent float op among the next few instructions that can
++ * be moved up to run in the second phase next to the given one.
++ */
++static pco_instr *find_dual_issue_partner(pco_instr *first)
++{
++   if (!is_dual_issue_op(first))
++      return NULL;
++
++   unsigned exec_cnd = instr_mod(first, PCO_OP_MOD_EXEC_CND);
++   pco_instr *last = pco_last_instr(first->parent_block);
++   pco_instr *cand = first;
++
++   for (unsigned n = 0; n < DUAL_ISSUE_WINDOW && cand != last; ++n) {
++      cand = list_entry(cand->link.next, pco_instr, link);
++
++      if (is_dual_issue_op(cand) &&
++          instr_mod(cand, PCO_OP_MOD_EXEC_CND) == exec_cnd &&
++          !instr_reads(cand, first->dest[0]) &&
++          !instr_writes(cand, first->dest[0])) {
++         bool blocked = false;
++
++         for (pco_instr *mid = list_entry(first->link.next, pco_instr, link);
++              mid != cand;
++              mid = list_entry(mid->link.next, pco_instr, link)) {
++            if (instr_writes(mid, cand->dest[0]) ||
++                instr_reads(mid, cand->dest[0])) {
++               blocked = true;
++               break;
++            }
++
++            pco_foreach_instr_src (psrc, cand) {
++               if (instr_writes(mid, *psrc)) {
++                  blocked = true;
++                  break;
++               }
++            }
++
++            if (blocked)
++               break;
++         }
++
++         if (!blocked && (can_pair(first, cand) || can_pair(cand, first)))
++            return cand;
++      }
++
++      if (!can_hoist_across(cand))
++         break;
++   }
++
++   return NULL;
++}
++
++static unsigned main_variant(pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++      return pco_fadd_variant(instr);
++   case PCO_OP_FMUL:
++      return pco_fmul_variant(instr);
++   case PCO_OP_FMAD:
++      return pco_fmad_variant(instr);
++   default:
++      UNREACHABLE("");
++   }
++}
++
++/* Runs a second float op in phase 1 of a group holding one in phase 0. */
++static bool try_add_phase1(pco_igrp *igrp, pco_instr *instr)
++{
++   bool swap;
++
++   if (igrp->hdr.alutype != PCO_ALUTYPE_MAIN ||
++       igrp->hdr.oporg != PCO_OPORG_P0 || igrp->hdr.rpt > 1 ||
++       !fits_phase1(instr, &swap)) {
++      return false;
++   }
++
++   pco_igrp saved = *igrp;
++
++   if (swap) {
++      pco_ref tmp = instr->src[0];
++      instr->src[0] = instr->src[1];
++      instr->src[1] = tmp;
++   }
++
++   for (unsigned s = 0; s < instr->num_srcs; ++s)
++      igrp->srcs.s[ROGUE_ALU_INPUT_GROUP_SIZE + s] = instr->src[s];
++
++   igrp->dests.w[1] = instr->dest[0];
++
++   if (pco_igrp_src_variant_try(igrp, true) < 0 ||
++       pco_igrp_dest_variant_try(igrp) < 0) {
++      *igrp = saved;
++
++      if (swap) {
++         pco_ref tmp = instr->src[0];
++         instr->src[0] = instr->src[1];
++         instr->src[1] = tmp;
++      }
++
++      return false;
++   }
++
++   list_del(&instr->link);
++   igrp->instrs[PCO_OP_PHASE_1] = instr;
++   instr->phase = PCO_OP_PHASE_1;
++   instr->parent_igrp = igrp;
++   ralloc_steal(igrp, instr);
++
++   for (unsigned s = 0; s < instr->num_srcs; ++s) {
++      pco_ref *psrc = &igrp->srcs.s[ROGUE_ALU_INPUT_GROUP_SIZE + s];
++
++      instr->src[s] = pco_ref_io(PCO_IO_S3 + s);
++      pco_ref_xfer_mods(&instr->src[s], psrc, true);
++   }
++
++   instr->dest[0] = pco_ref_io(PCO_IO_FT1);
++   pco_ref_xfer_mods(&instr->dest[0], &igrp->dests.w[1], true);
++
++   pco_instr_set_mod(instr, PCO_OP_MOD_EXEC_CND, 0);
++
++   igrp->iss.is[5] = pco_ref_io(PCO_IO_FT1);
++   igrp->hdr.oporg = PCO_OPORG_P0_P1;
++   igrp->hdr.w1p = true;
++
++   igrp->variant.instr[PCO_OP_PHASE_1].main = main_variant(instr);
++   igrp->variant.hdr = pco_igrp_hdr_variant(igrp);
++   igrp->variant.upper_src = pco_igrp_src_variant(igrp, true);
++   igrp->variant.dest = pco_igrp_dest_variant(igrp);
++
++   return true;
++}
++
+ /**
+  * \brief Converts a PCO instruction to an instruction group.
+  *
+@@ -179,14 +472,36 @@ static inline void calc_align_padding(pco_igrp *last_igrp,
+  * \param[out] igrp PCO instruction group.
+  * \param[in,out] offset_bytes The cumulative shader offset (in bytes).
+  */
+-static void pco_instr_to_igrp(pco_builder *b,
++static bool pco_instr_to_igrp(pco_builder *b,
+                               pco_instr *instr,
++                              pco_instr *partner,
+                               pco_igrp *igrp,
+                               unsigned *offset_bytes)
+ {
++   bool paired;
++
++   /*
++    * The upper source slots are the pickier ones; give them whichever op
++    * fits. Only swap when the pair is sure to work out, as the partner
++    * may not be able to run on its own ahead of the first op.
++    */
++   if (partner && !can_pair(instr, partner)) {
++      if (can_pair(partner, instr)) {
++         pco_instr *tmp = instr;
++         instr = partner;
++         partner = tmp;
++      } else {
++         partner = NULL;
++      }
++   }
++
+    pco_map_igrp(igrp, instr);
++   paired = partner && try_add_phase1(igrp, partner);
++   assert(paired == !!partner);
+    calc_lengths(igrp, offset_bytes);
+    pco_builder_insert_igrp(b, igrp);
++
++   return paired;
+ }
+ 
+ /**
+@@ -209,9 +524,25 @@ bool pco_group_instrs(pco_shader *shader)
+        */
+       pco_foreach_block_in_func (block, func) {
+          b = pco_builder_create(func, pco_cursor_before_block(block));
+-         pco_foreach_instr_in_block_safe (instr, block) {
++         pco_instr *instr = pco_first_instr(block);
++         while (instr) {
++            pco_instr *partner = NULL;
++            struct list_head *next = instr->link.next;
++
++            if (!PCO_DEBUG(NO_DUAL_ISSUE))
++               partner = find_dual_issue_partner(instr);
++
++            struct list_head *after_partner = partner ? partner->link.next
++                                                      : NULL;
++
+             igrp = pco_igrp_create(func);
+-            pco_instr_to_igrp(&b, instr, igrp, &offset_bytes);
++            if (pco_instr_to_igrp(&b, instr, partner, igrp, &offset_bytes) &&
++                next == &partner->link) {
++               next = after_partner;
++            }
++
++            instr = next == &block->instrs ? NULL
++                                           : list_entry(next, pco_instr, link);
+          }
+       }
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 1fccd4b..dac0c64 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -74,6 +74,7 @@ enum pco_debug {
+    PCO_DEBUG_NO_LITERALS = BITFIELD64_BIT(10),
+    PCO_DEBUG_NO_UBO_PROMOTE = BITFIELD64_BIT(11),
+    PCO_DEBUG_NO_SCHEDULE = BITFIELD64_BIT(12),
++   PCO_DEBUG_NO_DUAL_ISSUE = BITFIELD64_BIT(13),
+ };
+ 
+ extern uint64_t pco_debug;
+diff --git a/src/imagination/pco/pco_map.h.py b/src/imagination/pco/pco_map.h.py
+index 818ac4b..20e2fd9 100644
+--- a/src/imagination/pco/pco_map.h.py
++++ b/src/imagination/pco/pco_map.h.py
+@@ -157,8 +157,7 @@ enum pco_igrp_hdr_variant pco_igrp_hdr_variant(pco_igrp *igrp)
+ }
+ 
+ static inline
+-enum pco_src_variant pco_igrp_src_variant(const pco_igrp *igrp,
+-                                          bool is_upper)
++int pco_igrp_src_variant_try(const pco_igrp *igrp, bool is_upper)
+ {
+    unsigned offset = is_upper ? ROGUE_ALU_INPUT_GROUP_SIZE : 0;
+ 
+@@ -198,7 +197,16 @@ enum pco_src_variant pco_igrp_src_variant(const pco_igrp *igrp,
+    }
+ % endfor
+ 
+-   UNREACHABLE("");
++   return -1;
++}
++
++static inline
++enum pco_src_variant pco_igrp_src_variant(const pco_igrp *igrp,
++                                          bool is_upper)
++{
++   int variant = pco_igrp_src_variant_try(igrp, is_upper);
++   assert(variant >= 0);
++   return variant;
+ }
+ 
+ static inline
+@@ -211,7 +219,7 @@ enum pco_iss_variant pco_igrp_iss_variant(const pco_igrp *igrp)
+ }
+ 
+ static inline
+-enum pco_dst_variant pco_igrp_dest_variant(pco_igrp *igrp)
++int pco_igrp_dest_variant_try(const pco_igrp *igrp)
+ {
+    pco_ref w0 = igrp->dests.w[0];
+    pco_ref w1 = igrp->dests.w[1];
+@@ -251,7 +259,15 @@ enum pco_dst_variant pco_igrp_dest_variant(pco_igrp *igrp)
+    }
+ % endfor
+ 
+-   UNREACHABLE("");
++   return -1;
++}
++
++static inline
++enum pco_dst_variant pco_igrp_dest_variant(pco_igrp *igrp)
++{
++   int variant = pco_igrp_dest_variant_try(igrp);
++   assert(variant >= 0);
++   return variant;
+ }
+ 
+ % for encode_map in encode_maps.values():
+-- 
+2.43.0
+

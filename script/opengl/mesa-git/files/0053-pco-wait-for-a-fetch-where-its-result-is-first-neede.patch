@@ -1,0 +1,362 @@
+From 5c5e3764e5465b6f0fe3e81e2345016b4e04a1d0 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 08:26:11 +0200
+Subject: [PATCH 14/33] pco: wait for a fetch where its result is first needed
+
+Every load, sample and iterator was followed straight away by a wait on
+its dependent read counter, so a shader with two texture fetches paid
+the full memory latency twice, one after the other.
+
+Insert the wait in front of the first instruction that reads or writes
+the registers the fetch fills instead, and in front of any control flow,
+so independent fetches overlap. This has to run after register
+allocation: before it, the vectors that gather a result stand right
+behind the fetch and look like its first use, and only then are the
+registers a fetch lands in actually known.
+
+A spilled fetch result is stored right after the fetch, so the spiller
+now waits for the fetch itself when no wait follows it.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_ir.c       |   5 +-
+ src/imagination/pco/pco_ra.c       |  13 +-
+ src/imagination/pco/pco_schedule.c | 264 ++++++++++++++++++++++++++---
+ 3 files changed, 253 insertions(+), 29 deletions(-)
+
+diff --git a/src/imagination/pco/pco_ir.c b/src/imagination/pco/pco_ir.c
+index defcd0d..fec5bfb 100644
+--- a/src/imagination/pco/pco_ir.c
++++ b/src/imagination/pco/pco_ir.c
+@@ -49,13 +49,10 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+       PCO_PASS(progress, shader, pco_dce);
+    } while (progress);
+ 
+-   /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
+-    * time a drc result is used.
+-    */
+-   PCO_PASS(_, shader, pco_schedule);
+    PCO_PASS(_, shader, pco_pre_ra_legalize);
+    PCO_PASS(_, shader, pco_ra);
+    PCO_PASS(_, shader, pco_post_ra_legalize);
++   PCO_PASS(_, shader, pco_schedule);
+    PCO_PASS(_, shader, pco_end);
+    PCO_PASS(_, shader, pco_group_instrs);
+ 
+diff --git a/src/imagination/pco/pco_ra.c b/src/imagination/pco/pco_ra.c
+index 64c111a..c16881f 100644
+--- a/src/imagination/pco/pco_ra.c
++++ b/src/imagination/pco/pco_ra.c
+@@ -401,12 +401,21 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
+ 
+          *pdest = ctx->spill_data;
+ 
++         /* A fetch result is only there once its fence has been waited. */
+          pco_instr *next_instr = pco_next_instr(instr);
+-         if (next_instr && next_instr->op == PCO_OP_WDF)
++         if (next_instr && next_instr->op == PCO_OP_WDF) {
+             b.cursor = pco_cursor_after_instr(next_instr);
+-         else
++         } else {
+             b.cursor = pco_cursor_after_instr(instr);
+ 
++            pco_foreach_instr_src (psrc, instr) {
++               if (pco_ref_is_drc(*psrc)) {
++                  pco_wdf(&b, *psrc);
++                  break;
++               }
++            }
++         }
++
+          pco_st32(&b,
+                   ctx->spill_data,
+                   pco_ref_drc(PCO_DRC_0),
+diff --git a/src/imagination/pco/pco_schedule.c b/src/imagination/pco/pco_schedule.c
+index 2577096..39ad490 100644
+--- a/src/imagination/pco/pco_schedule.c
++++ b/src/imagination/pco/pco_schedule.c
+@@ -17,40 +17,258 @@
+ 
+ #include <stdbool.h>
+ 
++/* Loads waiting on a fence at once; past this they are drained in order. */
++#define PCO_MAX_PENDING_LOADS 16
++
++struct pending_load {
++   pco_instr *instr;
++   enum pco_drc drc;
++};
++
++struct sched_state {
++   struct pending_load loads[PCO_MAX_PENDING_LOADS];
++   unsigned num_loads;
++};
++
++/* Whether two register references overlap; anything indexed may hit any. */
++static bool refs_alias(pco_ref a, pco_ref b)
++{
++   if (pco_ref_is_idx_reg(a) || pco_ref_is_idx_reg(b))
++      return true;
++
++   if (!pco_ref_is_hwreg(a) || !pco_ref_is_hwreg(b))
++      return false;
++
++   if (a.reg_class != b.reg_class)
++      return false;
++
++   unsigned a_start = pco_ref_get_reg_index(a);
++   unsigned a_end = a_start + pco_ref_get_chans(a);
++   unsigned b_start = pco_ref_get_reg_index(b);
++   unsigned b_end = b_start + pco_ref_get_chans(b);
++
++   return a_start < b_end && b_start < a_end;
++}
++
++/*
++ * Whether an instruction reads or clobbers something a load is producing, or
++ * clobbers something the load is still reading: the address and coordinate
++ * registers of a fetch are consumed by the unit servicing it, not at issue,
++ * so they have to stay put until the fetch has landed.
++ */
++static bool touches_load(pco_instr *instr, pco_instr *load)
++{
++   pco_foreach_instr_dest (pldest, load) {
++      pco_foreach_instr_src (psrc, instr) {
++         if (refs_alias(*psrc, *pldest))
++            return true;
++      }
++
++      pco_foreach_instr_dest (pdest, instr) {
++         if (refs_alias(*pdest, *pldest))
++            return true;
++      }
++   }
++
++   pco_foreach_instr_src (plsrc, load) {
++      pco_foreach_instr_dest (pdest, instr) {
++         if (refs_alias(*pdest, *plsrc))
++            return true;
++      }
++   }
++
++   return false;
++}
++
++/* Control flow and other fences everything outstanding must land before. */
++static bool is_barrier(pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_BR:
++   case PCO_OP_BR_NEXT:
++   case PCO_OP_BR_SKIP_NEXT:
++   case PCO_OP_CNDST:
++   case PCO_OP_CNDEF:
++   case PCO_OP_CNDSM:
++   case PCO_OP_CNDLT:
++   case PCO_OP_CNDEND:
++   case PCO_OP_NOP:
++   case PCO_OP_WOP:
++   case PCO_OP_MUTEX:
++   case PCO_OP_SAVL:
++      return true;
++
++   default:
++      break;
++   }
++
++   return false;
++}
++
++static pco_ref *instr_drc(pco_instr *instr)
++{
++   pco_foreach_instr_src (psrc, instr) {
++      if (pco_ref_is_drc(*psrc))
++         return psrc;
++   }
++
++   return NULL;
++}
++
++/* Only results landing in plain registers can be waited for late. */
++static bool can_defer(pco_instr *instr)
++{
++   if (!instr->num_dests)
++      return false;
++
++   pco_foreach_instr_dest (pdest, instr) {
++      if (!pco_ref_is_hwreg(*pdest))
++         return false;
++   }
++
++   return true;
++}
++
++static void forget_drc(struct sched_state *state, enum pco_drc drc)
++{
++   unsigned kept = 0;
++
++   for (unsigned u = 0; u < state->num_loads; ++u) {
++      if (state->loads[u].drc != drc)
++         state->loads[kept++] = state->loads[u];
++   }
++
++   state->num_loads = kept;
++}
++
++static void wait_before(pco_builder *b,
++                        struct sched_state *state,
++                        pco_instr *instr,
++                        unsigned drc_mask)
++{
++   b->cursor = pco_cursor_before_instr(instr);
++
++   u_foreach_bit (drc, drc_mask) {
++      pco_wdf(b, pco_ref_drc(drc));
++      forget_drc(state, drc);
++   }
++}
++
++static unsigned pending_mask(const struct sched_state *state)
++{
++   unsigned mask = 0;
++
++   for (unsigned u = 0; u < state->num_loads; ++u)
++      mask |= BITFIELD_BIT(state->loads[u].drc);
++
++   return mask;
++}
++
+ /**
+- * \brief Schedules instructions and inserts waits.
++ * \brief Waits for a fetch as late as its result allows.
+  *
+- * \param[in,out] shader PCO shader.
+- * \return True if the pass made progress.
++ * A load or sample only has to land before the first instruction that
++ * touches its result, so several can be in flight together and hide each
++ * other's latency. Anything still outstanding is waited for at a control
++ * flow fence, or at the end of the block.
++ *
++ * Runs after register allocation so that the registers a fetch writes are
++ * known and vectors no longer stand in for their first use.
+  */
+-bool pco_schedule(pco_shader *shader)
++static bool schedule_block(pco_func *func, pco_block *block)
+ {
++   struct sched_state state = { 0 };
++   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+    bool progress = false;
+-   pco_builder b;
+ 
+-   pco_foreach_func_in_shader (func, shader) {
+-      pco_foreach_instr_in_func_safe (instr, func) {
+-         if (instr->op == PCO_OP_WDF || instr->op == PCO_OP_IDF)
+-            continue;
++   pco_foreach_instr_in_block_safe (instr, block) {
++      unsigned drc_mask = 0;
++      pco_ref *pdrc;
++
++      if (instr->op == PCO_OP_WDF) {
++         forget_drc(&state, pco_ref_get_drc(instr->src[0]));
++         continue;
++      }
++
++      if (instr->op == PCO_OP_IDF)
++         continue;
++
++      if (is_barrier(instr)) {
++         drc_mask = pending_mask(&state);
++      } else {
++         for (unsigned u = 0; u < state.num_loads; ++u) {
++            if (touches_load(instr, state.loads[u].instr))
++               drc_mask |= BITFIELD_BIT(state.loads[u].drc);
++         }
++      }
++
++      if (drc_mask) {
++         wait_before(&b, &state, instr, drc_mask);
++         progress = true;
++      }
+ 
+-         pco_foreach_instr_src (psrc, instr) {
+-            if (!pco_ref_is_drc(*psrc))
+-               continue;
++      pdrc = instr_drc(instr);
++      if (!pdrc)
++         continue;
+ 
+-            b = pco_builder_create(func, pco_cursor_after_instr(instr));
++      progress = true;
+ 
+-            if ((instr->op == PCO_OP_ST32 || instr->op == PCO_OP_ST32_REGBL) &&
+-                pco_instr_get_idf(instr)) {
+-               pco_ref addr = pco_ref_chans(instr->src[3], 2);
+-               pco_idf(&b, *psrc, addr);
+-               pco_instr_set_idf(instr, false);
+-            }
++      if ((instr->op == PCO_OP_ST32 || instr->op == PCO_OP_ST32_REGBL) &&
++          pco_instr_get_idf(instr)) {
++         pco_ref addr = pco_ref_chans(instr->src[3], 2);
+ 
+-            pco_wdf(&b, *psrc);
++         b.cursor = pco_cursor_after_instr(instr);
++         pco_idf(&b, *pdrc, addr);
++         pco_instr_set_idf(instr, false);
++         pco_wdf(&b, *pdrc);
++         continue;
++      }
+ 
+-            progress = true;
+-            break;
+-         }
++      if (!can_defer(instr)) {
++         b.cursor = pco_cursor_after_instr(instr);
++         pco_wdf(&b, *pdrc);
++         continue;
++      }
++
++      /* Full: drain the oldest fence so this one can queue up. */
++      if (state.num_loads == ARRAY_SIZE(state.loads)) {
++         b.cursor = pco_cursor_after_instr(instr);
++         pco_wdf(&b, pco_ref_drc(state.loads[0].drc));
++         forget_drc(&state, state.loads[0].drc);
++      }
++
++      state.loads[state.num_loads++] = (struct pending_load){
++         .instr = instr,
++         .drc = pco_ref_get_drc(*pdrc),
++      };
++   }
++
++   if (state.num_loads) {
++      unsigned mask = pending_mask(&state);
++
++      b.cursor = pco_cursor_after_instr(pco_last_instr(block));
++      u_foreach_bit (drc, mask)
++         pco_wdf(&b, pco_ref_drc(drc));
++
++      progress = true;
++   }
++
++   return progress;
++}
++
++/**
++ * \brief Schedules instructions and inserts waits.
++ *
++ * \param[in,out] shader PCO shader.
++ * \return True if the pass made progress.
++ */
++bool pco_schedule(pco_shader *shader)
++{
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      pco_foreach_block_in_func (block, func) {
++         progress |= schedule_block(func, block);
+       }
+    }
+ 
+-- 
+2.43.0
+

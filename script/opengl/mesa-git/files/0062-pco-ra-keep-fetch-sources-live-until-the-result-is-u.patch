@@ -1,0 +1,132 @@
+From 7edca89c469c5ea815628d4dd5346ea919c441fb Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 00:51:49 +0100
+Subject: [PATCH 23/33] pco/ra: keep fetch sources live until the result is
+ used
+
+The sampler and other fetch units read their source registers after the
+instruction has issued, so the late data fence placement can only be
+used if those registers are not handed to another value in between.
+RA freed them right after the fetch, so the scheduler had to wait for
+every fetch whose sources were reused by the next one.
+
+Extend the live range of fetch sources up to the first use of the fetch
+result (or the end of the block).
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_ra.c | 84 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/src/imagination/pco/pco_ra.c b/src/imagination/pco/pco_ra.c
+index c16881f..fe00442 100644
+--- a/src/imagination/pco/pco_ra.c
++++ b/src/imagination/pco/pco_ra.c
+@@ -30,6 +30,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ /** Live range of an SSA variable. */
+ struct live_range {
+@@ -118,6 +119,87 @@ static void pco_extend_live_range(pco_ref origin,
+    }
+ }
+ 
++/* Whether an instruction is a fetch whose result can be waited for late. */
++static bool is_deferred_fetch(pco_instr *instr)
++{
++   if (!instr->num_dests)
++      return false;
++
++   pco_foreach_instr_src (psrc, instr) {
++      if (pco_ref_is_drc(*psrc))
++         return true;
++   }
++
++   return false;
++}
++
++/*
++ * The unit servicing a fetch reads its address and coordinate registers after
++ * issue, so they must not be reused before the fetch has landed. Keep them
++ * live until the result is first needed; otherwise every fetch whose
++ * registers get recycled by the next one has to be waited for on the spot.
++ */
++static void extend_fetch_sources(pco_func *func,
++                                 struct hash_table_u64 *overrides,
++                                 struct live_range *live_ranges,
++                                 unsigned num_ssas)
++{
++   unsigned *first_use = malloc(num_ssas * sizeof(*first_use));
++   bool any = false;
++
++   pco_foreach_instr_in_func (instr, func) {
++      if (is_deferred_fetch(instr)) {
++         any = true;
++         break;
++      }
++   }
++
++   if (!any || !first_use) {
++      free(first_use);
++      return;
++   }
++
++   memset(first_use, 0xff, num_ssas * sizeof(*first_use));
++
++   /* Look through the comps that split a result to their own uses. */
++   pco_foreach_instr_in_func_rev (instr, func) {
++      unsigned use = instr->index;
++
++      if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->dest[0]) &&
++          first_use[instr->dest[0].val] != ~0U) {
++         use = first_use[instr->dest[0].val];
++      }
++
++      pco_foreach_instr_src_ssa (psrc, instr) {
++         first_use[psrc->val] = MIN2(first_use[psrc->val], use);
++      }
++   }
++
++   pco_foreach_instr_in_func (instr, func) {
++      if (!is_deferred_fetch(instr))
++         continue;
++
++      unsigned until = pco_last_instr(instr->parent_block)->index;
++
++      pco_foreach_instr_dest_ssa (pdest, instr) {
++         until = MIN2(until, first_use[pdest->val]);
++      }
++
++      pco_foreach_instr_src_ssa (psrc, instr) {
++         pco_ref src = *psrc;
++         struct vec_override *override =
++            _mesa_hash_table_u64_search(overrides, src.val);
++
++         if (override)
++            src = override->ref;
++
++         live_ranges[src.val].end = MAX2(live_ranges[src.val].end, until);
++      }
++   }
++
++   free(first_use);
++}
++
+ typedef struct _pco_use {
+    pco_instr *instr;
+    pco_ref *ref;
+@@ -767,6 +849,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
+       pco_extend_live_range(src_vec, dest, instr, overrides, live_ranges);
+    }
+ 
++   extend_fetch_sources(func, overrides, live_ranges, num_ssas);
++
+    /* Extend lifetimes of vars in loops. */
+    pco_foreach_loop_in_func (loop, func) {
+       pco_block *prologue_block =
+-- 
+2.43.0
+

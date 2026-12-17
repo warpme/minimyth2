@@ -1,0 +1,1194 @@
+From d4c2557e35f0d55c3da094d8cb5f3957b9938aa1 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 06:06:57 +0100
+Subject: [PATCH 33/33] pvr: compress color render targets
+
+Twiddled 2D color attachments with 8-bit RGBA or RGB10A2 formats are
+stored losslessly compressed in 8x8 blocks, with the block headers in
+front of the data. This reduces the memory bandwidth of rendering and
+sampling them.
+
+The hardware always writes whole blocks and zeroes the pixels outside
+the clip rectangle, so render areas and transfers which cut blocks
+first load the surrounding pixels. Dynamic rendering loads such
+attachments and clears them with a draw, render passes save the cut
+blocks before the render and restore them after it, and transfers go
+through a linear copy of the affected blocks.
+
+The transfer queue sporadically misreads compressed RGB10A2 through
+its float path at low clocks, so compressed images are read with
+integer formats and other reads of them go through a raw copy. Copies
+between compressed images of different formats go through memory.
+
+Compression can be disabled with PVR_DEBUG=nofbc.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/common/pvr_debug.c            |   2 +
+ src/imagination/common/pvr_debug.h            |   1 +
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c  | 547 +++++++++++++++++-
+ src/imagination/vulkan/pvr_arch_image.c       |   1 +
+ src/imagination/vulkan/pvr_arch_job_common.c  |   6 +
+ .../vulkan/pvr_arch_job_transfer.c            |  26 +-
+ src/imagination/vulkan/pvr_arch_mrt.c         |   5 +-
+ src/imagination/vulkan/pvr_arch_tex_state.c   |   6 +
+ src/imagination/vulkan/pvr_cmd_buffer.h       |   4 +
+ src/imagination/vulkan/pvr_hw_pass.h          |   3 +
+ src/imagination/vulkan/pvr_image.c            |  90 +++
+ src/imagination/vulkan/pvr_image.h            |  62 ++
+ src/imagination/vulkan/pvr_job_common.h       |   1 +
+ src/imagination/vulkan/pvr_tex_state.h        |   1 +
+ src/imagination/vulkan/rogue/pvr_blit.c       |  73 +++
+ 15 files changed, 823 insertions(+), 5 deletions(-)
+
+diff --git a/src/imagination/common/pvr_debug.c b/src/imagination/common/pvr_debug.c
+index e910f4b..bb1b74c 100644
+--- a/src/imagination/common/pvr_debug.c
++++ b/src/imagination/common/pvr_debug.c
+@@ -38,6 +38,8 @@ static const struct debug_named_value debug_control[] = {
+      "Dump descriptor set and pipeline layouts." },
+    { "info", PVR_DEBUG_INFO,
+      "Display information about the driver and device." },
++   { "nofbc", PVR_DEBUG_NO_FBC,
++     "Disable frame buffer compression." },
+    DEBUG_NAMED_VALUE_END
+ };
+ /* clang-format on */
+diff --git a/src/imagination/common/pvr_debug.h b/src/imagination/common/pvr_debug.h
+index 33d2242..fdcfd4a 100644
+--- a/src/imagination/common/pvr_debug.h
++++ b/src/imagination/common/pvr_debug.h
+@@ -38,6 +38,7 @@ extern uint32_t PVR_DEBUG;
+ #define PVR_DEBUG_TRACK_BOS BITFIELD_BIT(1)
+ #define PVR_DEBUG_VK_DUMP_DESCRIPTOR_SET_LAYOUT BITFIELD_BIT(2)
+ #define PVR_DEBUG_INFO BITFIELD_BIT(3)
++#define PVR_DEBUG_NO_FBC BITFIELD_BIT(4)
+ 
+ void pvr_process_debug_variable(void);
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index a53626f..4deab2d 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -1205,6 +1205,7 @@ static void pvr_setup_pbe_state(
+    }
+ 
+    surface_params.mem_layout = image->memlayout;
++   surface_params.fbc = image->fbc;
+    surface_params.stride = pvr_stride_from_pitch(level_pitch, iview->vk.format);
+    surface_params.depth = iview->vk.extent.depth;
+    surface_params.width = iview->vk.extent.width;
+@@ -1260,6 +1261,24 @@ static void pvr_setup_pbe_state(
+ 
+ #undef PVR_DEC_IF_NOT_ZERO
+ 
++   /* Blocks cut by the render area have their other pixels loaded, see
++    * pvr_dynamic_rendering_output_attachments_setup().
++    */
++   if (image->fbc) {
++      render_params.min_x_clip =
++         ROUND_DOWN_TO(render_params.min_x_clip, PVR_FBC_BLOCK_SIZE);
++      render_params.min_y_clip =
++         ROUND_DOWN_TO(render_params.min_y_clip, PVR_FBC_BLOCK_SIZE);
++      render_params.max_x_clip =
++         MIN2(ALIGN_POT(render_params.max_x_clip + 1, PVR_FBC_BLOCK_SIZE),
++              image->vk.extent.width) -
++         1;
++      render_params.max_y_clip =
++         MIN2(ALIGN_POT(render_params.max_y_clip + 1, PVR_FBC_BLOCK_SIZE),
++              image->vk.extent.height) -
++         1;
++   }
++
+    render_params.slice = iview->vk.storage.z_slice_offset;
+ 
+    render_params.mrt_index = mrt_index;
+@@ -4316,6 +4335,244 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
+    return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+ }
+ 
++static VkResult
++pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
++                                    uint32_t src_stage_mask,
++                                    uint32_t dst_stage_mask);
++
++static inline VkRect2D
++pvr_rect_from_bounds(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
++{
++   return (VkRect2D){
++      .offset = { x0, y0 },
++      .extent = { x1 - x0, y1 - y0 },
++   };
++}
++
++/* Returns the block aligned rectangles holding the pixels of the blocks the
++ * render area cuts.
++ */
++static uint32_t pvr_fbc_border_rects(const struct pvr_image *image,
++                                     const VkRect2D *area,
++                                     VkRect2D rects[static 4])
++{
++   const uint32_t x0 = area->offset.x;
++   const uint32_t y0 = area->offset.y;
++   const uint32_t x1 = x0 + area->extent.width;
++   const uint32_t y1 = y0 + area->extent.height;
++   const uint32_t bx0 = ROUND_DOWN_TO(x0, PVR_FBC_BLOCK_SIZE);
++   const uint32_t by0 = ROUND_DOWN_TO(y0, PVR_FBC_BLOCK_SIZE);
++   const uint32_t bx1 =
++      MIN2(ALIGN_POT(x1, PVR_FBC_BLOCK_SIZE), image->vk.extent.width);
++   const uint32_t by1 =
++      MIN2(ALIGN_POT(y1, PVR_FBC_BLOCK_SIZE), image->vk.extent.height);
++   uint32_t count = 0;
++
++   if (!area->extent.width || !area->extent.height)
++      return 0;
++
++   if (y0 != by0) {
++      rects[count++] =
++         pvr_rect_from_bounds(bx0,
++                              by0,
++                              bx1,
++                              MIN2(by0 + PVR_FBC_BLOCK_SIZE, by1));
++   }
++
++   if (y1 != by1) {
++      rects[count++] =
++         pvr_rect_from_bounds(bx0,
++                              ROUND_DOWN_TO(y1, PVR_FBC_BLOCK_SIZE),
++                              bx1,
++                              by1);
++   }
++
++   if (x0 != bx0) {
++      rects[count++] = pvr_rect_from_bounds(bx0,
++                                            by0,
++                                            MIN2(bx0 + PVR_FBC_BLOCK_SIZE, bx1),
++                                            by1);
++   }
++
++   if (x1 != bx1) {
++      rects[count++] =
++         pvr_rect_from_bounds(ROUND_DOWN_TO(x1, PVR_FBC_BLOCK_SIZE),
++                              by0,
++                              bx1,
++                              by1);
++   }
++
++   return count;
++}
++
++static VkBufferImageCopy2
++pvr_fbc_border_region(const struct pvr_image_view *iview,
++                      uint32_t stride,
++                      const VkRect2D *rect)
++{
++   return (VkBufferImageCopy2){
++      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
++      .bufferRowLength = stride,
++      .imageSubresource = {
++         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++         .mipLevel = iview->vk.base_mip_level,
++         .baseArrayLayer = iview->vk.base_array_layer,
++         .layerCount = 1U,
++      },
++      .imageOffset = { rect->offset.x, rect->offset.y, 0 },
++      .imageExtent = { rect->extent.width, rect->extent.height, 1U },
++   };
++}
++
++static VkResult pvr_fbc_border_copy(struct pvr_cmd_buffer *cmd_buffer,
++                                    const struct pvr_image_view *iview,
++                                    const VkRect2D *rect,
++                                    pvr_dev_addr_t addr,
++                                    bool restore)
++{
++   const struct pvr_image *image = pvr_image_view_get_image(iview);
++   const VkRect2D *area = &cmd_buffer->state.render_pass_info.render_area;
++   const uint32_t stride = ALIGN_POT(rect->extent.width, PVR_FBC_BLOCK_SIZE);
++   const VkFormat read_format = pvr_image_fbc_read_format(image);
++   const VkFormat format = pvr_image_fbc_copy_format(image);
++   VkBufferImageCopy2 region;
++   VkResult result;
++
++   if (restore) {
++      /* Merge the rendered pixels into the saved ones. */
++      const uint32_t x0 = MAX2(rect->offset.x, area->offset.x);
++      const uint32_t y0 = MAX2(rect->offset.y, area->offset.y);
++      const uint32_t x1 = MIN2(rect->offset.x + rect->extent.width,
++                               area->offset.x + area->extent.width);
++      const uint32_t y1 = MIN2(rect->offset.y + rect->extent.height,
++                               area->offset.y + area->extent.height);
++      const VkRect2D inner = pvr_rect_from_bounds(x0, y0, x1, y1);
++      const uint64_t offset =
++         ((y0 - rect->offset.y) * stride + x0 - rect->offset.x) * 4U;
++
++      region = pvr_fbc_border_region(iview, stride, &inner);
++      result = pvr_copy_image_to_buffer_region_format(
++         cmd_buffer,
++         image,
++         PVR_DEV_ADDR_OFFSET(addr, offset),
++         1U,
++         &region,
++         read_format,
++         read_format);
++      if (result != VK_SUCCESS)
++         return result;
++
++      region = pvr_fbc_border_region(iview, stride, rect);
++      return pvr_copy_buffer_to_image_region_format(cmd_buffer,
++                                                    addr,
++                                                    1U,
++                                                    image,
++                                                    &region,
++                                                    format,
++                                                    format,
++                                                    0U);
++   }
++
++   region = pvr_fbc_border_region(iview, stride, rect);
++   return pvr_copy_image_to_buffer_region_format(cmd_buffer,
++                                                 image,
++                                                 addr,
++                                                 1U,
++                                                 &region,
++                                                 read_format,
++                                                 read_format);
++}
++
++/* Compressed blocks are always written whole, so the parts of them outside
++ * the render area are saved before a render pass which doesn't load the
++ * attachment, and restored after it.
++ */
++static VkResult pvr_cmd_buffer_fbc_borders(struct pvr_cmd_buffer *cmd_buffer,
++                                           bool restore)
++{
++   struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
++   const struct pvr_render_pass *pass = info->pass;
++   pvr_dev_addr_t addr;
++   uint64_t size = 0;
++   VkResult result;
++
++   for (uint32_t i = 0; i < pass->attachment_count && !restore; i++) {
++      const struct pvr_image *image =
++         pvr_image_view_get_image(info->attachments[i]);
++      VkRect2D rects[4];
++      uint32_t count;
++
++      if (!image->fbc ||
++          pass->attachments[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
++         continue;
++      }
++
++      count = pvr_fbc_border_rects(image, &info->render_area, rects);
++      for (uint32_t j = 0; j < count; j++) {
++         size +=
++            (uint64_t)ALIGN_POT(rects[j].extent.width, PVR_FBC_BLOCK_SIZE) *
++            rects[j].extent.height * 4U;
++      }
++   }
++
++   if (!restore) {
++      if (!size)
++         return VK_SUCCESS;
++
++      result =
++         pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
++                                       cmd_buffer->device->heaps.general_heap,
++                                       size,
++                                       &info->fbc_border_bo);
++      if (result != VK_SUCCESS)
++         return result;
++   } else if (!info->fbc_border_bo) {
++      return VK_SUCCESS;
++   }
++
++   result =
++      pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
++                                          PVR_PIPELINE_STAGE_ALL_BITS,
++                                          PVR_PIPELINE_STAGE_TRANSFER_BIT);
++   if (result != VK_SUCCESS)
++      return result;
++
++   addr = info->fbc_border_bo->dev_addr;
++
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct pvr_image *image =
++         pvr_image_view_get_image(info->attachments[i]);
++      VkRect2D rects[4];
++      uint32_t count;
++
++      if (!image->fbc ||
++          pass->attachments[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
++         continue;
++      }
++
++      count = pvr_fbc_border_rects(image, &info->render_area, rects);
++      for (uint32_t j = 0; j < count; j++) {
++         result = pvr_fbc_border_copy(cmd_buffer,
++                                      info->attachments[i],
++                                      &rects[j],
++                                      addr,
++                                      restore);
++         if (result != VK_SUCCESS)
++            return result;
++
++         addr = PVR_DEV_ADDR_OFFSET(addr,
++                                    (uint64_t)ALIGN_POT(rects[j].extent.width,
++                                                        PVR_FBC_BLOCK_SIZE) *
++                                       rects[j].extent.height * 4U);
++      }
++   }
++
++   return pvr_cmd_buffer_insert_barrier_event(
++      cmd_buffer,
++      PVR_PIPELINE_STAGE_TRANSFER_BIT,
++      restore ? PVR_PIPELINE_STAGE_ALL_BITS : PVR_PIPELINE_STAGE_FRAG_BIT);
++}
++
+ void PVR_PER_ARCH(CmdBeginRenderPass2)(
+    VkCommandBuffer commandBuffer,
+    const VkRenderPassBeginInfo *pRenderPassBeginInfo,
+@@ -4355,6 +4612,12 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
+    if (result != VK_SUCCESS)
+       return;
+ 
++   result = pvr_cmd_buffer_fbc_borders(cmd_buffer, false);
++   if (result != VK_SUCCESS) {
++      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
++      return;
++   }
++
+    result =
+       pvr_render_targets_init_for_render(cmd_buffer->device, pass, framebuffer);
+    if (result != VK_SUCCESS) {
+@@ -4505,6 +4768,15 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
+       attachment->load_op = attachment_info->loadOp;
+       attachment->store_op = attachment_info->storeOp;
+       attachment->resolve_mode = attachment_info->resolveMode;
++
++      /* Compressed blocks are stored whole, so the pixels the render area
++       * leaves out of them have to be loaded. Clears are drawn then.
++       */
++      if (image->fbc &&
++          !pvr_image_fbc_rect_aligned(image, &pRenderingInfo->renderArea) &&
++          attachment->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
++         attachment->load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
++      }
+       attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+       attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+       attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
+@@ -4688,8 +4960,14 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
+ 
+       if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+           attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
++         const struct pvr_image *image =
++            pvr_image_view_get_image(state->render_pass_info.attachments[i]);
++
+          dr_info->hw_render.color_init[init_setup_idx].index = i;
+          dr_info->hw_render.color_init[init_setup_idx].op = attachment->load_op;
++         dr_info->hw_render.color_init[init_setup_idx].clear_by_draw =
++            image->fbc &&
++            !pvr_image_fbc_rect_aligned(image, &pRenderingInfo->renderArea);
+          dr_info->hw_render.init_setup.mrt_resources[init_setup_idx] =
+             mrt_setup.mrt_resources[color_idx];
+          init_setup_idx++;
+@@ -5542,9 +5820,9 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
+    return VK_SUCCESS;
+ }
+ 
+-VkResult
+-pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
+-                                     struct pvr_transfer_cmd *transfer_cmd)
++static VkResult
++pvr_cmd_buffer_queue_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
++                                  struct pvr_transfer_cmd *transfer_cmd)
+ {
+    struct pvr_sub_cmd_transfer *sub_cmd;
+    VkResult result;
+@@ -5561,6 +5839,263 @@ pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
+    return VK_SUCCESS;
+ }
+ 
++static struct pvr_transfer_cmd *
++pvr_fbc_copy_cmd_create(struct pvr_cmd_buffer *cmd_buffer,
++                        const struct pvr_transfer_cmd_surface *src,
++                        const VkRect2D *src_rect,
++                        const struct pvr_transfer_cmd_surface *dst,
++                        const VkRect2D *dst_rect)
++{
++   struct pvr_transfer_cmd *cmd = vk_zalloc(&cmd_buffer->vk.pool->alloc,
++                                            sizeof(*cmd),
++                                            8U,
++                                            VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!cmd)
++      return NULL;
++
++   cmd->cmd_buffer = cmd_buffer;
++   cmd->source_count = 1U;
++   cmd->sources[0].surface = *src;
++   cmd->sources[0].filter = PVR_FILTER_POINT;
++   cmd->sources[0].resolve_op = PVR_RESOLVE_BLEND;
++   cmd->sources[0].addr_mode = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
++   cmd->sources[0].mapping_count = 1U;
++   cmd->sources[0].mappings[0].src_rect = *src_rect;
++   cmd->sources[0].mappings[0].dst_rect = *dst_rect;
++   cmd->dst = *dst;
++   cmd->scissor = *dst_rect;
++
++   return cmd;
++}
++
++/* Compressed blocks are always written whole, so a transfer cutting them
++ * goes to a linear copy of the blocks, which is then written back.
++ */
++static VkResult
++pvr_cmd_buffer_add_fbc_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
++                                    struct pvr_transfer_cmd *transfer_cmd)
++{
++   struct pvr_transfer_cmd_surface *dst = &transfer_cmd->dst;
++   const VkRect2D *scissor = &transfer_cmd->scissor;
++   const uint32_t x0 = ROUND_DOWN_TO(scissor->offset.x, PVR_FBC_BLOCK_SIZE);
++   const uint32_t y0 = ROUND_DOWN_TO(scissor->offset.y, PVR_FBC_BLOCK_SIZE);
++   const VkRect2D rect = {
++      .offset = { x0, y0 },
++      .extent = {
++         MIN2(ALIGN_POT(scissor->offset.x + scissor->extent.width,
++                        PVR_FBC_BLOCK_SIZE),
++              dst->width) - x0,
++         MIN2(ALIGN_POT(scissor->offset.y + scissor->extent.height,
++                        PVR_FBC_BLOCK_SIZE),
++              dst->height) - y0,
++      },
++   };
++   const VkRect2D tmp_rect = { .extent = rect.extent };
++   const uint32_t stride = ALIGN_POT(rect.extent.width, PVR_FBC_BLOCK_SIZE);
++   struct pvr_transfer_cmd_surface image = *dst;
++   struct pvr_transfer_cmd_surface image_read;
++   struct pvr_transfer_cmd *save, *restore;
++   struct pvr_transfer_cmd_surface tmp;
++   struct pvr_suballoc_bo *tmp_bo;
++   VkResult result;
++
++   assert(vk_format_get_blocksize(dst->vk_format) == 4U);
++
++   result =
++      pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
++                                    cmd_buffer->device->heaps.general_heap,
++                                    (uint64_t)stride * rect.extent.height * 4U,
++                                    &tmp_bo);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (dst->vk_format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++      image.vk_format = VK_FORMAT_R8G8B8A8_UINT;
++
++   image_read = image;
++   image_read.vk_format = pvr_fbc_read_format(image.vk_format);
++
++   tmp = (struct pvr_transfer_cmd_surface){
++      .dev_addr = tmp_bo->dev_addr,
++      .width = rect.extent.width,
++      .height = rect.extent.height,
++      .depth = 1U,
++      .stride = stride,
++      .vk_format = image.vk_format,
++      .mem_layout = PVR_MEMLAYOUT_LINEAR,
++      .sample_count = 1U,
++   };
++
++   tmp.vk_format = image_read.vk_format;
++   save =
++      pvr_fbc_copy_cmd_create(cmd_buffer, &image_read, &rect, &tmp, &tmp_rect);
++   tmp.vk_format = image.vk_format;
++   restore =
++      pvr_fbc_copy_cmd_create(cmd_buffer, &tmp, &tmp_rect, &image, &rect);
++   if (!save || !restore) {
++      vk_free(&cmd_buffer->vk.pool->alloc, save);
++      vk_free(&cmd_buffer->vk.pool->alloc, restore);
++      return vk_command_buffer_set_error(&cmd_buffer->vk,
++                                         VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   tmp.vk_format = dst->vk_format;
++   *dst = tmp;
++
++   transfer_cmd->scissor.offset.x -= x0;
++   transfer_cmd->scissor.offset.y -= y0;
++
++   for (uint32_t i = 0U; i < transfer_cmd->source_count; i++) {
++      struct pvr_transfer_cmd_source *src = &transfer_cmd->sources[i];
++
++      for (uint32_t j = 0U; j < src->mapping_count; j++) {
++         src->mappings[j].dst_rect.offset.x -= x0;
++         src->mappings[j].dst_rect.offset.y -= y0;
++      }
++   }
++
++   result = pvr_cmd_buffer_queue_transfer_cmd(cmd_buffer, save);
++   if (result != VK_SUCCESS) {
++      vk_free(&cmd_buffer->vk.pool->alloc, save);
++      vk_free(&cmd_buffer->vk.pool->alloc, restore);
++      return result;
++   }
++
++   result = pvr_cmd_buffer_queue_transfer_cmd(cmd_buffer, transfer_cmd);
++   if (result != VK_SUCCESS) {
++      vk_free(&cmd_buffer->vk.pool->alloc, restore);
++      return result;
++   }
++
++   result = pvr_cmd_buffer_queue_transfer_cmd(cmd_buffer, restore);
++   if (result != VK_SUCCESS)
++      vk_free(&cmd_buffer->vk.pool->alloc, restore);
++
++   return result;
++}
++
++/* Sources which have to be read with a format the compressed data is not
++ * read reliably with are first copied out raw.
++ */
++static VkResult
++pvr_cmd_buffer_stage_fbc_sources(struct pvr_cmd_buffer *cmd_buffer,
++                                 struct pvr_transfer_cmd *transfer_cmd)
++{
++   for (uint32_t i = 0U; i < transfer_cmd->source_count; i++) {
++      struct pvr_transfer_cmd_source *src = &transfer_cmd->sources[i];
++      struct pvr_transfer_cmd_surface *surface = &src->surface;
++      int32_t x0 = 0, y0 = 0;
++      int32_t x1 = surface->width, y1 = surface->height;
++      struct pvr_transfer_cmd_surface raw, tmp;
++      struct pvr_transfer_cmd *copy;
++      struct pvr_suballoc_bo *tmp_bo;
++      VkRect2D rect, tmp_rect;
++      uint32_t stride;
++      VkResult result;
++
++      if (!surface->fbc ||
++          surface->vk_format == pvr_fbc_read_format(surface->vk_format)) {
++         continue;
++      }
++
++      if (src->mapping_count) {
++         x0 = y0 = INT32_MAX;
++         x1 = y1 = INT32_MIN;
++
++         for (uint32_t j = 0U; j < src->mapping_count; j++) {
++            const VkRect2D *r = &src->mappings[j].src_rect;
++
++            x0 = MIN2(x0, r->offset.x);
++            y0 = MIN2(y0, r->offset.y);
++            x1 = MAX2(x1, r->offset.x + (int32_t)r->extent.width);
++            y1 = MAX2(y1, r->offset.y + (int32_t)r->extent.height);
++         }
++
++         /* Keep the neighbours of the edge pixels for filtering. */
++         x0 = MAX2(x0 - 1, 0);
++         y0 = MAX2(y0 - 1, 0);
++         x1 = MIN2(x1 + 1, (int32_t)surface->width);
++         y1 = MIN2(y1 + 1, (int32_t)surface->height);
++      }
++
++      if (x0 >= x1 || y0 >= y1)
++         continue;
++
++      rect = (VkRect2D){
++         .offset = { x0, y0 },
++         .extent = { x1 - x0, y1 - y0 },
++      };
++      tmp_rect = (VkRect2D){ .extent = rect.extent };
++      stride = ALIGN_POT(rect.extent.width, PVR_FBC_BLOCK_SIZE);
++
++      result = pvr_arch_cmd_buffer_alloc_mem(
++         cmd_buffer,
++         cmd_buffer->device->heaps.general_heap,
++         (uint64_t)stride * rect.extent.height *
++            vk_format_get_blocksize(surface->vk_format),
++         &tmp_bo);
++      if (result != VK_SUCCESS)
++         return result;
++
++      raw = *surface;
++      raw.vk_format = pvr_fbc_read_format(surface->vk_format);
++
++      tmp = (struct pvr_transfer_cmd_surface){
++         .dev_addr = tmp_bo->dev_addr,
++         .width = rect.extent.width,
++         .height = rect.extent.height,
++         .depth = 1U,
++         .stride = stride,
++         .vk_format = raw.vk_format,
++         .mem_layout = PVR_MEMLAYOUT_LINEAR,
++         .sample_count = 1U,
++      };
++
++      copy = pvr_fbc_copy_cmd_create(cmd_buffer, &raw, &rect, &tmp, &tmp_rect);
++      if (!copy) {
++         return vk_command_buffer_set_error(&cmd_buffer->vk,
++                                            VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++
++      result = pvr_cmd_buffer_queue_transfer_cmd(cmd_buffer, copy);
++      if (result != VK_SUCCESS) {
++         vk_free(&cmd_buffer->vk.pool->alloc, copy);
++         return result;
++      }
++
++      tmp.vk_format = surface->vk_format;
++      *surface = tmp;
++
++      for (uint32_t j = 0U; j < src->mapping_count; j++) {
++         src->mappings[j].src_rect.offset.x -= x0;
++         src->mappings[j].src_rect.offset.y -= y0;
++      }
++   }
++
++   return VK_SUCCESS;
++}
++
++VkResult
++pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
++                                     struct pvr_transfer_cmd *transfer_cmd)
++{
++   VkResult result;
++
++   result = pvr_cmd_buffer_stage_fbc_sources(cmd_buffer, transfer_cmd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (transfer_cmd->dst.fbc && transfer_cmd->scissor.extent.width &&
++       transfer_cmd->scissor.extent.height &&
++       !pvr_fbc_rect_aligned(transfer_cmd->dst.width,
++                             transfer_cmd->dst.height,
++                             &transfer_cmd->scissor)) {
++      return pvr_cmd_buffer_add_fbc_transfer_cmd(cmd_buffer, transfer_cmd);
++   }
++
++   return pvr_cmd_buffer_queue_transfer_cmd(cmd_buffer, transfer_cmd);
++}
++
+ static VkResult
+ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
+                          const struct pvr_graphics_pipeline *const gfx_pipeline)
+@@ -9751,6 +10286,12 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
+    if (result != VK_SUCCESS)
+       return;
+ 
++   result = pvr_cmd_buffer_fbc_borders(cmd_buffer, true);
++   if (result != VK_SUCCESS) {
++      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
++      return;
++   }
++
+    /* Save the required fields before clearing render_pass_info struct. */
+    attachments = state->render_pass_info.attachments;
+    clear_values = state->render_pass_info.clear_values;
+diff --git a/src/imagination/vulkan/pvr_arch_image.c b/src/imagination/vulkan/pvr_arch_image.c
+index f16217f..386951b 100644
+--- a/src/imagination/vulkan/pvr_arch_image.c
++++ b/src/imagination/vulkan/pvr_arch_image.c
+@@ -117,6 +117,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
+    info.stride = plane->physical_extent.width;
+    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
+    info.mem_layout = image->memlayout;
++   info.fbc = image->fbc;
+    info.flags = 0;
+    info.sample_count = image->vk.samples;
+    info.addr = image->dev_addr;
+diff --git a/src/imagination/vulkan/pvr_arch_job_common.c b/src/imagination/vulkan/pvr_arch_job_common.c
+index f420deb..86b535c 100644
+--- a/src/imagination/vulkan/pvr_arch_job_common.c
++++ b/src/imagination/vulkan/pvr_arch_job_common.c
+@@ -175,6 +175,12 @@ void pvr_arch_pbe_pack_state(
+                        ROGUE_PBESTATE_REG_WORD0_LINESTRIDE_UNIT_SIZE;
+       reg.minclip_x = render_params->min_x_clip;
+ 
++      if (surface_params->fbc) {
++         assert(surface_params->mem_layout == PVR_MEMLAYOUT_TWIDDLED);
++         reg.compression = ROGUE_PBESTATE_COMPRESSION_ENABLED;
++         reg.compress_size = ROGUE_PBESTATE_COMPRESS_SIZE_BLOCK_8X8;
++      }
++
+       /* r, y or depth*/
+       switch (surface_params->swizzle[0]) {
+       case PIPE_SWIZZLE_X:
+diff --git a/src/imagination/vulkan/pvr_arch_job_transfer.c b/src/imagination/vulkan/pvr_arch_job_transfer.c
+index 7a36ea9..7bae7e4 100644
+--- a/src/imagination/vulkan/pvr_arch_job_transfer.c
++++ b/src/imagination/vulkan/pvr_arch_job_transfer.c
+@@ -732,6 +732,8 @@ pvr_pbe_setup_codegen_defaults(const struct pvr_device_info *dev_info,
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   surface_params->fbc = dst->fbc;
++
+    surface_params->z_only_render = false;
+    surface_params->depth = dst->depth;
+    surface_params->down_scale = state->down_scale;
+@@ -1548,6 +1550,8 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   info.fbc = surface->fbc;
++
+    if (state->custom_mapping.texel_extend_dst > 1U) {
+       info.extent.width /= state->custom_mapping.texel_extend_dst;
+       info.stride /= state->custom_mapping.texel_extend_dst;
+@@ -5478,7 +5482,18 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
+                int_cmd.sources[0].surface.vk_format = VK_FORMAT_R8G8B8_UINT;
+                break;
+             case 32U:
+-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R32_UINT;
++               /* Compressed surfaces have to keep their components. */
++               if (src->surface.fbc || transfer_cmd->dst.fbc) {
++                  if (int_cmd.dst.vk_format !=
++                         VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
++                      int_cmd.dst.vk_format !=
++                         VK_FORMAT_A2B10G10R10_UINT_PACK32) {
++                     int_cmd.sources[0].surface.vk_format =
++                        VK_FORMAT_R8G8B8A8_UINT;
++                  }
++               } else {
++                  int_cmd.sources[0].surface.vk_format = VK_FORMAT_R32_UINT;
++               }
+                break;
+             case 48U:
+                int_cmd.sources[0].surface.vk_format = VK_FORMAT_R16G16B16_UINT;
+@@ -5508,6 +5523,15 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
+ 
+       if (state->custom_mapping.texel_extend_src > 1U)
+          state->custom_mapping.texel_extend_dst = 1U;
++
++      /* Compressed surfaces can't change their texel size or stride. */
++      if (((active_cmd->dst.fbc || (active_cmd->source_count > 0U &&
++                                    active_cmd->sources[0].surface.fbc)) &&
++           (state->custom_mapping.texel_extend_src > 1U ||
++            state->custom_mapping.texel_extend_dst > 1U)) ||
++          (active_cmd->dst.fbc && state->custom_mapping.double_stride)) {
++         return vk_error(ctx->device, VK_ERROR_FORMAT_NOT_SUPPORTED);
++      }
+    }
+ 
+    if (state->custom_mapping.pass_count > 0U) {
+diff --git a/src/imagination/vulkan/pvr_arch_mrt.c b/src/imagination/vulkan/pvr_arch_mrt.c
+index 9d6ecae..4eb86d2 100644
+--- a/src/imagination/vulkan/pvr_arch_mrt.c
++++ b/src/imagination/vulkan/pvr_arch_mrt.c
+@@ -340,7 +340,10 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
+ 
+       switch (color_init->op) {
+       case VK_ATTACHMENT_LOAD_OP_CLEAR:
+-         load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
++         if (color_init->clear_by_draw)
++            load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
++         else
++            load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
+          break;
+       case VK_ATTACHMENT_LOAD_OP_LOAD:
+          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
+diff --git a/src/imagination/vulkan/pvr_arch_tex_state.c b/src/imagination/vulkan/pvr_arch_tex_state.c
+index 8233913..7863d3c 100644
+--- a/src/imagination/vulkan/pvr_arch_tex_state.c
++++ b/src/imagination/vulkan/pvr_arch_tex_state.c
+@@ -312,6 +312,12 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
+              vk_format_is_compressed(info->format))
+             word1.tpu_image_state_v2_compression_mode =
+                ROGUE_TEXSTATE_COMPRESSION_MODE_TPU;
++
++         if (info->fbc) {
++            assert(PVR_HAS_FEATURE(dev_info, tpu_image_state_v2));
++            word1.tpu_image_state_v2_compression_mode =
++               ROGUE_TEXSTATE_COMPRESSION_MODE_FB_DIRECT_8X8;
++         }
+       }
+    }
+ 
+diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
+index b3d3926..5d22115 100644
+--- a/src/imagination/vulkan/pvr_cmd_buffer.h
++++ b/src/imagination/vulkan/pvr_cmd_buffer.h
+@@ -61,6 +61,7 @@ struct pvr_transfer_cmd_surface {
+    VkFormat vk_format;
+ 
+    enum pvr_memlayout mem_layout;
++   bool fbc;
+ 
+    uint32_t sample_count;
+ };
+@@ -341,6 +342,9 @@ struct pvr_render_pass_info {
+    bool dynamic_render;
+    bool suspend;
+    bool resume;
++
++   /* Parts of compressed blocks cut by the render area. */
++   struct pvr_suballoc_bo *fbc_border_bo;
+ };
+ 
+ struct pvr_ppp_state {
+diff --git a/src/imagination/vulkan/pvr_hw_pass.h b/src/imagination/vulkan/pvr_hw_pass.h
+index 69496eb..004e3b1 100644
+--- a/src/imagination/vulkan/pvr_hw_pass.h
++++ b/src/imagination/vulkan/pvr_hw_pass.h
+@@ -119,6 +119,9 @@ struct pvr_renderpass_colorinit {
+ 
+    /* Type of operation either clear or load. */
+    VkAttachmentLoadOp op;
++
++   /* Load the attachment and clear it with a draw instead. */
++   bool clear_by_draw;
+ };
+ 
+ struct pvr_renderpass_hwsetup_render {
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index 260fab0..4cc84cb 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -30,6 +30,7 @@
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "pvr_buffer.h"
++#include "pvr_debug.h"
+ #include "pvr_device.h"
+ #include "pvr_device_info.h"
+ #include "pvr_entrypoints.h"
+@@ -46,6 +47,84 @@
+ #include "vk_util.h"
+ #include "wsi_common.h"
+ 
++#define PVR_FBC_HEADER_SIZE 8U
++
++enum pvr_fbc_class {
++   PVR_FBC_CLASS_NONE,
++   PVR_FBC_CLASS_8888,
++   PVR_FBC_CLASS_1010102,
++};
++
++static enum pvr_fbc_class pvr_fbc_format_class(VkFormat format)
++{
++   const struct util_format_description *desc = vk_format_description(format);
++
++   if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++      return PVR_FBC_CLASS_1010102;
++
++   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
++       desc->block.bits != 32 || desc->nr_channels != 4)
++      return PVR_FBC_CLASS_NONE;
++
++   for (uint32_t i = 0; i < 4; i++) {
++      if (desc->channel[i].size != 8)
++         return PVR_FBC_CLASS_NONE;
++   }
++
++   return PVR_FBC_CLASS_8888;
++}
++
++static bool pvr_image_use_fbc(const struct pvr_device *device,
++                              const VkImageCreateInfo *pCreateInfo,
++                              const struct pvr_image *image)
++{
++   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
++   enum pvr_fbc_class class;
++
++   if (PVR_IS_DEBUG_SET(NO_FBC))
++      return false;
++
++   if (PVR_GET_FEATURE_VALUE(dev_info, fbcdc_algorithm, 0U) != 50U ||
++       !PVR_HAS_FEATURE(dev_info, tpu_image_state_v2))
++      return false;
++
++   if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
++       image->vk.image_type != VK_IMAGE_TYPE_2D ||
++       image->vk.extent.width < PVR_FBC_BLOCK_SIZE ||
++       image->vk.extent.height < PVR_FBC_BLOCK_SIZE ||
++       image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
++       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
++       image->vk.wsi_legacy_scanout || image->vk.external_handle_types ||
++       (image->vk.create_flags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
++      return false;
++
++   /* Storage writes bypass the compressor. */
++   if (!(image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
++       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT))
++      return false;
++
++   class = pvr_fbc_format_class(image->vk.format);
++   if (class == PVR_FBC_CLASS_NONE)
++      return false;
++
++   /* All views have to decode the same components. */
++   if (image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
++      const VkImageFormatListCreateInfo *list =
++         vk_find_struct_const(pCreateInfo->pNext,
++                              IMAGE_FORMAT_LIST_CREATE_INFO);
++
++      if (!list || !list->viewFormatCount)
++         return false;
++
++      for (uint32_t i = 0; i < list->viewFormatCount; i++) {
++         if (pvr_fbc_format_class(list->pViewFormats[i]) != class)
++            return false;
++      }
++   }
++
++   return true;
++}
++
+ static void pvr_image_init_memlayout(struct pvr_image *image)
+ {
+    switch (image->vk.tiling) {
+@@ -222,6 +301,15 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image,
+ 
+    image->total_size = 0;
+ 
++   if (image->fbc) {
++      const VkExtent3D *extent = &image->planes[0].physical_extent;
++      const uint32_t blocks = (extent->width / PVR_FBC_BLOCK_SIZE) *
++                              (extent->height / PVR_FBC_BLOCK_SIZE);
++
++      /* The block headers grow down from the data. */
++      offset = align64(blocks * PVR_FBC_HEADER_SIZE, image->alignment);
++   }
++
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       pvr_image_plane_setup_mip_levels(image, plane);
+ 
+@@ -362,6 +450,8 @@ VkResult pvr_image_init(struct pvr_device *device,
+       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+    }
+ 
++   image->fbc = pvr_image_use_fbc(device, pCreateInfo, image);
++
+    pvr_image_init_memlayout(image);
+    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+    pvr_image_setup_mip_levels(image, pCreateInfo);
+diff --git a/src/imagination/vulkan/pvr_image.h b/src/imagination/vulkan/pvr_image.h
+index b51f249..0475e72 100644
+--- a/src/imagination/vulkan/pvr_image.h
++++ b/src/imagination/vulkan/pvr_image.h
+@@ -14,6 +14,7 @@
+ #ifndef PVR_IMAGE_H
+ #define PVR_IMAGE_H
+ 
++#include <assert.h>
+ #include <stdint.h>
+ 
+ #include "vk_image.h"
+@@ -61,6 +62,11 @@ struct pvr_image {
+ 
+    enum pvr_memlayout memlayout;
+ 
++   /* Lossless frame buffer compression of the twiddled data in 8x8 blocks,
++    * block headers in front of the data.
++    */
++   bool fbc;
++
+    VkDeviceSize alignment;
+    VkDeviceSize total_size;
+ 
+@@ -68,6 +74,62 @@ struct pvr_image {
+    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+ };
+ 
++#define PVR_FBC_BLOCK_SIZE 8U
++
++/* Compressed blocks are always written whole. Checks whether a write to the
++ * rectangle covers all blocks it touches, the ones cut by the image edges
++ * aside.
++ */
++static inline bool
++pvr_fbc_rect_aligned(uint32_t width, uint32_t height, const VkRect2D *rect)
++{
++   const uint32_t x1 = rect->offset.x + rect->extent.width;
++   const uint32_t y1 = rect->offset.y + rect->extent.height;
++
++   return !(rect->offset.x % PVR_FBC_BLOCK_SIZE) &&
++          !(rect->offset.y % PVR_FBC_BLOCK_SIZE) &&
++          (!(x1 % PVR_FBC_BLOCK_SIZE) || x1 >= width) &&
++          (!(y1 % PVR_FBC_BLOCK_SIZE) || y1 >= height);
++}
++
++static inline bool pvr_image_fbc_rect_aligned(const struct pvr_image *image,
++                                              const VkRect2D *rect)
++{
++   return pvr_fbc_rect_aligned(image->vk.extent.width,
++                               image->vk.extent.height,
++                               rect);
++}
++
++/* Raw copies of a compressed image have to keep its components. */
++/* Format for raw writes to a compressed image. The integer variant of RGB10A2
++ * can't be compressed.
++ */
++static inline VkFormat pvr_image_fbc_copy_format(const struct pvr_image *image)
++{
++   assert(image->fbc);
++
++   if (image->vk.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++
++   return VK_FORMAT_R8G8B8A8_UINT;
++}
++
++/* Format for raw reads from a compressed image. Compressed RGB10A2 is
++ * sporadically misread through the float path.
++ */
++static inline VkFormat pvr_fbc_read_format(VkFormat format)
++{
++   if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++      return VK_FORMAT_A2B10G10R10_UINT_PACK32;
++
++   return format;
++}
++
++static inline VkFormat pvr_image_fbc_read_format(const struct pvr_image *image)
++{
++   return pvr_fbc_read_format(pvr_image_fbc_copy_format(image));
++}
++
+ /* Gets the first plane and asserts we only have one plane. For use in areas
+  * where we never want to deal with multiplanar images.
+  */
+diff --git a/src/imagination/vulkan/pvr_job_common.h b/src/imagination/vulkan/pvr_job_common.h
+index 977aa3d..3e33214 100644
+--- a/src/imagination/vulkan/pvr_job_common.h
++++ b/src/imagination/vulkan/pvr_job_common.h
+@@ -77,6 +77,7 @@ struct pvr_pbe_surf_params {
+ 
+    pvr_dev_addr_t addr;
+    enum pvr_memlayout mem_layout;
++   bool fbc;
+    uint32_t stride;
+ 
+    /* Depth size for renders */
+diff --git a/src/imagination/vulkan/pvr_tex_state.h b/src/imagination/vulkan/pvr_tex_state.h
+index fe48892..f856e85 100644
+--- a/src/imagination/vulkan/pvr_tex_state.h
++++ b/src/imagination/vulkan/pvr_tex_state.h
+@@ -50,6 +50,7 @@
+ struct pvr_texture_state_info {
+    VkFormat format;
+    enum pvr_memlayout mem_layout;
++   bool fbc;
+    uint32_t flags;
+    VkImageViewType type;
+    VkImageAspectFlags aspect_mask;
+diff --git a/src/imagination/vulkan/rogue/pvr_blit.c b/src/imagination/vulkan/rogue/pvr_blit.c
+index c141ec2..c4fa078 100644
+--- a/src/imagination/vulkan/rogue/pvr_blit.c
++++ b/src/imagination/vulkan/rogue/pvr_blit.c
+@@ -223,6 +223,7 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
+ 
+    surface->vk_format = format;
+    surface->mem_layout = image->memlayout;
++   surface->fbc = image->fbc;
+    surface->sample_count = image->vk.samples;
+ 
+    if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+@@ -623,6 +624,14 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
+       dst_format = src_format;
+    }
+ 
++   /* Compressed images have to be copied with their own components. */
++   if (!do_resolve) {
++      if (dst->fbc)
++         src_format = dst_format = pvr_image_fbc_copy_format(dst);
++      else if (src->fbc)
++         src_format = dst_format = pvr_image_fbc_read_format(src);
++   }
++
+    if (pvr_vk_format_is_combined_ds(src_format) &&
+        pvr_vk_format_is_combined_ds(dst_format) &&
+        region->srcSubresource.aspectMask !=
+@@ -719,12 +728,72 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
+    return VK_SUCCESS;
+ }
+ 
++/* Compressed data is only decoded with the format it was encoded with, so
++ * copies between compressed images which can't use the same format go
++ * through memory.
++ */
++static VkResult
++pvr_copy_fbc_image_region_staged(struct pvr_cmd_buffer *cmd_buffer,
++                                 const struct pvr_image *src,
++                                 const struct pvr_image *dst,
++                                 const VkImageCopy2 *region)
++{
++   const VkFormat src_format = pvr_image_fbc_read_format(src);
++   const VkFormat dst_format = pvr_image_fbc_copy_format(dst);
++   const VkBufferImageCopy2 src_region = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
++      .imageSubresource = region->srcSubresource,
++      .imageOffset = region->srcOffset,
++      .imageExtent = region->extent,
++   };
++   const VkBufferImageCopy2 dst_region = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
++      .imageSubresource = region->dstSubresource,
++      .imageOffset = region->dstOffset,
++      .imageExtent = region->extent,
++   };
++   struct pvr_suballoc_bo *bo;
++   VkResult result;
++
++   result = pvr_arch_cmd_buffer_alloc_mem(
++      cmd_buffer,
++      cmd_buffer->device->heaps.general_heap,
++      (uint64_t)region->extent.width * region->extent.height * 4U,
++      &bo);
++   if (result != VK_SUCCESS)
++      return result;
++
++   result = pvr_copy_image_to_buffer_region_format(cmd_buffer,
++                                                   src,
++                                                   bo->dev_addr,
++                                                   1U,
++                                                   &src_region,
++                                                   src_format,
++                                                   src_format);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return pvr_copy_buffer_to_image_region_format(cmd_buffer,
++                                                 bo->dev_addr,
++                                                 1U,
++                                                 dst,
++                                                 &dst_region,
++                                                 dst_format,
++                                                 dst_format,
++                                                 0U);
++}
++
+ VkResult
+ pvr_copy_or_resolve_color_image_region(struct pvr_cmd_buffer *cmd_buffer,
+                                        const struct pvr_image *src,
+                                        const struct pvr_image *dst,
+                                        const VkImageCopy2 *region)
+ {
++   if (src->fbc && dst->fbc &&
++       pvr_image_fbc_read_format(src) != pvr_image_fbc_copy_format(dst)) {
++      return pvr_copy_fbc_image_region_staged(cmd_buffer, src, dst, region);
++   }
++
+    return pvr_copy_or_resolve_image_region(cmd_buffer,
+                                            PVR_RESOLVE_DEFAULT,
+                                            src,
+@@ -1037,6 +1106,8 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
+       }
+ 
+       dst_format = image->vk.format;
++   } else if (image->fbc) {
++      src_format = dst_format = pvr_image_fbc_copy_format(image);
+    } else {
+       src_format = pvr_get_raw_copy_format(
+          vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
+@@ -1241,6 +1312,8 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
+    if (aspect_mask & (~VK_IMAGE_ASPECT_STENCIL_BIT)) {
+       if (src_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+          dst_format = VK_FORMAT_D32_SFLOAT;
++      } else if (image->fbc) {
++         src_format = dst_format = pvr_image_fbc_read_format(image);
+       } else {
+          src_format = pvr_get_raw_copy_format(src_format);
+ 
+-- 
+2.43.0
+

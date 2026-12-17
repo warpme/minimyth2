@@ -1,0 +1,50 @@
+From c4fb23faf27767bd835c96520d6237579a9dc244 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:39:29 +0200
+Subject: [PATCH 09/33] pco: only build the sample data words a texture fetch
+ uses
+
+The data vector for a sample instruction was padded out to the maximum
+sixteen words with undefined values, which the backend turns into a move
+of zero for every word. A plain 2D fetch carried thirteen of them.
+
+Build the vector from the words the fetch actually uses; the backend already
+sizes the source from the intrinsic's range.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_nir_tex.c | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/src/imagination/pco/pco_nir_tex.c b/src/imagination/pco/pco_nir_tex.c
+index 386952f..70c4e55 100644
+--- a/src/imagination/pco/pco_nir_tex.c
++++ b/src/imagination/pco/pco_nir_tex.c
+@@ -345,14 +345,19 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
+       smp_flags.wrt = true;
+    }
+ 
+-   /* Pad out the rest of the data words. */
++   /* Only the used data words; the backend sizes the source from the range.
++    * Pad to the next valid vector size.
++    */
+    assert(count <= NIR_MAX_VEC_COMPONENTS);
+ 
+-   nir_def *undef = nir_undef(b, 1, 32);
+-   for (unsigned c = count; c < ARRAY_SIZE(comps); ++c)
+-      comps[c] = undef;
++   unsigned vec_comps = nir_round_up_components(count);
++   if (vec_comps > count) {
++      nir_def *undef = nir_undef(b, 1, 32);
++      for (unsigned c = count; c < vec_comps; ++c)
++         comps[c] = undef;
++   }
+ 
+-   nir_def *smp_data = nir_vec(b, comps, ARRAY_SIZE(comps));
++   nir_def *smp_data = nir_vec(b, comps, vec_comps);
+ 
+    if (params->sample_coeffs) {
+       assert(!params->sample_raw);
+-- 
+2.43.0
+

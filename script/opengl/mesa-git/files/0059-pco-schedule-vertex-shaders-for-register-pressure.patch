@@ -1,0 +1,91 @@
+From 69910bbfaf2cd15abd0f584b177bc5510f0056e1 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 13:38:09 +0200
+Subject: [PATCH 20/33] pco: schedule vertex shaders for register pressure
+
+How many temporaries a shader needs decides how many instances the core
+keeps in flight, and the vertex pipeline turned out to be very sensitive
+to it: glmark2's refract scene dropped from 46 to 13 fps when its vertex
+shader went from 45 to 58 temporaries with the same instruction count.
+
+Run NIR's prepass scheduler in its pressure-minimising mode on vertex
+shaders before the texture lowering hides fetches behind backend
+intrinsics. At a pinned clock this takes glmark2-es2 build from 324 to
+472 fps, gouraud 342 to 445, blinn-phong 295 to 477, bump normals 418 to
+477, function-medium 267 to 339 and refract 50 to 62, with the rest flat.
+Fragment shaders lose with either scheduling mode and are left alone;
+PCO_DEBUG=no_schedule turns the pass off.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_debug.c    |  3 +++
+ src/imagination/pco/pco_internal.h |  1 +
+ src/imagination/pco/pco_nir.c      | 19 +++++++++++++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/src/imagination/pco/pco_debug.c b/src/imagination/pco/pco_debug.c
+index ba932b1..ff7aae0 100644
+--- a/src/imagination/pco/pco_debug.c
++++ b/src/imagination/pco/pco_debug.c
+@@ -49,6 +49,9 @@ static const struct debug_named_value pco_debug_options[] = {
+    { "no_ubo_promote",
+      PCO_DEBUG_NO_UBO_PROMOTE,
+      "Do not keep draw-constant uniform buffer ranges in shared registers." },
++   { "no_schedule",
++     PCO_DEBUG_NO_SCHEDULE,
++     "Skip the register-pressure prepass schedule of vertex shaders." },
+    DEBUG_NAMED_VALUE_END,
+ };
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 20cc1d8..1fccd4b 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -73,6 +73,7 @@ enum pco_debug {
+    PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
+    PCO_DEBUG_NO_LITERALS = BITFIELD64_BIT(10),
+    PCO_DEBUG_NO_UBO_PROMOTE = BITFIELD64_BIT(11),
++   PCO_DEBUG_NO_SCHEDULE = BITFIELD64_BIT(12),
+ };
+ 
+ extern uint64_t pco_debug;
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index a7ea7e0..03f1291 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "nir/nir_builder.h"
++#include "nir/nir_schedule.h"
+ #include "nir/nir_lower_blend.h"
+ #include "nir/nir_xfb_info.h"
+ #include "pco.h"
+@@ -1075,6 +1076,24 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+ 
+    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
+    NIR_PASS(_, nir, pco_nir_lower_atomics, data);
++
++   /*
++    * Vertex shaders gain from a register-pressure-minimising prepass
++    * schedule: the number of temporaries a shader needs decides how many
++    * instances the core can keep in flight, and the vertex pipeline turned
++    * out to be sensitive to it (refract 46 -> 66 fps, cel 183 -> 281, bump
++    * 205 -> 236 in glmark2-es2 at a pinned clock). Fragment shaders lose
++    * with either scheduling mode, so they are left in source order.
++    */
++   if (nir->info.stage == MESA_SHADER_VERTEX && !PCO_DEBUG(NO_SCHEDULE)) {
++      NIR_PASS(_,
++               nir,
++               nir_schedule,
++               &(nir_schedule_options){
++                  .fallback = true,
++               });
++   }
++
+    NIR_PASS(_,
+             nir,
+             nir_lower_tex,
+-- 
+2.43.0
+

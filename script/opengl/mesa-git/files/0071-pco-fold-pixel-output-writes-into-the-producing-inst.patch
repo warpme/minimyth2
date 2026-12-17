@@ -1,0 +1,36 @@
+From 21ba299f789900f940d01edb1e482ebc7f6ae094 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 02:01:22 +0100
+Subject: [PATCH 32/33] pco: fold pixel output writes into the producing
+ instruction
+
+Commit 664ab228dabd stopped back-propagating pixout destinations
+altogether, which leaves an extra mbyp group at the end of most
+fragment shaders. Allow it again when the producer directly precedes
+the copy, so nothing can read or write the output register in between.
+
+4K NV12->RGB drops from 8.6 to 8.4 ms/frame on BXM-4-64.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_opt.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/pco/pco_opt.c b/src/imagination/pco/pco_opt.c
+index 0128206..406b89d 100644
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -263,7 +263,9 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
+ 
+    if (pco_ref_is_reg(*pdest_from) &&
+        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
+-      return false;
++      /* Only fold an output write into the op right in front of it. */
++      if (pco_next_instr(instr) != use->instr)
++         return false;
+ 
+       bool has_isp_fb = false;
+ 
+-- 
+2.43.0
+

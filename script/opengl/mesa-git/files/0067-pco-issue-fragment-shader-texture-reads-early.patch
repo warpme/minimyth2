@@ -1,0 +1,224 @@
+From e0ff41cd985248ae66f7481b6203026f3491930b Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 00:52:07 +0100
+Subject: [PATCH 28/33] pco: issue fragment shader texture reads early
+
+Texture reads were left where NIR put them, so each one usually waited
+behind the arithmetic consuming the previous fetch instead of being in
+flight together with it.
+
+Move texture reads in fragment shaders up as far as their sources
+allow, together with the coordinate arithmetic if it is short. Longer
+coordinate chains are left alone, since dragging them up raises
+register pressure more than the overlap gains.
+
+4K NV12 to RGB with dither goes from 15.1 to 13.1 ms per frame.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_nir.c | 175 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 175 insertions(+)
+
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 9afc6d3..d973a86 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -17,6 +17,7 @@
+ #include "pco.h"
+ #include "pco_internal.h"
+ #include "pvr_limits.h"
++#include "util/u_dynarray.h"
+ 
+ #include <stdio.h>
+ 
+@@ -1285,6 +1286,177 @@ static bool shrink_smp(nir_builder *b,
+    return true;
+ }
+ 
++static bool is_texture_read(const nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++   case nir_intrinsic_smp_pco:
++   case nir_intrinsic_smp_coeffs_pco:
++   case nir_intrinsic_smp_raw_pco:
++      return true;
++
++   default:
++      return false;
++   }
++}
++
++/* Whether an instruction can move up as far as its sources allow. */
++static bool is_hoistable(const nir_instr *instr, bool arith)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++      return arith || nir_op_is_vec_or_mov(nir_instr_as_alu(instr)->op);
++
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++
++   case nir_instr_type_intrinsic: {
++      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
++
++      return (info->flags & NIR_INTRINSIC_CAN_REORDER) ||
++             is_texture_read(instr);
++   }
++
++   default:
++      return false;
++   }
++}
++
++static bool may_write_memory(const nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return false;
++
++   case nir_instr_type_intrinsic: {
++      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
++
++      return !(info->flags & NIR_INTRINSIC_CAN_REORDER) &&
++             !is_texture_read(instr);
++   }
++
++   default:
++      return true;
++   }
++}
++
++static bool defines_src(nir_src *src, void *state)
++{
++   return nir_def_instr(src->ssa) != state;
++}
++
++struct hoist_state {
++   nir_block *block;
++   bool arith;
++   unsigned count;
++   bool progress;
++};
++
++/* Arithmetic feeding a fetch is only dragged along when there is little. */
++#define HOIST_MAX_ARITH 4
++
++static bool count_arith(nir_src *src, void *data)
++{
++   struct hoist_state *state = data;
++   nir_instr *def = nir_def_instr(src->ssa);
++
++   if (def->block != state->block || !is_hoistable(def, true))
++      return true;
++
++   if (def->type == nir_instr_type_alu &&
++       !nir_op_is_vec_or_mov(nir_instr_as_alu(def)->op)) {
++      if (++state->count > HOIST_MAX_ARITH)
++         return false;
++   }
++
++   return nir_foreach_src(def, count_arith, state);
++}
++
++static bool hoist_instr(nir_instr *instr, struct hoist_state *state);
++
++static bool hoist_src_def(nir_src *src, void *data)
++{
++   struct hoist_state *state = data;
++   nir_instr *def = nir_def_instr(src->ssa);
++
++   if (def->block == state->block && is_hoistable(def, state->arith))
++      hoist_instr(def, state);
++
++   return true;
++}
++
++static bool hoist_instr(nir_instr *instr, struct hoist_state *state)
++{
++   nir_foreach_src(instr, hoist_src_def, state);
++
++   nir_instr *prev = nir_instr_prev(instr);
++   nir_instr *pos = prev;
++   for (; pos; pos = nir_instr_prev(pos)) {
++      if (pos->type == nir_instr_type_phi)
++         break;
++
++      /* Something this instruction reads. */
++      if (!nir_foreach_src(instr, defines_src, pos))
++         break;
++
++      /* Texture reads stay behind anything that may write memory. */
++      if (is_texture_read(instr) && may_write_memory(pos))
++         break;
++   }
++
++   if (pos == prev)
++      return false;
++
++   nir_instr_move(pos ? nir_after_instr(pos) : nir_before_block(instr->block),
++                  instr);
++   state->progress = true;
++   return true;
++}
++
++/*
++ * Issue texture reads as early as their coordinates allow, so that a shader's
++ * fetches are in flight together instead of each waiting behind the
++ * arithmetic that consumes the previous one.
++ */
++static bool pco_nir_hoist_texture_reads(nir_shader *nir)
++{
++   bool progress = false;
++
++   nir_foreach_function_impl (impl, nir) {
++      struct util_dynarray reads;
++      bool impl_progress = false;
++
++      util_dynarray_init(&reads, NULL);
++
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (is_texture_read(instr))
++               util_dynarray_append(&reads, instr);
++         }
++      }
++
++      util_dynarray_foreach (&reads, nir_instr *, pinstr) {
++         struct hoist_state state = { .block = (*pinstr)->block };
++
++         state.arith = nir_foreach_src(*pinstr, count_arith, &state);
++         hoist_instr(*pinstr, &state);
++         impl_progress |= state.progress;
++      }
++
++      util_dynarray_fini(&reads);
++      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
++   }
++
++   return progress;
++}
++
+ /**
+  * \brief Runs post-processing passes on a NIR shader.
+  *
+@@ -1330,6 +1502,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+             nir_metadata_control_flow,
+             NULL);
+ 
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && !PCO_DEBUG(NO_SCHEDULE))
++      NIR_PASS(_, nir, pco_nir_hoist_texture_reads);
++
+    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+ 
+    /* Temporary: lower phi undefs to zero because at this stage we don't want to
+-- 
+2.43.0
+

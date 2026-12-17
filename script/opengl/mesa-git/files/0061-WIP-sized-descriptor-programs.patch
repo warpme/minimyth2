@@ -1,0 +1,448 @@
+From 865099e27d165e406a7d90e0ac4404cdbe825d26 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Wed, 9 Dec 2026 22:18:40 +0100
+Subject: [PATCH 22/33] WIP: sized descriptor programs
+
+---
+ .../pdsc/programs/pdsc_descriptor.c           | 49 ++++++++++-
+ .../pdsc/programs/pdsc_descriptor.h           |  6 ++
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c  | 88 +++++++++++--------
+ src/imagination/vulkan/pvr_arch_device.c      | 38 ++++++++
+ src/imagination/vulkan/pvr_cmd_buffer.h       |  2 +
+ src/imagination/vulkan/pvr_common.h           |  5 ++
+ src/imagination/vulkan/pvr_device.h           |  5 ++
+ 7 files changed, 152 insertions(+), 41 deletions(-)
+
+diff --git a/src/imagination/pdsc/programs/pdsc_descriptor.c b/src/imagination/pdsc/programs/pdsc_descriptor.c
+index 8a9703d..efd677e 100644
+--- a/src/imagination/pdsc/programs/pdsc_descriptor.c
++++ b/src/imagination/pdsc/programs/pdsc_descriptor.c
+@@ -12,6 +12,7 @@
+ 
+ #include "common/pvr_iface.h"
+ 
++#include <assert.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+@@ -79,13 +80,50 @@ pdsc_program *pdsc_descriptor_gen(void *mem_ctx, enum pdsc_feature features)
+    return p;
+ }
+ 
++pdsc_program *pdsc_descriptor_sized_gen(void *mem_ctx,
++                                        enum pdsc_feature features,
++                                        unsigned num_buffers,
++                                        bool sec_shader)
++{
++   pdsc_program *p = pdsc_program_create(mem_ctx, features, "descriptor");
++
++   assert(num_buffers <= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS);
++
++   for (unsigned i = 0; i < num_buffers; i++) {
++      pdsc_doutd(p,
++                 PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC0(i),
++                 PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC1(i),
++                 false,
++                 .mods.end = !sec_shader && i == num_buffers - 1);
++   }
++
++   if (sec_shader)
++      pdsc_doutu(p, PVR_DESCRIPTOR_PATCH_ID_SEC_DOUTU, false);
++
++   if (sec_shader || !num_buffers)
++      pdsc_halt(p);
++
++   return p;
++}
++
+ void pdsc_patch_descriptor(pdsc_program *p,
+                            struct pdsc_descriptor_arguments *args,
+                            uint32_t *const_buffer)
+ {
+    pdsc_patch patches[2 * PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS + 1] = {};
++   unsigned num_buffers = 0;
+    unsigned patch = 0;
+-   for (unsigned i = 0; i < PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS; i++) {
++
++   /* Sized programs only hold the buffers they were generated for. */
++   while (num_buffers < PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS &&
++          pdsc_get_const_index(
++             p,
++             PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC0(num_buffers)) !=
++             PDSC_CONST_INDEX_NOT_FOUND) {
++      num_buffers++;
++   }
++
++   for (unsigned i = 0; i < num_buffers; i++) {
+       struct pdsc_doutd_src0 src0 = {
+          .sbase = args->buffer[i].addr,
+       };
+@@ -96,8 +134,7 @@ void pdsc_patch_descriptor(pdsc_program *p,
+ 
+       struct pdsc_doutd_src1 src1 = {
+          .ao = args->buffer[i].start,
+-         .last_issue = i == (PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS - 1) ||
+-                       !args->buffer[i + 1].addr,
++         .last_issue = i == (num_buffers - 1) || !args->buffer[i + 1].addr,
+          .store_dest = PDSC_STORE_DEST_COMMON,
+          .bsize = args->buffer[i].count,
+       };
+@@ -115,6 +152,12 @@ void pdsc_patch_descriptor(pdsc_program *p,
+       .exe_off = args->sec_shader_addr,
+    };
+ 
++   if (pdsc_get_const_index(p, PVR_DESCRIPTOR_PATCH_ID_SEC_DOUTU) ==
++       PDSC_CONST_INDEX_NOT_FOUND) {
++      pdsc_patch_program(p, patch, patches, const_buffer);
++      return;
++   }
++
+    patches[patch++] = (pdsc_patch){
+       .patch_id = PVR_DESCRIPTOR_PATCH_ID_SEC_DOUTU,
+       .value = !args->sec_shader_addr
+diff --git a/src/imagination/pdsc/programs/pdsc_descriptor.h b/src/imagination/pdsc/programs/pdsc_descriptor.h
+index aaeb5ca..282eb1f 100644
+--- a/src/imagination/pdsc/programs/pdsc_descriptor.h
++++ b/src/imagination/pdsc/programs/pdsc_descriptor.h
+@@ -7,6 +7,7 @@
+ #ifndef PDSC_DESCRIPTOR_H
+ #define PDSC_DESCRIPTOR_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ typedef struct _pdsc_program pdsc_program;
+@@ -14,6 +15,11 @@ enum pdsc_feature;
+ 
+ pdsc_program *pdsc_descriptor_gen(void *mem_ctx, enum pdsc_feature features);
+ 
++pdsc_program *pdsc_descriptor_sized_gen(void *mem_ctx,
++                                        enum pdsc_feature features,
++                                        unsigned num_buffers,
++                                        bool sec_shader);
++
+ #define PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS 32
+ 
+ struct pdsc_descriptor_arguments {
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index a35fc3d..a53626f 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -5925,7 +5925,8 @@ static VkResult pvr_setup_descriptor_mappings(
+    enum pvr_stage_allocation stage,
+    const struct pvr_stage_allocation_descriptor_state *descriptor_state,
+    const pvr_dev_addr_t *const num_worgroups_buff_addr,
+-   uint32_t *const descriptor_data_offset_out)
++   uint32_t *const descriptor_data_offset_out,
++   const struct pvr_descriptor_program **const descriptor_program_out)
+ {
+    struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
+    const struct pvr_graphics_pipeline *const gfx_pipeline =
+@@ -5964,8 +5965,6 @@ static VkResult pvr_setup_descriptor_mappings(
+       break;
+    }
+ 
+-   pdsc_program *p = cmd_buffer->device->pdsc_precomp_programs.descriptor;
+-
+    struct pdsc_descriptor_arguments args = { 0 };
+ 
+    if (shader_bo && data->common.uses.preamble) {
+@@ -6405,16 +6404,29 @@ static VkResult pvr_setup_descriptor_mappings(
+ 
+    assert(buffer <= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS);
+ 
++   const struct pvr_descriptor_program *dp =
++      &cmd_buffer->device->pdsc_precomp_programs
++          .descriptor_sized[buffer][!!args.sec_shader_addr];
++   const uint32_t data_size = pdsc_program_data_size(dp->p);
++
++   *descriptor_program_out = dp;
++   *descriptor_data_offset_out = 0;
++
++   if (!data_size)
++      return VK_SUCCESS;
++
+    struct pvr_pds_upload pds_upload;
+ 
+-   pvr_cmd_buffer_upload_pds_data(cmd_buffer,
+-                                  pdsc_program_data(p),
+-                                  pdsc_program_data_size(p) / sizeof(uint32_t),
+-                                  16,
+-                                  &pds_upload);
++   result = pvr_cmd_buffer_upload_pds_data(cmd_buffer,
++                                           pdsc_program_data(dp->p),
++                                           data_size / sizeof(uint32_t),
++                                           16,
++                                           &pds_upload);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload.pvr_bo);
+-   pdsc_patch_descriptor(p, &args, pds_data);
++   pdsc_patch_descriptor(dp->p, &args, pds_data);
+ 
+    *descriptor_data_offset_out =
+       pds_upload.pvr_bo->dev_addr.addr -
+@@ -6461,25 +6473,17 @@ static void pvr_compute_update_shared(struct pvr_cmd_buffer *cmd_buffer,
+       .local_size = { 1, 1, 1 },
+    };
+ 
++   const struct pvr_descriptor_program *program =
++      state->pds_compute_descriptor_program;
++
+    info.pds_data_offset = state->pds_compute_descriptor_data_offset;
+    info.pds_data_size =
+-      DIV_ROUND_UP(pdsc_program_data_size(
+-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
++      DIV_ROUND_UP(pdsc_program_data_size(program->p),
+                    ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
+    info.pds_temp_size =
+-      DIV_ROUND_UP(pdsc_program_temps_used(
+-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
++      DIV_ROUND_UP(pdsc_program_temps_used(program->p),
+                    ROGUE_CDMCTRL_KERNEL0_PDS_TEMP_SIZE_UNIT_SIZE);
+-   info.pds_code_offset =
+-      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
+-
+-   info.pds_data_offset = state->pds_compute_descriptor_data_offset;
+-   info.pds_data_size =
+-      DIV_ROUND_UP(pdsc_program_data_size(
+-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
+-                   ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
+-   info.pds_code_offset =
+-      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
++   info.pds_code_offset = program->code.code_offset;
+ 
+    /* We don't need to pad the workgroup size. */
+ 
+@@ -6861,7 +6865,8 @@ static void pvr_cmd_dispatch(
+          PVR_STAGE_ALLOCATION_COMPUTE,
+          &compute_pipeline->descriptor_state,
+          NULL,
+-         &state->pds_compute_descriptor_data_offset);
++         &state->pds_compute_descriptor_data_offset,
++         &state->pds_compute_descriptor_program);
+       if (result != VK_SUCCESS)
+          goto end_cmd_dispatch;
+    }
+@@ -6955,6 +6960,7 @@ static uint32_t pvr_calc_shared_regs_count(
+ static void
+ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
+                          struct pvr_sub_cmd_gfx *const sub_cmd,
++                         const struct pvr_descriptor_program *const program,
+                          const uint32_t pds_vertex_descriptor_data_offset)
+ {
+    const struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
+@@ -6971,13 +6977,11 @@ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
+                       ROGUE_VDMCTRL_PDS_STATE0_USC_COMMON_SIZE_UNIT_SIZE);
+ 
+       state0.pds_data_size =
+-         DIV_ROUND_UP(pdsc_program_data_size(
+-                         cmd_buffer->device->pdsc_precomp_programs.descriptor),
++         DIV_ROUND_UP(pdsc_program_data_size(program->p),
+                       ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE);
+ 
+       state0.pds_temp_size =
+-         DIV_ROUND_UP(pdsc_program_temps_used(
+-                         cmd_buffer->device->pdsc_precomp_programs.descriptor),
++         DIV_ROUND_UP(pdsc_program_temps_used(program->p),
+                       ROGUE_VDMCTRL_PDS_STATE0_PDS_TEMP_SIZE_UNIT_SIZE);
+    }
+ 
+@@ -6992,8 +6996,7 @@ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
+    }
+ 
+    pvr_csb_emit (csb, VDMCTRL_PDS_STATE2, state2) {
+-      state2.pds_code_addr = PVR_DEV_ADDR(
+-         cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset);
++      state2.pds_code_addr = PVR_DEV_ADDR(program->code.code_offset);
+    }
+ 
+    pvr_csb_clear_relocation_mark(csb);
+@@ -7848,11 +7851,17 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
+    struct ROGUE_TA_STATE_HEADER *const header = &state->emit_header;
+    struct pvr_ppp_state *const ppp_state = &state->ppp_state;
+ 
+-   pdsc_program *descriptor_program =
+-      cmd_buffer->device->pdsc_precomp_programs.descriptor;
++   const struct pvr_descriptor_program *descriptor_program =
++      state->pds_fragment_descriptor_program;
++
++   if (!descriptor_program) {
++      descriptor_program =
++         &cmd_buffer->device->pdsc_precomp_programs.descriptor_sized[0][0];
++   }
+ 
+    const uint32_t pds_uniform_size =
+-      DIV_ROUND_UP(pdsc_program_data_size(descriptor_program) / sizeof(uint32_t),
++      DIV_ROUND_UP(pdsc_program_data_size(descriptor_program->p) /
++                      sizeof(uint32_t),
+                    ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_UNIFORMSIZE_UNIT_SIZE);
+ 
+    const uint32_t pds_varying_state_size =
+@@ -7864,7 +7873,7 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
+                    ROGUE_TA_STATE_PDS_SIZEINFO1_USC_VARYINGSIZE_UNIT_SIZE);
+ 
+    const uint32_t pds_temp_size =
+-      DIV_ROUND_UP(pdsc_program_temps_used(descriptor_program),
++      DIV_ROUND_UP(pdsc_program_temps_used(descriptor_program->p),
+                    ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEMPSIZE_UNIT_SIZE);
+ 
+    const uint32_t usc_shared_size =
+@@ -7893,8 +7902,7 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
+    pvr_csb_pack (&ppp_state->pds.texture_uniform_code_base,
+                  TA_STATE_PDS_TEXUNICODEBASE,
+                  tex_base) {
+-      tex_base.addr = PVR_DEV_ADDR(
+-         cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset);
++      tex_base.addr = PVR_DEV_ADDR(descriptor_program->code.code_offset);
+    }
+ 
+    pvr_csb_pack (&ppp_state->pds.size_info1, TA_STATE_PDS_SIZEINFO1, info1) {
+@@ -8983,7 +8991,8 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+          PVR_STAGE_ALLOCATION_FRAGMENT,
+          &state->gfx_pipeline->shader_state.fragment.descriptor_state,
+          NULL,
+-         &state->pds_fragment_descriptor_data_offset);
++         &state->pds_fragment_descriptor_data_offset,
++         &state->pds_fragment_descriptor_program);
+       if (result != VK_SUCCESS) {
+          mesa_loge("Could not setup fragment descriptor mappings.");
+          return result;
+@@ -8991,6 +9000,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+    }
+ 
+    if (state->dirty.vertex_descriptors) {
++      const struct pvr_descriptor_program *vertex_descriptor_program;
+       uint32_t pds_vertex_descriptor_data_offset;
+ 
+       result = pvr_setup_descriptor_mappings(
+@@ -8998,7 +9008,8 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+          PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY,
+          &state->gfx_pipeline->shader_state.vertex.descriptor_state,
+          NULL,
+-         &pds_vertex_descriptor_data_offset);
++         &pds_vertex_descriptor_data_offset,
++         &vertex_descriptor_program);
+       if (result != VK_SUCCESS) {
+          mesa_loge("Could not setup vertex descriptor mappings.");
+          return result;
+@@ -9006,6 +9017,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+ 
+       pvr_emit_dirty_pds_state(cmd_buffer,
+                                sub_cmd,
++                               vertex_descriptor_program,
+                                pds_vertex_descriptor_data_offset);
+    }
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index 7807937..7f0634f 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -560,6 +560,16 @@ pvr_device_finish_pdsc_precomp_programs(struct pvr_device *device)
+    finish(descriptor);
+    finish(compute_shader);
+ 
++   for (unsigned n = 0; n <= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS; n++) {
++      for (unsigned sec = 0; sec < 2; sec++) {
++         struct pvr_descriptor_program *dp =
++            &device->pdsc_precomp_programs.descriptor_sized[n][sec];
++
++         pvr_bo_suballoc_free(dp->code.pvr_bo);
++         ralloc_free(dp->p);
++      }
++   }
++
+    pvr_bo_suballoc_free(
+       device->pdsc_precomp_programs.set_view_index_code.pvr_bo);
+    device->pdsc_precomp_programs.set_view_index_code.pvr_bo = NULL;
+@@ -654,6 +664,34 @@ static VkResult pvr_device_init_pdsc_precomp_programs(struct pvr_device *device)
+ 
+    upload(compute_shader);
+    upload(descriptor);
++
++   for (unsigned n = 0; n <= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS; n++) {
++      for (unsigned sec = 0; sec < 2; sec++) {
++         struct pvr_descriptor_program *dp =
++            &device->pdsc_precomp_programs.descriptor_sized[n][sec];
++
++         dp->p = pdsc_descriptor_sized_gen(NULL,
++                                           device->pdevice->pdsc_features,
++                                           n,
++                                           sec);
++         pdsc_validate_program(dp->p);
++         pdsc_encode_program(dp->p);
++         pdsc_finalize_program(dp->p);
++
++         result = pvr_gpu_upload_pds(device,
++                                     NULL,
++                                     0,
++                                     0,
++                                     pdsc_program_code(dp->p),
++                                     pdsc_program_code_size(dp->p) /
++                                        sizeof(uint32_t),
++                                     16,
++                                     16,
++                                     &dp->code);
++         if (result != VK_SUCCESS)
++            goto err_pvr_finish_pdsc_precomp_programs;
++      }
++   }
+    upload(fence);
+    upload(fence_terminate);
+    upload(kick_usc);
+diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
+index 29eb6cb..b3d3926 100644
+--- a/src/imagination/vulkan/pvr_cmd_buffer.h
++++ b/src/imagination/vulkan/pvr_cmd_buffer.h
+@@ -570,6 +570,8 @@ struct pvr_cmd_buffer_state {
+ 
+    uint32_t pds_fragment_descriptor_data_offset;
+    uint32_t pds_compute_descriptor_data_offset;
++   const struct pvr_descriptor_program *pds_fragment_descriptor_program;
++   const struct pvr_descriptor_program *pds_compute_descriptor_program;
+ };
+ 
+ /* Do not change this. This is the format used for the depth_bias_array
+diff --git a/src/imagination/vulkan/pvr_common.h b/src/imagination/vulkan/pvr_common.h
+index d1c14d2..cd24854 100644
+--- a/src/imagination/vulkan/pvr_common.h
++++ b/src/imagination/vulkan/pvr_common.h
+@@ -262,6 +262,11 @@ struct pvr_pds_upload {
+    uint32_t code_size;
+ };
+ 
++struct pvr_descriptor_program {
++   struct _pdsc_program *p;
++   struct pvr_pds_upload code;
++};
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_event, base, VkEvent, VK_OBJECT_TYPE_EVENT)
+ 
+ enum pvr_query_pool_index {
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 64ea599..3fcf675 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -27,6 +27,7 @@
+ 
+ #include "ds/pvr_driver_ds.h"
+ #include "pdsc/pdsc.h"
++#include "pdsc/programs/pdsc_descriptor.h"
+ #include "pvr_bo.h"
+ #include "pvr_common.h"
+ #include "pvr_macros.h"
+@@ -164,6 +165,10 @@ struct pvr_device {
+       pdsc_program *descriptor;
+       struct pvr_pds_upload descriptor_code;
+ 
++      /* Indexed by buffer count and secondary shader presence. */
++      struct pvr_descriptor_program
++         descriptor_sized[PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS + 1][2];
++
+       pdsc_program *draw_indirect[4];
+       struct pvr_pds_upload draw_indirect_code[4];
+ 
+-- 
+2.43.0
+

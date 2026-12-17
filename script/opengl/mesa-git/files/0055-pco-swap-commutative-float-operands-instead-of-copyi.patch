@@ -1,0 +1,116 @@
+From a8ce2131065baea7cadb62a102f2688cf58e21f6 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 08:36:32 +0200
+Subject: [PATCH 16/33] pco: swap commutative float operands instead of copying
+ them
+
+The second source slot of a main ALU op reaches fewer register banks
+than the first, so a shared or constant register there had to be copied
+into a temp by an extra mov; special registers such as the fragment
+position are the other way round. For fadd, fmul and fmad the two
+multiplied or added operands can change places, so do that when the
+swap makes both slots legal and their modifiers are still supported.
+
+Together with the literal pool this takes the NV12 to RGB fragment
+shader from 38 to 27 instruction groups; a 4K zero-copy NV12 draw goes
+from 18.5 to 13.8 ms.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_legalize.c | 73 ++++++++++++++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+
+diff --git a/src/imagination/pco/pco_legalize.c b/src/imagination/pco/pco_legalize.c
+index 456e528..568aecf 100644
+--- a/src/imagination/pco/pco_legalize.c
++++ b/src/imagination/pco/pco_legalize.c
+@@ -86,6 +86,77 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
+    *ref = new_ref;
+ }
+ 
++/* Whether a reference's modifiers are all supported in a given source slot. */
++static bool src_mods_fit(const pco_instr *instr, unsigned index, pco_ref ref)
++{
++   if (ref.neg && !pco_instr_src_has_neg(instr, index))
++      return false;
++   if (ref.abs && !pco_instr_src_has_abs(instr, index))
++      return false;
++   if (ref.flr && !pco_instr_src_has_flr(instr, index))
++      return false;
++   if (ref.oneminus && !pco_instr_src_has_oneminus(instr, index))
++      return false;
++   if (ref.clamp && !pco_instr_src_has_clamp(instr, index))
++      return false;
++   if (ref.elem && !pco_instr_src_has_elem(instr, index))
++      return false;
++
++   return true;
++}
++
++/**
++ * \brief Swaps the operands of a commutative op when that avoids a mov.
++ *
++ * The second source slot reaches fewer register banks than the first, so a
++ * shared or constant register in it would need copying into a temp first.
++ * Multiplication and addition do not care which side an operand sits on.
++ *
++ * \param[in,out] instr PCO instr.
++ * \param[in] info PCO op info.
++ * \return True if the operands were swapped.
++ */
++static bool try_swap_commutative_srcs(pco_instr *instr,
++                                      const struct pco_op_info *info)
++{
++   enum pco_io map0, map1;
++   bool needs_s124;
++
++   switch (instr->op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++      break;
++
++   default:
++      return false;
++   }
++
++   if (!info->src_intrn_map[0] || !info->src_intrn_map[1])
++      return false;
++
++   map0 = PCO_IO_S0 + info->src_intrn_map[0] - 1;
++   map1 = PCO_IO_S0 + info->src_intrn_map[1] - 1;
++
++   if (ref_src_map_valid(instr->src[0], map0, &needs_s124) &&
++       ref_src_map_valid(instr->src[1], map1, &needs_s124))
++      return false;
++
++   if (!ref_src_map_valid(instr->src[1], map0, &needs_s124) ||
++       !ref_src_map_valid(instr->src[0], map1, &needs_s124))
++      return false;
++
++   if (!src_mods_fit(instr, 0, instr->src[1]) ||
++       !src_mods_fit(instr, 1, instr->src[0]))
++      return false;
++
++   pco_ref tmp = instr->src[0];
++   instr->src[0] = instr->src[1];
++   instr->src[1] = tmp;
++
++   return true;
++}
++
+ /**
+  * \brief Try to legalize an instruction's hardware source mappings.
+  *
+@@ -99,6 +170,8 @@ static bool try_legalize_src_mappings(pco_instr *instr,
+    bool progress = false;
+    bool needs_s124;
+ 
++   progress |= try_swap_commutative_srcs(instr, info);
++
+    /* Check dests. */
+    pco_foreach_instr_dest (pdest, instr) {
+       unsigned dest_index = pdest - instr->dest;
+-- 
+2.43.0
+

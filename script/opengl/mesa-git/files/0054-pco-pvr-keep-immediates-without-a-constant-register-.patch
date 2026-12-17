@@ -1,0 +1,229 @@
+From 690559a51b2b68f24550a6ce0bd91193134ffa0a Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 08:36:32 +0200
+Subject: [PATCH 15/33] pco,pvr: keep immediates without a constant register in
+ shared registers
+
+A 32-bit immediate that the constant register bank does not hold was
+materialised with a bitwise move every time the shader ran; a YUV to RGB
+conversion spends ten of its thirty-eight instruction groups on that.
+
+Have pco_const_imms park such values in a pool of shared registers
+appended after everything the driver allocated, recording them in the
+shader data. The pipeline uploads the pool once and the descriptor
+program DMAs it into the registers per task. Internal shaders, which run
+without a descriptor program, keep the moves.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_const_imms.c         | 51 +++++++++++++++++++-
+ src/imagination/pco/pco_data.h               | 10 ++++
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c |  9 ++++
+ src/imagination/vulkan/pvr_arch_pipeline.c   | 45 ++++++++++++++++-
+ 4 files changed, 113 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_const_imms.c b/src/imagination/pco/pco_const_imms.c
+index 6860e04..4cd3cbd 100644
+--- a/src/imagination/pco/pco_const_imms.c
++++ b/src/imagination/pco/pco_const_imms.c
+@@ -169,6 +169,53 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
+  * \param[in,out] shader PCO shader.
+  * \return True if the pass made progress.
+  */
++/*
++ * An immediate the constant register bank does not hold costs a bitwise op
++ * every time the shader runs. The value is the same for the whole draw, so
++ * park it in a shared register instead and have the PDS fill it once per
++ * task; the driver DMAs the pool from a buffer it uploads with the pipeline.
++ */
++static bool hoist_literal(pco_shader *shader, pco_func *func, pco_instr *instr)
++{
++   pco_common_data *common = &shader->data.common;
++   uint32_t imm = pco_ref_get_imm(instr->src[0]);
++   unsigned idx;
++
++   /* Internal shaders run without a descriptor program to fill the pool. */
++   if (shader->is_internal)
++      return false;
++
++   for (idx = 0; idx < common->literals.count; ++idx) {
++      if (common->literal_vals[idx] == imm)
++         break;
++   }
++
++   if (idx == common->literals.count) {
++      if (idx == PCO_MAX_LITERALS)
++         return false;
++
++      if (!idx)
++         common->literals.start = common->shareds;
++
++      /* The pool has to stay one contiguous range. */
++      if (common->shareds != common->literals.start + common->literals.count)
++         return false;
++
++      common->literal_vals[idx] = imm;
++      ++common->literals.count;
++      ++common->shareds;
++   }
++
++   pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
++
++   pco_mov(&b,
++           instr->dest[0],
++           pco_ref_hwreg(common->literals.start + idx, PCO_REG_CLASS_SHARED));
++   pco_instr_delete(instr);
++
++   return true;
++}
++
+ bool pco_const_imms(pco_shader *shader)
+ {
+    bool progress = false;
+@@ -181,8 +228,10 @@ bool pco_const_imms(pco_shader *shader)
+          const struct const_reg_def *const_reg_def =
+             constreg_lookup(pco_ref_get_imm(instr->src[0]));
+ 
+-         if (!const_reg_def)
++         if (!const_reg_def) {
++            progress |= hoist_literal(shader, func, instr);
+             continue;
++         }
+ 
+          pco_builder b =
+             pco_builder_create(func, pco_cursor_before_instr(instr));
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 7552c5c..77b4fb1 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -218,6 +218,9 @@ typedef struct _pco_ubo_data {
+    unsigned offset; /** Byte offset of the range within the buffer. */
+ } pco_ubo_data;
+ 
++/** Most immediates a shader may keep in shared registers. */
++#define PCO_MAX_LITERALS 32
++
+ /** PCO common data. */
+ typedef struct _pco_common_data {
+    /** System value mappings. */
+@@ -233,6 +236,13 @@ typedef struct _pco_common_data {
+    pco_ubo_data ubos[PCO_MAX_PROMOTED_UBOS];
+    unsigned ubo_count;
+ 
++   /**
++    * Immediates with no constant register of their own, kept in shared
++    * registers the PDS fills once per task instead of an op per instance.
++    */
++   pco_range literals;
++   uint32_t literal_vals[PCO_MAX_LITERALS];
++
+    pco_range point_sampler;
+    pco_range ia_sampler;
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 3b6372a..a35fc3d 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -6092,6 +6092,15 @@ static VkResult pvr_setup_descriptor_mappings(
+       buffer++;
+    }
+ 
++   if (data->common.literals.count) {
++      /* Uploaded with the pipeline. */
++      assert(descriptor_state->static_consts);
++      args.buffer[buffer].addr = descriptor_state->static_consts->dev_addr.addr;
++      args.buffer[buffer].start = data->common.literals.start;
++      args.buffer[buffer].count = data->common.literals.count;
++      buffer++;
++   }
++
+    if (stage == PVR_STAGE_ALLOCATION_FRAGMENT && data->fs.blend_consts.count) {
+       const struct vk_color_blend_state *cb =
+          &cmd_buffer->vk.dynamic_graphics_state.cb;
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index e1576e3..ee66f38 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -395,6 +395,23 @@ static void pvr_pds_descriptor_program_destroy(
+    pvr_bo_suballoc_free(descriptor_state->static_consts);
+ }
+ 
++/* Immediates the compiler moved into shared registers. */
++static VkResult pvr_pipeline_upload_literals(
++   struct pvr_device *const device,
++   const pco_data *const data,
++   struct pvr_stage_allocation_descriptor_state *const descriptor_state)
++{
++   if (!data->common.literals.count)
++      return VK_SUCCESS;
++
++   return pvr_gpu_upload(device,
++                         device->heaps.general_heap,
++                         data->common.literal_vals,
++                         PVR_DW_TO_BYTES(data->common.literals.count),
++                         16,
++                         &descriptor_state->static_consts);
++}
++
+ /******************************************************************************
+    Generic pipeline functions
+  ******************************************************************************/
+@@ -586,6 +603,14 @@ static VkResult pvr_compute_pipeline_compile(
+    if (result != VK_SUCCESS)
+       goto err_free_build_context;
+ 
++   result = pvr_pipeline_upload_literals(device,
++                                         &compute_pipeline->cs_data,
++                                         &compute_pipeline->descriptor_state);
++   if (result != VK_SUCCESS) {
++      pvr_bo_suballoc_free(compute_pipeline->shader_state.shader_bo);
++      goto err_free_build_context;
++   }
++
+    ralloc_free(shader_mem_ctx);
+ 
+    return VK_SUCCESS;
+@@ -2852,6 +2877,20 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+          goto err_free_pipeline_xfb_state;
+    }
+ 
++   result = pvr_pipeline_upload_literals(device,
++                                         &gfx_pipeline->vs_data,
++                                         &vertex_state->descriptor_state);
++   if (result != VK_SUCCESS)
++      goto err_free_fragment_bo;
++
++   if (*fs) {
++      result = pvr_pipeline_upload_literals(device,
++                                            &gfx_pipeline->fs_data,
++                                            &fragment_state->descriptor_state);
++      if (result != VK_SUCCESS)
++         goto err_free_vertex_literals;
++   }
++
+    struct vk_pipeline_robustness_state vs_rs;
+    pvr_pipeline_robustness_state(
+       device,
+@@ -2868,7 +2907,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+       vs_rs.vertex_inputs != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED,
+       &vertex_state->pds_attrib_programs);
+    if (result != VK_SUCCESS)
+-      goto err_free_fragment_bo;
++      goto err_free_literals;
+ 
+    /* FIXME: When the temp_buffer_total_size is non-zero we need to allocate a
+     * scratch buffer for both vertex and fragment stage.
+@@ -2881,6 +2920,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+ 
+    return VK_SUCCESS;
+ 
++err_free_literals:
++   pvr_bo_suballoc_free(fragment_state->descriptor_state.static_consts);
++err_free_vertex_literals:
++   pvr_bo_suballoc_free(vertex_state->descriptor_state.static_consts);
+ err_free_fragment_bo:
+    pvr_bo_suballoc_free(fragment_state->shader_bo);
+ err_free_pipeline_xfb_state:
+-- 
+2.43.0
+

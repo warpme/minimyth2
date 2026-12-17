@@ -1,0 +1,150 @@
+From 59bf85abd7c053635705f9451ce0968e2c26ceb4 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:39:29 +0200
+Subject: [PATCH 08/33] pco: skip the coverage check and ISP feedback for
+ single-sampled shaders
+
+Every fragment shader got a check of its sample against the coverage mask
+inserted at the start, and fed the helper invocation state back to the
+ISP, which made every pipeline a punch-through one. With one sample and a
+full mask the coverage is all or nothing, so there is nothing to test.
+
+Record in the shader data that a pipeline is statically single-sampled,
+and do not insert the check for it. Feed back a discard condition only
+when the shader can discard at all; when it cannot and there is no depth
+feedback either, the feedback instruction is left out and the pipeline is
+opaque.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_data.h             |  3 ++
+ src/imagination/pco/pco_internal.h         |  2 +-
+ src/imagination/pco/pco_nir.c              |  2 +-
+ src/imagination/pco/pco_nir_pvfio.c        | 34 ++++++++++++++++++++--
+ src/imagination/vulkan/pvr_arch_pipeline.c |  6 ++++
+ 5 files changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index e896c4c..e47e938 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -135,6 +135,9 @@ typedef struct _pco_fs_data {
+       bool alpha_to_one;
+       bool sample_mask;
+    } meta_present;
++
++   /* Statically single-sampled with a full mask: skip per-sample coverage. */
++   bool single_sample;
+ } pco_fs_data;
+ 
+ /** PCO compute shader-specific data. */
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 88a8ea8..7ac70ea 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1830,7 +1830,7 @@ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+ bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
+ bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
+-bool pco_nir_lower_sample_mask_out(nir_shader *shader);
++bool pco_nir_lower_sample_mask_out(nir_shader *shader, const pco_fs_data *fs);
+ bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
+ bool pco_nir_lower_subgroups(nir_shader *shader);
+ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 2113667..da167ca 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1097,7 +1097,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
+       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
+       if (!internal)
+-         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
++         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, &data->fs);
+       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, &data->fs);
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index 8762dcb..5fcaf76 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -501,12 +501,16 @@ static bool lower_sample_mask_out(nir_builder *b, nir_intrinsic_instr *intr, UNU
+    return true;
+ }
+ 
+-bool pco_nir_lower_sample_mask_out(nir_shader *shader)
++bool pco_nir_lower_sample_mask_out(nir_shader *shader, const pco_fs_data *fs)
+ {
+    bool progress = nir_shader_intrinsics_pass(shader, lower_sample_mask_out, nir_metadata_control_flow, NULL);
+    if (progress)
+       return true;
+ 
++   /* One sample with a full mask: coverage alone decides. */
++   if (fs->single_sample)
++      return false;
++
+    /* If the sample check isn't present, then add one ourselves. */
+    nir_builder b = nir_builder_at(
+       nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader))));
+@@ -516,6 +520,30 @@ bool pco_nir_lower_sample_mask_out(nir_shader *shader)
+    return true;
+ }
+ 
++static bool shader_has_discards(nir_shader *shader)
++{
++   nir_foreach_function_impl (impl, shader) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_demote:
++            case nir_intrinsic_demote_if:
++            case nir_intrinsic_terminate:
++            case nir_intrinsic_terminate_if:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++   }
++
++   return false;
++}
++
+ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
+ {
+    nir_shader *shader = b->shader;
+@@ -555,7 +583,9 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
+ 
+    nir_def *undef = nir_undef(b, 1, 32);
+ 
+-   nir_def *discard_cond = nir_is_helper_invocation(b, 1);
++   /* Without a discard the coverage needs no feedback. */
++   nir_def *discard_cond =
++      shader_has_discards(shader) ? nir_is_helper_invocation(b, 1) : NULL;
+ 
+    /* Drop depth writes and discard cond if early fragment tests. */
+    if (shader->info.fs.early_fragment_tests) {
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 5b38022..b89945e 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2154,6 +2154,12 @@ pvr_preprocess_shader_data(pco_data *data,
+           BITSET_TEST(state->dynamic,
+                       MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
+          data->fs.meta_present.sample_mask = true;
++      } else if (!state->ms || state->ms->rasterization_samples <= 1) {
++         /* One sample: coverage is all or nothing, no per-sample masking. */
++         if (state->ms && !(state->ms->sample_mask & 1))
++            data->fs.meta_present.sample_mask = true;
++         else
++            data->fs.single_sample = true;
+       } else if (state->ms) {
+          const uint16_t full = BITFIELD_MASK(state->ms->rasterization_samples);
+ 
+-- 
+2.43.0
+

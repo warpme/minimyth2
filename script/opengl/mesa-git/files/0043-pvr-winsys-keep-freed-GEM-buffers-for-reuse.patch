@@ -1,0 +1,260 @@
+From c9b6e01c5d0d9919fe8e71332e658eb0bbffe091 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:36:43 +0200
+Subject: [PATCH 04/33] pvr: winsys: keep freed GEM buffers for reuse
+
+Creating a GEM buffer has the kernel allocate, zero and map its pages, and
+closing it tears all of that down again. Clients that allocate per frame,
+as GL frontends do for intermediate images, spend most of the frame there.
+
+Keep freed buffers on a per-winsys list, up to a modest total, and hand one
+back when a request for the same size and flags comes in. Only ordinary
+device memory and CPU visible buffers are recycled: buffers the firmware or
+the parameter manager own may rely on starting out zeroed.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ .../vulkan/winsys/powervr/pvr_drm.c           |   3 +
+ .../vulkan/winsys/powervr/pvr_drm.h           |   7 ++
+ .../vulkan/winsys/powervr/pvr_drm_bo.c        | 115 +++++++++++++++++-
+ .../vulkan/winsys/powervr/pvr_drm_bo.h        |   9 ++
+ 4 files changed, 133 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm.c b/src/imagination/vulkan/winsys/powervr/pvr_drm.c
+index 2dcbcdd..4393637 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm.c
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm.c
+@@ -127,6 +127,7 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
+              &destroy_vm_context_args,
+              VK_ERROR_UNKNOWN);
+ 
++   pvr_drm_bo_cache_finish(drm_ws);
+    util_sparse_array_finish(&drm_ws->bo_map);
+    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
+ 
+@@ -828,6 +829,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
+    util_sparse_array_init(&drm_ws->bo_map,
+                           sizeof(struct pvr_drm_winsys_bo),
+                           512);
++   pvr_drm_bo_cache_init(drm_ws);
+ 
+    result = pvr_drm_get_gpu_info(drm_ws, &gpu_info);
+    if (result != VK_SUCCESS)
+@@ -887,6 +889,7 @@ err_pvr_destroy_vm_context:
+              VK_ERROR_UNKNOWN);
+ 
+ err_util_sparse_array_finish_bo_map:
++   pvr_drm_bo_cache_finish(drm_ws);
+    util_sparse_array_finish(&drm_ws->bo_map);
+    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
+ 
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm.h b/src/imagination/vulkan/winsys/powervr/pvr_drm.h
+index 3399fef..c7fdd57 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm.h
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm.h
+@@ -31,6 +31,8 @@
+ #include "pvr_winsys.h"
+ #include "util/macros.h"
+ #include "util/rwlock.h"
++#include "util/list.h"
++#include "util/simple_mtx.h"
+ #include "util/sparse_array.h"
+ 
+ struct pvr_drm_winsys_heap {
+@@ -69,6 +71,11 @@ struct pvr_drm_winsys {
+     */
+    struct util_sparse_array bo_map;
+ 
++   /* Freed GEM BOs kept for reuse, see pvr_drm_bo_cache_take(). */
++   simple_mtx_t bo_cache_mtx;
++   struct list_head bo_cache;
++   uint64_t bo_cache_size;
++
+    /* Required heaps */
+    struct pvr_drm_winsys_heap general_heap;
+    struct pvr_drm_winsys_heap pds_heap;
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c b/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c
+index 15d4299..5420f65 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c
+@@ -39,6 +39,7 @@
+ #include "pvr_winsys_helper.h"
+ #include "util/bitscan.h"
+ #include "util/macros.h"
++#include "util/simple_mtx.h"
+ #include "vk_alloc.h"
+ #include "vk_log.h"
+ 
+@@ -109,13 +110,111 @@ static void pvr_drm_buffer_acquire(struct pvr_drm_winsys_bo *drm_bo)
+    p_atomic_inc(&drm_bo->ref_count);
+ }
+ 
++/*
++ * The kernel zeroes and maps the pages of a fresh BO and tears them down again
++ * on close, which is most of what a frame costs when the client allocates per
++ * frame. Keep freed BOs around instead and hand them back for the next request
++ * of the same size and flags; nothing above expects a new BO to be zeroed.
++ */
++#define PVR_DRM_BO_CACHE_MAX_BO_SIZE (32ULL * 1024 * 1024)
++#define PVR_DRM_BO_CACHE_MAX_SIZE (128ULL * 1024 * 1024)
++
++void pvr_drm_bo_cache_init(struct pvr_drm_winsys *drm_ws)
++{
++   simple_mtx_init(&drm_ws->bo_cache_mtx, mtx_plain);
++   list_inithead(&drm_ws->bo_cache);
++   drm_ws->bo_cache_size = 0;
++}
++
++/* Called with no other users of the winsys left. */
++void pvr_drm_bo_cache_finish(struct pvr_drm_winsys *drm_ws)
++{
++   list_for_each_entry_safe (struct pvr_drm_winsys_bo,
++                             drm_bo,
++                             &drm_ws->bo_cache,
++                             cache_link) {
++      uint32_t handle = drm_bo->handle;
++
++      list_del(&drm_bo->cache_link);
++      memset(drm_bo, 0, sizeof(*drm_bo));
++      pvr_drm_destroy_gem_bo(drm_ws, handle);
++   }
++
++   simple_mtx_destroy(&drm_ws->bo_cache_mtx);
++}
++
++static struct pvr_drm_winsys_bo *
++pvr_drm_bo_cache_take(struct pvr_drm_winsys *drm_ws,
++                      uint64_t size,
++                      uint64_t drm_flags)
++{
++   struct pvr_drm_winsys_bo *found = NULL;
++
++   simple_mtx_lock(&drm_ws->bo_cache_mtx);
++   list_for_each_entry (struct pvr_drm_winsys_bo,
++                        drm_bo,
++                        &drm_ws->bo_cache,
++                        cache_link) {
++      if (drm_bo->base.size == size && drm_bo->flags == drm_flags) {
++         list_del(&drm_bo->cache_link);
++         drm_ws->bo_cache_size -= size;
++         found = drm_bo;
++         break;
++      }
++   }
++
++   simple_mtx_unlock(&drm_ws->bo_cache_mtx);
++
++   return found;
++}
++
++/*
++ * Takes over the last reference. Returns false when the BO is not kept, in
++ * which case the caller destroys it. Must be called under dmabuf_bo_lock.
++ */
++static bool pvr_drm_bo_cache_put(struct pvr_drm_winsys *drm_ws,
++                                 struct pvr_drm_winsys_bo *drm_bo)
++{
++   if (!drm_bo->cacheable ||
++       drm_bo->base.size > PVR_DRM_BO_CACHE_MAX_BO_SIZE)
++      return false;
++
++   if (drm_bo->base.map)
++      pvr_drm_winsys_buffer_unmap(&drm_bo->base, false);
++
++   simple_mtx_lock(&drm_ws->bo_cache_mtx);
++
++   /* Drop the oldest entries until the new one fits */
++   while (drm_ws->bo_cache_size + drm_bo->base.size >
++             PVR_DRM_BO_CACHE_MAX_SIZE &&
++          !list_is_empty(&drm_ws->bo_cache)) {
++      struct pvr_drm_winsys_bo *old = list_first_entry(&drm_ws->bo_cache,
++                                                       struct pvr_drm_winsys_bo,
++                                                       cache_link);
++      uint32_t handle = old->handle;
++
++      list_del(&old->cache_link);
++      drm_ws->bo_cache_size -= old->base.size;
++      memset(old, 0, sizeof(*old));
++      pvr_drm_destroy_gem_bo(drm_ws, handle);
++   }
++
++   list_addtail(&drm_bo->cache_link, &drm_ws->bo_cache);
++   drm_ws->bo_cache_size += drm_bo->base.size;
++
++   simple_mtx_unlock(&drm_ws->bo_cache_mtx);
++
++   return true;
++}
++
+ static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
+ {
+    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(drm_bo->base.ws);
+ 
+    u_rwlock_rdlock(&drm_ws->dmabuf_bo_lock);
+ 
+-   if (p_atomic_dec_return(&drm_bo->ref_count) == 0) {
++   if (p_atomic_dec_return(&drm_bo->ref_count) == 0 &&
++       !pvr_drm_bo_cache_put(drm_ws, drm_bo)) {
+       uint32_t handle = drm_bo->handle;
+ 
+       /* Our BO structs are stored in a sparse array in the winsys structure,
+@@ -207,6 +306,13 @@ VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
+    if (type == PVR_WINSYS_BO_TYPE_DISPLAY)
+       return pvr_drm_display_buffer_create(drm_ws, size, bo_out);
+ 
++   drm_bo = pvr_drm_bo_cache_take(drm_ws, size, drm_flags);
++   if (drm_bo) {
++      p_atomic_set(&drm_bo->ref_count, 1);
++      *bo_out = &drm_bo->base;
++      return VK_SUCCESS;
++   }
++
+    result = pvr_drm_create_gem_bo(drm_ws, drm_flags, size, &handle);
+    if (result != VK_SUCCESS)
+       return result;
+@@ -218,6 +324,13 @@ VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
+    drm_bo->base.ws = ws;
+    drm_bo->handle = handle;
+    drm_bo->flags = drm_flags;
++   /*
++    * Buffers the firmware or the parameter manager own (free lists, render
++    * target structures) may rely on starting out zeroed, so only recycle
++    * ordinary device memory and CPU visible buffers.
++    */
++   drm_bo->cacheable = !(drm_flags & (DRM_PVR_BO_PM_FW_PROTECT |
++                                      DRM_PVR_BO_BYPASS_DEVICE_CACHE));
+ 
+    p_atomic_set(&drm_bo->ref_count, 1);
+ 
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.h b/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.h
+index b7879b1..225c350 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.h
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.h
+@@ -28,6 +28,8 @@
+ #include <stdint.h>
+ #include <vulkan/vulkan.h>
+ 
++#include "util/list.h"
++
+ #include "pvr_drm.h"
+ #include "pvr_winsys.h"
+ #include "util/macros.h"
+@@ -42,8 +44,15 @@ struct pvr_drm_winsys_bo {
+ 
+    uint32_t handle;
+    uint64_t flags;
++
++   /* Only BOs this winsys allocated itself may be recycled. */
++   bool cacheable;
++   struct list_head cache_link;
+ };
+ 
++void pvr_drm_bo_cache_init(struct pvr_drm_winsys *drm_ws);
++void pvr_drm_bo_cache_finish(struct pvr_drm_winsys *drm_ws);
++
+ struct pvr_drm_winsys_vma {
+    struct pvr_winsys_vma base;
+ };
+-- 
+2.43.0
+

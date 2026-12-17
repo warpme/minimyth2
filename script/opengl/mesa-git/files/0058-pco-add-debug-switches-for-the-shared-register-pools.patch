@@ -1,0 +1,77 @@
+From 0100babbfee547d0c3ec93f4ad37250397d6cf81 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 11:08:12 +0200
+Subject: [PATCH 19/33] pco: add debug switches for the shared register pools
+
+PCO_DEBUG=no_literals keeps immediates as moves and no_ubo_promote
+leaves uniform buffer loads in place, so either mechanism can be ruled
+in or out when a shader misbehaves.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_const_imms.c | 2 +-
+ src/imagination/pco/pco_debug.c      | 6 ++++++
+ src/imagination/pco/pco_internal.h   | 2 ++
+ src/imagination/pco/pco_nir.c        | 3 ++-
+ 4 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_const_imms.c b/src/imagination/pco/pco_const_imms.c
+index 4cd3cbd..525e90e 100644
+--- a/src/imagination/pco/pco_const_imms.c
++++ b/src/imagination/pco/pco_const_imms.c
+@@ -182,7 +182,7 @@ static bool hoist_literal(pco_shader *shader, pco_func *func, pco_instr *instr)
+    unsigned idx;
+ 
+    /* Internal shaders run without a descriptor program to fill the pool. */
+-   if (shader->is_internal)
++   if (shader->is_internal || PCO_DEBUG(NO_LITERALS))
+       return false;
+ 
+    for (idx = 0; idx < common->literals.count; ++idx) {
+diff --git a/src/imagination/pco/pco_debug.c b/src/imagination/pco/pco_debug.c
+index 0da0177..ba932b1 100644
+--- a/src/imagination/pco/pco_debug.c
++++ b/src/imagination/pco/pco_debug.c
+@@ -43,6 +43,12 @@ static const struct debug_named_value pco_debug_options[] = {
+      "Skip attempting to allocate temps with the optimal amount during RA." },
+    { "no_dma_cache", PCO_DEBUG_NO_DMA_CACHE, "Disable DMA cache." },
+    { "preamble", PCO_DEBUG_PREAMBLE, "Enable preamble shader." },
++   { "no_literals",
++     PCO_DEBUG_NO_LITERALS,
++     "Keep immediates as moves instead of a shared register pool." },
++   { "no_ubo_promote",
++     PCO_DEBUG_NO_UBO_PROMOTE,
++     "Do not keep draw-constant uniform buffer ranges in shared registers." },
+    DEBUG_NAMED_VALUE_END,
+ };
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index c04156b..20cc1d8 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -71,6 +71,8 @@ enum pco_debug {
+    PCO_DEBUG_RA_SKIP_OPT = BITFIELD64_BIT(7),
+    PCO_DEBUG_NO_DMA_CACHE = BITFIELD64_BIT(8),
+    PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
++   PCO_DEBUG_NO_LITERALS = BITFIELD64_BIT(10),
++   PCO_DEBUG_NO_UBO_PROMOTE = BITFIELD64_BIT(11),
+ };
+ 
+ extern uint64_t pco_debug;
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 80eade1..a7ea7e0 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1270,7 +1270,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
+ 
+    /* Offsets are folded now, so draw-constant uniform loads can be spotted. */
+-   NIR_PASS(_, nir, pco_nir_promote_ubos, data);
++   if (!PCO_DEBUG(NO_UBO_PROMOTE))
++      NIR_PASS(_, nir, pco_nir_promote_ubos, data);
+ 
+    pco_nir_opt(ctx, nir, data, false);
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,389 @@
+From 07ebb8c9100346cee673de8f31e4c75ac1c8c860 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:39:29 +0200
+Subject: [PATCH 10/33] pvr: carve small command buffer allocations out of
+ arena chunks
+
+A draw makes several allocations of a few hundred bytes for its PDS
+programs and descriptor tables, all of which live as long as the command
+buffer. Each one went through the device suballocator: a heap allocation
+for the bookkeeping, a lock, a list node, and the reverse on reset.
+
+Carve them out of 64 KiB chunks owned by the command buffer instead, with
+the bookkeeping in slabs that are freed with it. The entries have no
+allocator, which the suballocator's free treats as nothing to do, so
+callers that release an allocation early keep working. Uploads of PDS
+programs and general data take the same path.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 236 ++++++++++++++++---
+ src/imagination/vulkan/pvr_bo.c              |   3 +-
+ src/imagination/vulkan/pvr_cmd_buffer.h      |  20 ++
+ 3 files changed, 225 insertions(+), 34 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 0b43592..29b15fb 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -223,6 +223,18 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
+       pvr_bo_suballoc_free(suballoc_bo);
+    }
+ 
++   /* The arena chunks were on bo_list; only the entry slabs are left. */
++   list_for_each_entry_safe (struct pvr_suballoc_slab,
++                             slab,
++                             &cmd_buffer->suballoc_slabs,
++                             link) {
++      list_del(&slab->link);
++      vk_free(&cmd_buffer->vk.pool->alloc, slab);
++   }
++
++   cmd_buffer->arena_general = (struct pvr_cmd_buffer_arena){ 0 };
++   cmd_buffer->arena_pds = (struct pvr_cmd_buffer_arena){ 0 };
++
+    /* At the end of any graphics job, all of these get moved elsewhere */
+    assert(list_is_empty(&cmd_buffer->deferred_clears));
+ 
+@@ -302,6 +314,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
+    list_inithead(&cmd_buffer->deferred_clears);
+    list_inithead(&cmd_buffer->sub_cmds);
+    list_inithead(&cmd_buffer->bo_list);
++   list_inithead(&cmd_buffer->suballoc_slabs);
+ 
+    cmd_buffer->state.cond_render_buffer_addr = 0;
+    cmd_buffer->state.cond_render_invert = true;
+@@ -468,6 +481,14 @@ pvr_cmd_buffer_emit_ppp_state(const struct pvr_cmd_buffer *const cmd_buffer,
+    return csb->status;
+ }
+ 
++static VkResult
++pvr_cmd_buffer_alloc_mem_aligned(struct pvr_cmd_buffer *cmd_buffer,
++                                 struct pvr_winsys_heap *heap,
++                                 uint64_t size,
++                                 uint32_t align,
++                                 bool zero,
++                                 struct pvr_suballoc_bo **const pvr_bo_out);
++
+ VkResult
+ pvr_arch_cmd_buffer_upload_general(struct pvr_cmd_buffer *const cmd_buffer,
+                                    const void *const data,
+@@ -475,21 +496,18 @@ pvr_arch_cmd_buffer_upload_general(struct pvr_cmd_buffer *const cmd_buffer,
+                                    struct pvr_suballoc_bo **const pvr_bo_out)
+ {
+    struct pvr_device *const device = cmd_buffer->device;
+-   const uint32_t cache_line_size =
+-      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+    struct pvr_suballoc_bo *suballoc_bo;
+    VkResult result;
+ 
+-   result = pvr_gpu_upload(device,
+-                           device->heaps.general_heap,
+-                           data,
+-                           size,
+-                           cache_line_size,
+-                           &suballoc_bo);
++   result = pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
++                                          device->heaps.general_heap,
++                                          size,
++                                          &suballoc_bo);
+    if (result != VK_SUCCESS)
+-      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
++      return result;
+ 
+-   list_add(&suballoc_bo->link, &cmd_buffer->bo_list);
++   if (data)
++      memcpy(pvr_bo_suballoc_get_map_addr(suballoc_bo), data, size);
+ 
+    *pvr_bo_out = suballoc_bo;
+ 
+@@ -535,21 +553,47 @@ pvr_arch_cmd_buffer_upload_pds(struct pvr_cmd_buffer *const cmd_buffer,
+                                struct pvr_pds_upload *const pds_upload_out)
+ {
+    struct pvr_device *const device = cmd_buffer->device;
++   const uint64_t heap_base = device->heaps.pds_heap->base_addr.addr;
++   /* All alignment and sizes below are in bytes. */
++   const size_t data_size = PVR_DW_TO_BYTES(data_size_dwords);
++   const size_t code_size = PVR_DW_TO_BYTES(code_size_dwords);
++   const uint64_t data_aligned_size = ALIGN_POT(data_size, data_alignment);
++   const uint64_t code_aligned_size = ALIGN_POT(code_size, code_alignment);
++   const uint32_t code_offset = ALIGN_POT(data_aligned_size, code_alignment);
++   const uint64_t bo_alignment = MAX2(min_alignment, data_alignment);
++   const uint64_t bo_size = (!!code) ? (code_offset + code_aligned_size)
++                                     : data_aligned_size;
++   struct pvr_suballoc_bo *suballoc_bo;
+    VkResult result;
++   uint8_t *map;
++
++   assert(code || data);
+ 
+-   result = pvr_gpu_upload_pds(device,
+-                               data,
+-                               data_size_dwords,
+-                               data_alignment,
+-                               code,
+-                               code_size_dwords,
+-                               code_alignment,
+-                               min_alignment,
+-                               pds_upload_out);
++   result = pvr_cmd_buffer_alloc_mem_aligned(cmd_buffer,
++                                             device->heaps.pds_heap,
++                                             bo_size,
++                                             bo_alignment,
++                                             true,
++                                             &suballoc_bo);
+    if (result != VK_SUCCESS)
+-      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
++      return result;
+ 
+-   list_add(&pds_upload_out->pvr_bo->link, &cmd_buffer->bo_list);
++   map = pvr_bo_suballoc_get_map_addr(suballoc_bo);
++
++   *pds_upload_out = (struct pvr_pds_upload){ .pvr_bo = suballoc_bo };
++
++   if (data) {
++      memcpy(map, data, data_size);
++      pds_upload_out->data_offset = suballoc_bo->dev_addr.addr - heap_base;
++      pds_upload_out->data_size = data_aligned_size / 4;
++   }
++
++   if (code) {
++      memcpy(map + code_offset, code, code_size);
++      pds_upload_out->code_offset =
++         suballoc_bo->dev_addr.addr + code_offset - heap_base;
++      pds_upload_out->code_size = code_aligned_size / 4;
++   }
+ 
+    return VK_SUCCESS;
+ }
+@@ -2880,31 +2924,143 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
+    return VK_SUCCESS;
+ }
+ 
+-VkResult
+-pvr_arch_cmd_buffer_alloc_mem(struct pvr_cmd_buffer *cmd_buffer,
+-                              struct pvr_winsys_heap *heap,
+-                              uint64_t size,
+-                              struct pvr_suballoc_bo **const pvr_bo_out)
++static struct pvr_suballoc_bo *
++pvr_cmd_buffer_slab_entry(struct pvr_cmd_buffer *cmd_buffer)
++{
++   struct pvr_suballoc_slab *slab = NULL;
++
++   if (!list_is_empty(&cmd_buffer->suballoc_slabs)) {
++      slab = list_first_entry(&cmd_buffer->suballoc_slabs,
++                              struct pvr_suballoc_slab,
++                              link);
++      if (slab->used == PVR_CMD_BUFFER_SLAB_ENTRIES)
++         slab = NULL;
++   }
++
++   if (!slab) {
++      slab = vk_alloc(&cmd_buffer->vk.pool->alloc,
++                      sizeof(*slab),
++                      8,
++                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!slab)
++         return NULL;
++
++      slab->used = 0;
++      list_add(&slab->link, &cmd_buffer->suballoc_slabs);
++   }
++
++   return &slab->entries[slab->used++];
++}
++
++/*
++ * A draw makes several allocations of a few hundred bytes that all live as
++ * long as the command buffer, so carve them out of a chunk instead of paying
++ * for a heap allocation, a lock and a list node each time. The entries have
++ * no allocator, which pvr_bo_suballoc_free() treats as nothing to do.
++ */
++static VkResult
++pvr_cmd_buffer_arena_alloc(struct pvr_cmd_buffer *cmd_buffer,
++                           struct pvr_cmd_buffer_arena *arena,
++                           struct pvr_suballocator *allocator,
++                           uint32_t size,
++                           uint32_t align,
++                           bool zero,
++                           struct pvr_suballoc_bo **const pvr_bo_out)
++{
++   struct pvr_suballoc_bo *entry;
++   uint32_t offset;
++
++   assert(align <= PVR_CMD_BUFFER_ARENA_CHUNK_ALIGN);
++   size = ALIGN_POT(size, align);
++
++   if (arena->chunk) {
++      offset = ALIGN_POT(arena->next, align);
++      if (offset + size > arena->chunk->size)
++         arena->chunk = NULL;
++   }
++
++   if (!arena->chunk) {
++      VkResult result = pvr_bo_suballoc(allocator,
++                                        PVR_CMD_BUFFER_ARENA_CHUNK_SIZE,
++                                        PVR_CMD_BUFFER_ARENA_CHUNK_ALIGN,
++                                        false,
++                                        &arena->chunk);
++      if (result != VK_SUCCESS)
++         return result;
++
++      list_add(&arena->chunk->link, &cmd_buffer->bo_list);
++      offset = 0;
++   }
++
++   entry = pvr_cmd_buffer_slab_entry(cmd_buffer);
++   if (!entry)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   /* Self-linked so an early list_del() by the owner is harmless. */
++   list_inithead(&entry->link);
++   entry->allocator = NULL;
++   entry->bo = arena->chunk->bo;
++   entry->dev_addr = PVR_DEV_ADDR_OFFSET(arena->chunk->dev_addr, offset);
++   entry->offset = arena->chunk->offset + offset;
++   entry->size = size;
++
++   arena->next = offset + size;
++
++   if (zero)
++      memset(pvr_bo_suballoc_get_map_addr(entry), 0, size);
++
++   *pvr_bo_out = entry;
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++pvr_cmd_buffer_alloc_mem_aligned(struct pvr_cmd_buffer *cmd_buffer,
++                                 struct pvr_winsys_heap *heap,
++                                 uint64_t size,
++                                 uint32_t align,
++                                 bool zero,
++                                 struct pvr_suballoc_bo **const pvr_bo_out)
+ {
+    const uint32_t cache_line_size =
+       pvr_get_slc_cache_line_size(&cmd_buffer->device->pdevice->dev_info);
++   struct pvr_cmd_buffer_arena *arena = NULL;
+    struct pvr_suballoc_bo *suballoc_bo;
+    struct pvr_suballocator *allocator;
+    VkResult result;
+ 
+-   if (heap == cmd_buffer->device->heaps.general_heap)
++   if (heap == cmd_buffer->device->heaps.general_heap) {
+       allocator = &cmd_buffer->device->suballoc_general;
+-   else if (heap == cmd_buffer->device->heaps.pds_heap)
++      arena = &cmd_buffer->arena_general;
++   } else if (heap == cmd_buffer->device->heaps.pds_heap) {
+       allocator = &cmd_buffer->device->suballoc_pds;
+-   else if (heap == cmd_buffer->device->heaps.transfer_frag_heap)
++      arena = &cmd_buffer->arena_pds;
++   } else if (heap == cmd_buffer->device->heaps.transfer_frag_heap) {
+       allocator = &cmd_buffer->device->suballoc_transfer;
+-   else if (heap == cmd_buffer->device->heaps.usc_heap)
++   } else if (heap == cmd_buffer->device->heaps.usc_heap) {
+       allocator = &cmd_buffer->device->suballoc_usc;
+-   else
++   } else {
+       UNREACHABLE("Unknown heap type");
++   }
+ 
+-   result =
+-      pvr_bo_suballoc(allocator, size, cache_line_size, false, &suballoc_bo);
++   align = MAX2(align, cache_line_size);
++
++   if (arena && size <= PVR_CMD_BUFFER_ARENA_MAX_ALLOC &&
++       align <= PVR_CMD_BUFFER_ARENA_CHUNK_ALIGN) {
++      result = pvr_cmd_buffer_arena_alloc(cmd_buffer,
++                                          arena,
++                                          allocator,
++                                          size,
++                                          align,
++                                          zero,
++                                          pvr_bo_out);
++      if (result != VK_SUCCESS)
++         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
++
++      return VK_SUCCESS;
++   }
++
++   result = pvr_bo_suballoc(allocator, size, align, zero, &suballoc_bo);
+    if (result != VK_SUCCESS)
+       return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+ 
+@@ -2915,6 +3071,20 @@ pvr_arch_cmd_buffer_alloc_mem(struct pvr_cmd_buffer *cmd_buffer,
+    return VK_SUCCESS;
+ }
+ 
++VkResult
++pvr_arch_cmd_buffer_alloc_mem(struct pvr_cmd_buffer *cmd_buffer,
++                              struct pvr_winsys_heap *heap,
++                              uint64_t size,
++                              struct pvr_suballoc_bo **const pvr_bo_out)
++{
++   return pvr_cmd_buffer_alloc_mem_aligned(cmd_buffer,
++                                           heap,
++                                           size,
++                                           0,
++                                           false,
++                                           pvr_bo_out);
++}
++
+ static void pvr_cmd_bind_compute_pipeline(
+    const struct pvr_compute_pipeline *const compute_pipeline,
+    struct pvr_cmd_buffer *const cmd_buffer)
+diff --git a/src/imagination/vulkan/pvr_bo.c b/src/imagination/vulkan/pvr_bo.c
+index 629c4f8..c61d6ca 100644
+--- a/src/imagination/vulkan/pvr_bo.c
++++ b/src/imagination/vulkan/pvr_bo.c
+@@ -661,7 +661,8 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
+  */
+ void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo)
+ {
+-   if (!suballoc_bo)
++   /* Command buffer arena entries own nothing. */
++   if (!suballoc_bo || !suballoc_bo->allocator)
+       return;
+ 
+    simple_mtx_lock(&suballoc_bo->allocator->mtx);
+diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
+index 1dc8516..29eb6cb 100644
+--- a/src/imagination/vulkan/pvr_cmd_buffer.h
++++ b/src/imagination/vulkan/pvr_cmd_buffer.h
+@@ -621,12 +621,32 @@ struct pvr_cmd_buffer {
+    /* List of pvr_bo structs associated with this cmd buffer. */
+    struct list_head bo_list;
+ 
++   /* Small allocations are carved out of chunks that live until reset. */
++   struct pvr_cmd_buffer_arena {
++      struct pvr_suballoc_bo *chunk;
++      uint32_t next;
++   } arena_general, arena_pds;
++
++   /* Slabs of pvr_suballoc_bo entries for the arena allocations. */
++   struct list_head suballoc_slabs;
++
+    struct list_head sub_cmds;
+ 
+    /* U-trace integration */
+    struct u_trace trace;
+ };
+ 
++#define PVR_CMD_BUFFER_ARENA_CHUNK_SIZE (64U * 1024U)
++#define PVR_CMD_BUFFER_ARENA_CHUNK_ALIGN 4096U
++#define PVR_CMD_BUFFER_ARENA_MAX_ALLOC 4096U
++#define PVR_CMD_BUFFER_SLAB_ENTRIES 128U
++
++struct pvr_suballoc_slab {
++   struct list_head link;
++   uint32_t used;
++   struct pvr_suballoc_bo entries[PVR_CMD_BUFFER_SLAB_ENTRIES];
++};
++
+ VK_DEFINE_HANDLE_CASTS(pvr_cmd_buffer,
+                        vk.base,
+                        VkCommandBuffer,
+-- 
+2.43.0
+

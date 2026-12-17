@@ -1,0 +1,122 @@
+From 19589164a11620b0593b4411a540abf8575b345f Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 08:39:37 +0200
+Subject: [PATCH 17/33] pco: fold a saturate into the op that produces its
+ operand
+
+fsat is translated as an fadd with the saturate modifier and a zero
+operand, one instruction group per component even when the value comes
+straight out of an fadd, fmul or fmad that could saturate its own
+result. Blending does exactly this for every channel of the source
+colour.
+
+When the producer sits in the same block, has no other reader and does
+not saturate already, move the modifier onto it and drop the fadd. A
+blended textured quad goes from 34 to 30 instruction groups, and a 4K
+blended layer from 19.3 to 17.3 ms.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_opt.c | 79 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 79 insertions(+)
+
+diff --git a/src/imagination/pco/pco_opt.c b/src/imagination/pco/pco_opt.c
+index b9aedea..0128206 100644
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -539,6 +539,84 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
+    return progress;
+ }
+ 
++/* Whether a reference is a plain, unmodified zero. */
++static inline bool ref_is_zero(pco_ref ref)
++{
++   if (pco_ref_has_mods_set(ref))
++      return false;
++
++   if (pco_ref_is_imm(ref))
++      return pco_ref_get_imm(ref) == 0;
++
++   return pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST &&
++          pco_ref_get_reg_index(ref) == 0;
++}
++
++/* Number of instruction sources reading an SSA value, stopping at two. */
++static inline unsigned count_ssa_uses(pco_func *func, pco_ref def)
++{
++   unsigned count = 0;
++
++   pco_foreach_instr_in_func (instr, func) {
++      pco_foreach_instr_src_ssa (psrc, instr) {
++         if (psrc->val == def.val && ++count > 1)
++            return count;
++      }
++   }
++
++   return count;
++}
++
++/**
++ * \brief Folds a saturate into the float op that produces its operand.
++ *
++ * fsat arrives as `fadd.sat x, 0`; when x comes straight from an fadd, fmul
++ * or fmad with no other reader, that op can saturate its own result.
++ *
++ * \param[in,out] shader PCO shader.
++ * \return True if the pass made progress.
++ */
++static bool pco_opt_fold_sat(pco_shader *shader)
++{
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      pco_foreach_instr_in_func_safe (instr, func) {
++         if (instr->op != PCO_OP_FADD || !pco_instr_get_sat(instr))
++            continue;
++
++         pco_ref src = instr->src[0];
++         if (!pco_ref_is_ssa(src) || pco_ref_has_mods_set(src) ||
++             !ref_is_zero(instr->src[1]))
++            continue;
++
++         if (!pco_ref_is_ssa(instr->dest[0]) || pco_ref_has_mods_set(instr->dest[0]))
++            continue;
++
++         pco_instr *producer = find_parent_instr_from(src, instr);
++         if (!producer || producer->parent_block != instr->parent_block)
++            continue;
++
++         if (producer->op != PCO_OP_FADD && producer->op != PCO_OP_FMUL &&
++             producer->op != PCO_OP_FMAD)
++            continue;
++
++         if (pco_instr_get_sat(producer) || pco_ref_has_mods_set(producer->dest[0]))
++            continue;
++
++         if (count_ssa_uses(func, producer->dest[0]) != 1)
++            continue;
++
++         pco_instr_set_sat(producer, true);
++         producer->dest[0] = instr->dest[0];
++         pco_instr_delete(instr);
++         progress = true;
++      }
++   }
++
++   return progress;
++}
++
+ /**
+  * \brief Performs shader optimizations.
+  *
+@@ -553,6 +631,7 @@ bool pco_opt(pco_shader *shader)
+    PCO_PASS(progress, shader, pco_opt_prep_mods, &ctx);
+    PCO_PASS(progress, shader, pco_opt_back_prop);
+    PCO_PASS(progress, shader, pco_opt_fwd_prop);
++   PCO_PASS(progress, shader, pco_opt_fold_sat);
+    /* TODO: Track whether there are any comp instructions referencing hw
+     * registers resulting from the previous passes, and only run
+     * pco_opt_prop_hw_comps if this is the case.
+-- 
+2.43.0
+

@@ -1,17 +1,16 @@
 
 GARNAME      = mesa-git
 
+# head @17.12.2026
+GARVERSION   = 973b7361daee166a1d60abd6c565cf449c9bd7de
 # head @14.12.2026
-GARVERSION   = 5a809b0061ec55db8a02846770d17491a1fbfedb
-# 26.0.8 GA
-# GARVERSION   = 60e95b787857afbc9a00b693b91c0d9c8923a430
-# 25.3.6 GA
-# GARVERSION   = 06f9e28304d5d3f109c33535c1c25b9df5769af2
-# 26.1.1 GA @19.05.2026
+# GARVERSION   = 5a809b0061ec55db8a02846770d17491a1fbfedb
 
 MASTER_SITES = https://gitlab.freedesktop.org/mesa/mesa/-/archive/$(GARVERSION)/
 DISTFILES    = mesa-$(DISTNAME).tar.bz2
-PATCHFILES   = 0001-pvr-honour-explicit-DRM-modifier-plane-offset-on-image-import.patch
+
+ifeq (0,1)
+PATCHFILES  += 0001-pvr-honour-explicit-DRM-modifier-plane-offset-on-image-import.patch
 # https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47288
 PATCHFILES  += 0010-pco-add-different-flags-for-UBO-SSBO-robustness.patch
 PATCHFILES  += 0011-pvr-pass-robustness-when-creating-PDS-vertex-attrib-programs.patch
@@ -23,6 +22,44 @@ PATCHFILES  += 0016-pvr-implement-indirect-index-buffer-robust-access.patch
 PATCHFILES  += 0017-pvr-advertise-EXT_pipeline_robustness.patch
 # misc improvements
 PATCHFILES  += 0018-pco-gate-2D-sampling-of-3D-images-on-sampler2DViewOf3D.patch
+endif
+
+# jernejsk https://github.com/jernejsk/mesa/commits/a733-pvr/ @10.12.2026
+ifeq (1,1)
+PATCHFILES  += 0040-pvr-implement-VK_EXT_pipeline_robustness.patch
+PATCHFILES  += 0041-pvr-keep-render-target-datasets-around-for-reuse.patch
+PATCHFILES  += 0042-pvr-cache-the-generated-end-of-tile-and-load-op-prog.patch
+PATCHFILES  += 0043-pvr-winsys-keep-freed-GEM-buffers-for-reuse.patch
+PATCHFILES  += 0044-pvr-reuse-the-per-stage-scratch-buffers-and-dynamic-.patch
+PATCHFILES  += 0045-pvr-point-null-descriptors-at-real-resources.patch
+PATCHFILES  += 0046-pvr-read-only-the-fragment-state-that-is-dynamic-fro.patch
+PATCHFILES  += 0047-pco-skip-the-coverage-check-and-ISP-feedback-for-sin.patch
+PATCHFILES  += 0048-pco-only-build-the-sample-data-words-a-texture-fetch.patch
+PATCHFILES  += 0049-pvr-carve-small-command-buffer-allocations-out-of-ar.patch
+PATCHFILES  += 0050-nir-add-load_ubo_promoted_pco.patch
+PATCHFILES  += 0051-pvr-keep-draw-constant-uniform-buffer-ranges-in-shar.patch
+PATCHFILES  += 0052-pvr-honour-explicit-DRM-format-modifier-plane-layout.patch
+PATCHFILES  += 0053-pco-wait-for-a-fetch-where-its-result-is-first-neede.patch
+PATCHFILES  += 0054-pco-pvr-keep-immediates-without-a-constant-register-.patch
+PATCHFILES  += 0055-pco-swap-commutative-float-operands-instead-of-copyi.patch
+PATCHFILES  += 0056-pco-fold-a-saturate-into-the-op-that-produces-its-op.patch
+PATCHFILES  += 0057-pvr-stop-draining-the-queue-before-every-submit.patch
+PATCHFILES  += 0058-pco-add-debug-switches-for-the-shared-register-pools.patch
+PATCHFILES  += 0059-pco-schedule-vertex-shaders-for-register-pressure.patch
+PATCHFILES  += 0060-pco-read-shared-registers-in-place.patch
+PATCHFILES  += 0061-WIP-sized-descriptor-programs.patch
+PATCHFILES  += 0062-pco-ra-keep-fetch-sources-live-until-the-result-is-u.patch
+PATCHFILES  += 0063-pco-gate-2D-sampling-of-3D-images-on-sampler2DViewOf.patch
+PATCHFILES  += 0064-pco-skip-sample-position-handling-without-sample-sha.patch
+PATCHFILES  += 0065-pco-dual-issue-float-ops-in-main-ALU-groups.patch
+PATCHFILES  += 0066-pco-only-fetch-the-texture-channels-that-are-read.patch
+PATCHFILES  += 0067-pco-issue-fragment-shader-texture-reads-early.patch
+PATCHFILES  += 0068-pco-NaN-preserving-fmin-fmax-in-two-groups.patch
+PATCHFILES  += 0069-pco-turn-fadd-with-a-floored-source-into-fmad-when-n.patch
+PATCHFILES  += 0070-pco-dual-issue-mbyp.patch
+PATCHFILES  += 0071-pco-fold-pixel-output-writes-into-the-producing-inst.patch
+PATCHFILES  += 0072-pvr-compress-color-render-targets.patch
+endif
 
 WORKSRC      = $(WORKDIR)/mesa-$(GARVERSION)
 CATEGORIES   = $(CATEGORY)

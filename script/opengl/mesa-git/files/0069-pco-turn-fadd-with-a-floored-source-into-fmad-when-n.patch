@@ -1,0 +1,105 @@
+From 0f428c70d49b8e264a29c96a04d0065773c3d628 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 01:04:37 +0100
+Subject: [PATCH 30/33] pco: turn fadd with a floored source into fmad when
+ needed
+
+Only the first fadd source has a floor modifier, so when the second
+source is a register the second slot cannot reach, such as a shared
+register, the operands cannot be swapped and the register is copied
+into a temp first.
+
+Compute src1 * 1.0 + src0 with fmad instead, which has the floor
+modifier on its last source and takes src1 in the first slot.
+
+The 4K up_bicubic test shader goes from 77 to 69 groups.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_legalize.c | 61 +++++++++++++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_legalize.c b/src/imagination/pco/pco_legalize.c
+index 568aecf..e5aeb41 100644
+--- a/src/imagination/pco/pco_legalize.c
++++ b/src/imagination/pco/pco_legalize.c
+@@ -157,6 +157,60 @@ static bool try_swap_commutative_srcs(pco_instr *instr,
+    return true;
+ }
+ 
++/*
++ * Only the first source of fadd takes a floor modifier, so it cannot swap
++ * places with a second source that the second slot does not reach. Compute
++ * src1 * 1.0 + src0 instead, with src0 in the last fmad source.
++ */
++static pco_instr *try_fadd_to_fmad(pco_instr *instr, bool *progress)
++{
++   const struct pco_op_info *fmad_info = &pco_op_info[PCO_OP_FMAD];
++   const struct pco_op_info *info = &pco_op_info[instr->op];
++   bool needs_s124;
++
++   if (instr->op != PCO_OP_FADD || !instr->src[0].flr)
++      return instr;
++
++   if (!info->src_intrn_map[1] || !fmad_info->src_intrn_map[0] ||
++       !fmad_info->src_intrn_map[1] || !fmad_info->src_intrn_map[2]) {
++      return instr;
++   }
++
++   if (ref_src_map_valid(instr->src[1],
++                         PCO_IO_S0 + info->src_intrn_map[1] - 1,
++                         &needs_s124) ||
++       !ref_src_map_valid(instr->src[1],
++                          PCO_IO_S0 + fmad_info->src_intrn_map[0] - 1,
++                          &needs_s124) ||
++       !ref_src_map_valid(pco_fone,
++                          PCO_IO_S0 + fmad_info->src_intrn_map[1] - 1,
++                          &needs_s124) ||
++       !ref_src_map_valid(instr->src[0],
++                          PCO_IO_S0 + fmad_info->src_intrn_map[2] - 1,
++                          &needs_s124)) {
++      return instr;
++   }
++
++   pco_builder b =
++      pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
++   pco_instr *fmad = pco_fmad(&b,
++                              instr->dest[0],
++                              instr->src[1],
++                              pco_fone,
++                              instr->src[0],
++                              .olchk = pco_instr_get_olchk(instr),
++                              .exec_cnd = pco_instr_get_exec_cnd(instr),
++                              .end = pco_instr_get_end(instr),
++                              .atom = pco_instr_get_atom(instr),
++                              .rpt = pco_instr_get_rpt(instr),
++                              .sat = pco_instr_get_sat(instr));
++
++   pco_instr_delete(instr);
++   *progress = true;
++
++   return fmad;
++}
++
+ /**
+  * \brief Try to legalize an instruction's hardware source mappings.
+  *
+@@ -1054,10 +1108,13 @@ bool pco_pre_ra_legalize(pco_shader *shader)
+    pco_foreach_func_in_shader (func, shader) {
+       pco_foreach_instr_in_func_safe (instr, func) {
+          info = &pco_op_info[instr->op];
+-         if (info->type != PCO_OP_TYPE_PSEUDO)
++         if (info->type != PCO_OP_TYPE_PSEUDO) {
++            instr = try_fadd_to_fmad(instr, &progress);
++            info = &pco_op_info[instr->op];
+             progress |= try_legalize_src_mappings(instr, info);
+-         else
++         } else {
+             progress |= legalize_pseudo(instr, true);
++         }
+       }
+    }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,71 @@
+From 2655f62d20ac58c7fe3c48a491098bbf6f85c0fb Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 00:51:49 +0100
+Subject: [PATCH 25/33] pco: skip sample position handling without sample
+ shading
+
+Without sample shading the sample coverage meta bit is never set, so
+the fragment coordinate select and the coverage mask fixup on tile
+stores are dead code in every application shader.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_trans_nir.c | 35 +++++++++++++++++------------
+ 1 file changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index c7a963e..8473b08 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -538,6 +538,10 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
+          pco_ref xy_p[] = { pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC),
+                             pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC) };
+ 
++         /* Without sample shading the meta bit is never set. */
++         if (!tctx->shader->is_internal && !fs_data->uses.sample_shading)
++            return pco_mov(&tctx->b, dest, xy_p[component]);
++
+          return pco_csel(&tctx->b,
+                          dest,
+                          fs_is_single_sampled(tctx),
+@@ -750,20 +754,23 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
+               pco_ref_null(),
+               .savmsk_mode = PCO_SAVMSK_MODE_VM);
+ 
+-   pco_ref cov_mask_ms = pco_ref_new_ssa32(tctx->func);
+-   pco_savmsk(&tctx->b,
+-              cov_mask_ms,
+-              pco_ref_null(),
+-              .savmsk_mode = PCO_SAVMSK_MODE_ICM);
+-
+-   pco_ref cov_mask = pco_ref_new_ssa32(tctx->func);
+-   pco_csel(&tctx->b,
+-            cov_mask,
+-            fs_is_single_sampled(tctx),
+-            cov_mask_ss,
+-            cov_mask_ms,
+-            .tst_op_main = PCO_TST_OP_MAIN_GZERO,
+-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
++   pco_ref cov_mask = cov_mask_ss;
++   if (tctx->shader->is_internal || tctx->shader->data.fs.uses.sample_shading) {
++      pco_ref cov_mask_ms = pco_ref_new_ssa32(tctx->func);
++      pco_savmsk(&tctx->b,
++                 cov_mask_ms,
++                 pco_ref_null(),
++                 .savmsk_mode = PCO_SAVMSK_MODE_ICM);
++
++      cov_mask = pco_ref_new_ssa32(tctx->func);
++      pco_csel(&tctx->b,
++               cov_mask,
++               fs_is_single_sampled(tctx),
++               cov_mask_ss,
++               cov_mask_ms,
++               .tst_op_main = PCO_TST_OP_MAIN_GZERO,
++               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
++   }
+ 
+    return pco_st_tiled(&tctx->b,
+                        data_comp,
+-- 
+2.43.0
+

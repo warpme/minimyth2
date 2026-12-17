@@ -1,0 +1,58 @@
+From 63f850613dede6cab8760476bcebd7571b34264e Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 01:04:37 +0100
+Subject: [PATCH 31/33] pco: dual issue mbyp
+
+Phase 1 of a main ALU group can also run mbyp, so let copies pair with
+float ops and with each other.
+
+The 4K up_bicubic test shader goes from 69 to 66 groups, 41.5 to 37.1
+ms per frame together with the previous change.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_group_instrs.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_group_instrs.c b/src/imagination/pco/pco_group_instrs.c
+index 13b2499..a9a1712 100644
+--- a/src/imagination/pco/pco_group_instrs.c
++++ b/src/imagination/pco/pco_group_instrs.c
+@@ -216,13 +216,14 @@ static uint32_t instr_mod(const pco_instr *instr, enum pco_op_mod mod)
+    return pco_instr_has_mod(instr, mod) ? pco_instr_get_mod(instr, mod) : 0;
+ }
+ 
+-/* Float ops that a main ALU group can also run in its second phase. */
++/* Ops that a main ALU group can also run in its second phase. */
+ static bool is_dual_issue_op(const pco_instr *instr)
+ {
+    switch (instr->op) {
+    case PCO_OP_FADD:
+    case PCO_OP_FMUL:
+    case PCO_OP_FMAD:
++   case PCO_OP_MBYP:
+       break;
+ 
+    default:
+@@ -301,7 +302,8 @@ static bool fits_phase1(const pco_instr *instr, bool *swap)
+    if (pco_igrp_src_variant_try(&scratch, true) >= 0)
+       return true;
+ 
+-   if (!src_mods_fit(instr, 0, instr->src[1]) ||
++   if (instr->num_srcs < 2 ||
++       !src_mods_fit(instr, 0, instr->src[1]) ||
+        !src_mods_fit(instr, 1, instr->src[0])) {
+       return false;
+    }
+@@ -392,6 +394,8 @@ static unsigned main_variant(pco_instr *instr)
+       return pco_fmul_variant(instr);
+    case PCO_OP_FMAD:
+       return pco_fmad_variant(instr);
++   case PCO_OP_MBYP:
++      return pco_mbyp_variant(instr);
+    default:
+       UNREACHABLE("");
+    }
+-- 
+2.43.0
+

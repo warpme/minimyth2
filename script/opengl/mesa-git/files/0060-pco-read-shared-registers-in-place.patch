@@ -1,0 +1,38 @@
+From a4312a1b2c50a6c323e5a9206b5f4630d747d9b3 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Wed, 9 Dec 2026 21:14:48 +0100
+Subject: [PATCH 21/33] pco: read shared registers in place
+
+Loads from the common store were emitted as mbyp, which the forward
+propagation pass does not handle, so every uniform used in a shader
+cost a temp and a copy. Emit a plain mov instead and let it be forwarded
+into its users; vector components end up as hardware register comps.
+
+glmark2 phong vertex shader goes from 109 to 65 instruction groups and
+from 32 to 4 temps, refract from 136 to 80 groups. A 4K CAS-like
+sharpen pass drops from 66 to 58 groups.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_trans_nir.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index 6f9ec8b..c7a963e 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -1013,6 +1013,11 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
+       assert(offset < range->count);
+ 
+       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
++
++      /* Plain movs get forwarded, so shareds are read in place. */
++      if (!coeffs)
++         return pco_mov(&tctx->b, dest, src, .rpt = chans);
++
+       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
+    }
+ 
+-- 
+2.43.0
+

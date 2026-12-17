@@ -1,0 +1,72 @@
+From 8a90a85ee071e89b771969feaec4418333be1f2e Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 10 Dec 2026 00:52:07 +0100
+Subject: [PATCH 27/33] pco: only fetch the texture channels that are read
+
+Sampling always returned all channels of the destination, each of
+which occupies a register until the result is consumed. Shrink sample
+results to the channels that are read; luma and chroma planes only use
+one and two of four.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_nir.c | 36 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 03f1291..9afc6d3 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1256,6 +1256,35 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
+ 
+    return true;
+ }
++
++/*
++ * Have texture samples only return the channels that are read: each channel
++ * is a register the result occupies until it is consumed.
++ */
++static bool shrink_smp(nir_builder *b,
++                       nir_intrinsic_instr *intr,
++                       UNUSED void *cb_data)
++{
++   if (intr->intrinsic != nir_intrinsic_smp_pco)
++      return false;
++
++   /* Gathers return one channel of four texels; leave them be. */
++   nir_intrinsic_instr *smp_state = nir_src_as_intrinsic(intr->src[2]);
++   if (!smp_state || smp_state->intrinsic != nir_intrinsic_load_smp_state_pco ||
++       nir_intrinsic_flags(smp_state)) {
++      return false;
++   }
++
++   unsigned count = util_last_bit(nir_def_components_read(&intr->def));
++   if (!count || count >= intr->def.num_components)
++      return false;
++
++   intr->def.num_components = count;
++   intr->num_components = count;
++
++   return true;
++}
++
+ /**
+  * \brief Runs post-processing passes on a NIR shader.
+  *
+@@ -1294,6 +1323,13 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+ 
+    pco_nir_opt(ctx, nir, data, false);
+ 
++   NIR_PASS(_,
++            nir,
++            nir_shader_intrinsics_pass,
++            shrink_smp,
++            nir_metadata_control_flow,
++            NULL);
++
+    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+ 
+    /* Temporary: lower phi undefs to zero because at this stage we don't want to
+-- 
+2.43.0
+

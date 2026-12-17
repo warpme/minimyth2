@@ -1,0 +1,273 @@
+From 0a7af3903c6303a2741b710f818fc9e4f18c78ff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 09:52:52 +0100
+Subject: [PATCH 13/33] pvr: honour explicit DRM format modifier plane layouts
+
+An image created with VkImageDrmFormatModifierExplicitCreateInfoEXT
+says where each of its planes lives in the bound memory. The driver
+only ever looked at the first plane's row pitch and rejected any layout
+whose offset was not zero, without propagating that error, so the image
+was created anyway with the plane at offset zero.
+
+Sampling a plane of an imported multi-planar buffer, the way GL
+frontends lower NV12 to an R8 view and an R8G8 view of the same
+dma-buf, therefore read the wrong plane: the chroma view pointed at the
+luma data.
+
+Take the plane offsets and pitches from the explicit layout, validate
+each plane with its own block size and make pvr_image_init report the
+failure so vkCreateImage can return it. Also keep the plane base in the
+texture state of 2D view compatible images, and base the PBE surface
+address on the image's bound address rather than the start of its VMA.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c |   2 +-
+ src/imagination/vulkan/pvr_arch_image.c      |   2 +-
+ src/imagination/vulkan/pvr_image.c           | 105 ++++++++++++++-----
+ src/imagination/vulkan/pvr_image.h           |   6 +-
+ 4 files changed, 81 insertions(+), 34 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 5d1eb7e..3b6372a 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -1194,7 +1194,7 @@ static void pvr_setup_pbe_state(
+     * level?
+     */
+    surface_params.addr = PVR_DEV_ADDR_OFFSET(
+-      image->vma->dev_addr,
++      image->dev_addr,
+       plane->offset + plane->layer_size * view_index +
+          plane->mip_levels[iview->vk.base_mip_level].offset);
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_image.c b/src/imagination/vulkan/pvr_arch_image.c
+index 196a956..f16217f 100644
+--- a/src/imagination/vulkan/pvr_arch_image.c
++++ b/src/imagination/vulkan/pvr_arch_image.c
+@@ -125,7 +125,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
+    info.layer_size = plane->layer_size;
+ 
+    if (image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {
+-      info.offset = 0;
++      info.offset = plane->offset;
+       info.z_slice = iview->vk.base_array_layer;
+    } else if (image->vk.image_type == VK_IMAGE_TYPE_3D
+               && device->vk.enabled_features.imageSlicedViewOf3D
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index b214d05..260fab0 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -71,6 +71,17 @@ static void pvr_image_init_memlayout(struct pvr_image *image)
+    }
+ }
+ 
++static const VkImageDrmFormatModifierExplicitCreateInfoEXT *
++pvr_image_explicit_layout(const VkImageCreateInfo *pCreateInfo)
++{
++   if (pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
++      return NULL;
++
++   return vk_find_struct_const(
++      pCreateInfo->pNext,
++      IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++}
++
+ static void pvr_image_plane_init_physical_extent(
+    struct pvr_image *image,
+    const VkImageCreateInfo *pCreateInfo,
+@@ -104,17 +115,21 @@ static void pvr_image_plane_init_physical_extent(
+                pCreateInfo->pNext,
+                IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+          if (explicit_mod) {
+-            const uint32_t bpp =
+-              vk_format_get_blocksize(image->vk.format);
++            const VkFormat plane_format =
++               vk_format_get_plane_format(image->vk.format, i);
++            const uint32_t bpp = vk_format_get_blocksize(plane_format);
++
+             plane->physical_extent.width =
+-              explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
++               explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+          }
+       }
+    }
+ 
+    if (ycbcr_info) {
+-      plane->physical_extent.width /=
+-         ycbcr_info->planes[i].denominator_scales[0];
++      /* An explicit row pitch already describes the plane itself. */
++      if (!pvr_image_explicit_layout(pCreateInfo))
++         plane->physical_extent.width /=
++            ycbcr_info->planes[i].denominator_scales[0];
+       plane->physical_extent.height /=
+          ycbcr_info->planes[i].denominator_scales[1];
+    }
+@@ -198,18 +213,29 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
+    plane->size = plane->layer_size * image->vk.array_layers;
+ }
+ 
+-static void pvr_image_setup_mip_levels(struct pvr_image *image)
++static void pvr_image_setup_mip_levels(struct pvr_image *image,
++                                       const VkImageCreateInfo *pCreateInfo)
+ {
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
++      pvr_image_explicit_layout(pCreateInfo);
+    VkDeviceSize offset = 0;
++
++   image->total_size = 0;
++
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       pvr_image_plane_setup_mip_levels(image, plane);
+ 
+-      offset = align(offset, image->alignment);
++      /* An imported buffer says where its planes are; the rest are packed. */
++      if (explicit_mod)
++         offset = explicit_mod->pPlaneLayouts[plane].offset;
++      else
++         offset = align(offset, image->alignment);
++
+       image->planes[plane].offset = offset;
+       offset += image->planes[plane].size;
+-   }
+ 
+-   image->total_size = offset;
++      image->total_size = MAX2(image->total_size, offset);
++   }
+ }
+ 
+ static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
+@@ -223,9 +249,7 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+                               IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+ 
+    const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
+-      vk_find_struct_const(
+-         pCreateInfo->pNext,
+-         IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++      pvr_image_explicit_layout(pCreateInfo);
+ 
+    /* Only support LINEAR now */
+    *modifier = DRM_FORMAT_MOD_INVALID;
+@@ -236,22 +260,38 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+             *modifier = DRM_FORMAT_MOD_LINEAR;
+ 
+    if (explicit_mod) {
+-      const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
+-      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
+-             explicit_mod->drmFormatModifierPlaneCount == 1);
+-      *modifier = explicit_mod->drmFormatModifier;
++      const uint8_t plane_count = vk_format_get_plane_count(pCreateInfo->format);
++      const struct vk_format_ycbcr_info *ycbcr_info =
++         vk_format_get_ycbcr_info(pCreateInfo->format);
+ 
+-      if (explicit_mod->pPlaneLayouts[0].offset != 0)
++      if (explicit_mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
+          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+ 
+-      if (explicit_mod->pPlaneLayouts[0].rowPitch %
+-          (bpp * pbe_stride_align) != 0) {
++      /* Linear images have one memory plane per format plane. */
++      if (explicit_mod->drmFormatModifierPlaneCount != plane_count)
+          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+-      }
+ 
+-      if (explicit_mod->pPlaneLayouts[0].rowPitch <
+-          pCreateInfo->extent.width * bpp) {
+-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      *modifier = explicit_mod->drmFormatModifier;
++
++      for (uint8_t i = 0; i < plane_count; i++) {
++         const VkSubresourceLayout *layout = &explicit_mod->pPlaneLayouts[i];
++         const VkFormat plane_format =
++            vk_format_get_plane_format(pCreateInfo->format, i);
++         const uint32_t bpp = vk_format_get_blocksize(plane_format);
++         uint32_t width = pCreateInfo->extent.width;
++
++         if (ycbcr_info)
++            width /= ycbcr_info->planes[i].denominator_scales[0];
++
++         /* Texture addresses are dword granular. */
++         if (layout->offset % 4 != 0)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++
++         if (layout->rowPitch % (bpp * pbe_stride_align) != 0)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++
++         if (layout->rowPitch < width * bpp)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+       }
+    }
+ 
+@@ -265,6 +305,7 @@ VkResult pvr_CreateImage(VkDevice _device,
+ {
+    VK_FROM_HANDLE(pvr_device, device, _device);
+    struct pvr_image *image;
++   VkResult result;
+ 
+    if (wsi_common_is_swapchain_image(pCreateInfo)) {
+       return wsi_common_create_swapchain_image(&device->pdevice->wsi_device,
+@@ -277,7 +318,11 @@ VkResult pvr_CreateImage(VkDevice _device,
+    if (!image)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   pvr_image_init(device, pCreateInfo, image);
++   result = pvr_image_init(device, pCreateInfo, image);
++   if (result != VK_SUCCESS) {
++      vk_image_destroy(&device->vk, pAllocator, &image->vk);
++      return vk_error(device, result);
++   }
+ 
+    *pImage = pvr_image_to_handle(image);
+ 
+@@ -298,9 +343,9 @@ void pvr_DestroyImage(VkDevice _device,
+    vk_image_destroy(&device->vk, pAllocator, &image->vk);
+ }
+ 
+-void pvr_image_init(struct pvr_device *device,
+-                    const VkImageCreateInfo *pCreateInfo,
+-                    struct pvr_image *image)
++VkResult pvr_image_init(struct pvr_device *device,
++                        const VkImageCreateInfo *pCreateInfo,
++                        struct pvr_image *image)
+ {
+    unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
+ 
+@@ -312,14 +357,16 @@ void pvr_image_init(struct pvr_device *device,
+                                        pbe_stride_align,
+                                        &image->vk.drm_format_mod);
+       if (res != VK_SUCCESS)
+-         assert(res == VK_SUCCESS);
++         return res;
+ 
+       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+    }
+ 
+    pvr_image_init_memlayout(image);
+    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+-   pvr_image_setup_mip_levels(image);
++   pvr_image_setup_mip_levels(image, pCreateInfo);
++
++   return VK_SUCCESS;
+ }
+ 
+ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
+diff --git a/src/imagination/vulkan/pvr_image.h b/src/imagination/vulkan/pvr_image.h
+index 45daa7b..b51f249 100644
+--- a/src/imagination/vulkan/pvr_image.h
++++ b/src/imagination/vulkan/pvr_image.h
+@@ -169,9 +169,9 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
+                                       const VkImageSubresource *subresource,
+                                       VkSubresourceLayout *layout);
+ 
+-void pvr_image_init(struct pvr_device *device,
+-                    const VkImageCreateInfo *pCreateInfo,
+-                    struct pvr_image *image);
++VkResult pvr_image_init(struct pvr_device *device,
++                        const VkImageCreateInfo *pCreateInfo,
++                        struct pvr_image *image);
+ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
+ 
+ #endif /* PVR_IMAGE_H */
+-- 
+2.43.0
+

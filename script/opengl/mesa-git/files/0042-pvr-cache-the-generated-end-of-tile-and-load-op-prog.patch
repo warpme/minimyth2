@@ -1,0 +1,462 @@
+From f2ab98db4c974710399f5f8c7533b12617cfef2f Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:34:24 +0200
+Subject: [PATCH 03/33] pvr: cache the generated end-of-tile and load-op
+ programs
+
+The end-of-tile and load-op USC programs are generated whenever a render
+begins, from a handful of words of state that rarely change. With dynamic
+rendering that is a compile per frame, or several.
+
+Keep every program generated for the device in a table keyed by a hash of
+the generator's inputs and hand the existing one back when the same inputs
+come around again. The load-op generator also reports how many tile buffers
+and shared registers the program needs, so those are stored with it and
+replayed on a hit.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/vulkan/meson.build           |   1 +
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c |   5 +-
+ src/imagination/vulkan/pvr_arch_device.c     |   3 +
+ src/imagination/vulkan/pvr_arch_mrt.c        |   8 +-
+ src/imagination/vulkan/pvr_arch_spm.c        |   3 +-
+ src/imagination/vulkan/pvr_device.h          |   4 +
+ src/imagination/vulkan/pvr_usc.h             |  10 +
+ src/imagination/vulkan/pvr_usc_cache.c       | 261 +++++++++++++++++++
+ 8 files changed, 284 insertions(+), 11 deletions(-)
+ create mode 100644 src/imagination/vulkan/pvr_usc_cache.c
+
+diff --git a/src/imagination/vulkan/meson.build b/src/imagination/vulkan/meson.build
+index fd488b7..ad0adbf 100644
+--- a/src/imagination/vulkan/meson.build
++++ b/src/imagination/vulkan/meson.build
+@@ -55,6 +55,7 @@ pvr_files = files(
+   'pvr_rt_dataset.c',
+   'pvr_spm.c',
+   'pvr_usc.c',
++  'pvr_usc_cache.c',
+   'pvr_wsi.c',
+   'pvr_utrace.c',
+ )
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index d118b03..3b25ece 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -621,8 +621,7 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
+          props.msaa_samples = 1;
+    }
+ 
+-   eot =
+-      pvr_usc_eot(device->pdevice->pco_ctx, &props, &device->pdevice->dev_info);
++   eot = pvr_usc_eot_cached(device, &props);
+    usc_temp_count = pco_shader_data(eot)->common.temps;
+ 
+    result = pvr_cmd_buffer_upload_usc(cmd_buffer,
+@@ -631,8 +630,6 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
+                                       4,
+                                       &usc_eot_program);
+ 
+-   ralloc_free(eot);
+-
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index c0b0f56..b56e3c5 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -31,6 +31,7 @@
+ #include "pvr_framebuffer.h"
+ #include "pvr_free_list.h"
+ #include "pvr_rt_dataset.h"
++#include "pvr_usc.h"
+ #include "pvr_instance.h"
+ #include "pvr_job_render.h"
+ #include "pvr_macros.h"
+@@ -853,6 +854,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
+    simple_mtx_init(&device->rt_pool_mtx, mtx_plain);
+    list_inithead(&device->rt_dataset_pool);
+    device->rt_dataset_pool_count = 0;
++   pvr_usc_cache_init(device);
+ 
+    *pDevice = pvr_device_to_handle(device);
+ 
+@@ -944,6 +946,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+    simple_mtx_unlock(&device->rs_mtx);
+    simple_mtx_destroy(&device->rs_mtx);
+    pvr_rt_dataset_pool_fini(device);
++   pvr_usc_cache_finish(device);
+ 
+    pvr_device_dummy_rt_finish(device);
+    pvr_arch_border_color_table_finish(device);
+diff --git a/src/imagination/vulkan/pvr_arch_mrt.c b/src/imagination/vulkan/pvr_arch_mrt.c
+index ec7c2e1..9d6ecae 100644
+--- a/src/imagination/vulkan/pvr_arch_mrt.c
++++ b/src/imagination/vulkan/pvr_arch_mrt.c
+@@ -6,6 +6,7 @@
+ 
+ #include "pvr_iface.h"
+ #include "pvr_mrt.h"
++#include "pvr_usc.h"
+ 
+ #include "vk_log.h"
+ 
+@@ -588,7 +589,7 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
+    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
+ 
+-   pco_shader *loadop = pvr_uscgen_loadop(device->pdevice->pco_ctx, load_op);
++   pco_shader *loadop = pvr_uscgen_loadop_cached(device, load_op);
+ 
+    VkResult result = pvr_gpu_upload_usc(device,
+                                         pco_shader_binary_data(loadop),
+@@ -596,10 +597,8 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
+                                         cache_line_size,
+                                         &load_op->usc_frag_prog_bo);
+ 
+-   if (result != VK_SUCCESS) {
+-      ralloc_free(loadop);
++   if (result != VK_SUCCESS)
+       return result;
+-   }
+ 
+    const bool msaa = load_op->clears_loads_state.unresolved_msaa_mask &
+                      load_op->clears_loads_state.rt_load_mask;
+@@ -613,7 +612,6 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
+                                                  msaa);
+ 
+    load_op->temps_count = pco_shader_data(loadop)->common.temps;
+-   ralloc_free(loadop);
+ 
+    if (result != VK_SUCCESS)
+       goto err_free_usc_frag_prog_bo;
+diff --git a/src/imagination/vulkan/pvr_arch_spm.c b/src/imagination/vulkan/pvr_arch_spm.c
+index 2fb9c06..99940c6 100644
+--- a/src/imagination/vulkan/pvr_arch_spm.c
++++ b/src/imagination/vulkan/pvr_arch_spm.c
+@@ -546,7 +546,7 @@ VkResult pvr_arch_spm_init_eot_state(
+ 
+    memcpy(props.tile_buffer_addrs, tile_buffer_addrs, sizeof(tile_buffer_addrs));
+ 
+-   eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
++   eot = pvr_usc_eot_cached(device, &props);
+    usc_temp_count = pco_shader_data(eot)->common.temps;
+ 
+    /* TODO: Create a #define in the compiler code to replace the 16. */
+@@ -556,7 +556,6 @@ VkResult pvr_arch_spm_init_eot_state(
+                                16,
+                                &spm_eot_state->usc_eot_program);
+ 
+-   ralloc_free(eot);
+ 
+    if (result != VK_SUCCESS)
+       return result;
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 56ec5b3..869f168 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -212,6 +212,10 @@ struct pvr_device {
+    simple_mtx_t rt_pool_mtx;
+    struct list_head rt_dataset_pool;
+    uint32_t rt_dataset_pool_count;
++
++   /* Generated internal programs, see pvr_usc_cache.c. */
++   simple_mtx_t usc_cache_mtx;
++   struct hash_table *usc_cache;
+ };
+ 
+ struct pvr_device_memory {
+diff --git a/src/imagination/vulkan/pvr_usc.h b/src/imagination/vulkan/pvr_usc.h
+index 0bbab5f..c9e453d 100644
+--- a/src/imagination/vulkan/pvr_usc.h
++++ b/src/imagination/vulkan/pvr_usc.h
+@@ -19,8 +19,18 @@
+ #include "pvr_common.h"
+ #include "pvr_formats.h"
+ 
++struct pvr_device;
++struct pvr_eot_props;
+ struct pvr_load_op;
+ 
++/* Device level cache of the generated programs below. */
++void pvr_usc_cache_init(struct pvr_device *device);
++void pvr_usc_cache_finish(struct pvr_device *device);
++pco_shader *pvr_usc_eot_cached(struct pvr_device *device,
++                               const struct pvr_eot_props *props);
++pco_shader *pvr_uscgen_loadop_cached(struct pvr_device *device,
++                                     struct pvr_load_op *load_op);
++
+ /* EOT shader generation. */
+ struct pvr_eot_props {
+    unsigned emit_count;
+diff --git a/src/imagination/vulkan/pvr_usc_cache.c b/src/imagination/vulkan/pvr_usc_cache.c
+new file mode 100644
+index 0000000..0a7cb2c
+--- /dev/null
++++ b/src/imagination/vulkan/pvr_usc_cache.c
+@@ -0,0 +1,261 @@
++/*
++ * Copyright © 2026 Jernej Skrabec <jernej.skrabec@gmail.com>
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * \file pvr_usc_cache.c
++ *
++ * \brief Cache of generated internal USC programs.
++ *
++ * The end-of-tile and load-op programs only depend on a few words of state,
++ * yet they are generated whenever a render starts. With dynamic rendering that
++ * is every frame, so keep every program generated for the device around and
++ * hand out the existing one when the same inputs come back.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "hwdef/rogue_hw_defs.h"
++#include "pvr_device.h"
++#include "pvr_mrt.h"
++#include "pvr_physical_device.h"
++#include "pvr_usc.h"
++#include "util/hash_table.h"
++#include "util/mesa-blake3.h"
++#include "util/ralloc.h"
++#include "util/simple_mtx.h"
++
++/* Values a generator writes back into its argument besides the program. */
++struct pvr_usc_cache_aux {
++   uint32_t num_tile_buffers;
++   uint32_t const_shareds_count;
++   uint32_t shareds_count;
++};
++
++struct pvr_usc_cache_entry {
++   blake3_hash key;
++   pco_shader *shader;
++   struct pvr_usc_cache_aux aux;
++};
++
++static uint32_t pvr_usc_cache_hash(const void *key)
++{
++   uint32_t hash;
++
++   memcpy(&hash, key, sizeof(hash));
++
++   return hash;
++}
++
++static bool pvr_usc_cache_equal(const void *a, const void *b)
++{
++   return memcmp(a, b, sizeof(blake3_hash)) == 0;
++}
++
++void pvr_usc_cache_init(struct pvr_device *device)
++{
++   simple_mtx_init(&device->usc_cache_mtx, mtx_plain);
++   device->usc_cache =
++      _mesa_hash_table_create(NULL, pvr_usc_cache_hash, pvr_usc_cache_equal);
++}
++
++void pvr_usc_cache_finish(struct pvr_device *device)
++{
++   if (device->usc_cache) {
++      hash_table_foreach (device->usc_cache, he) {
++         struct pvr_usc_cache_entry *entry = he->data;
++
++         ralloc_free(entry->shader);
++         free(entry);
++      }
++
++      _mesa_hash_table_destroy(device->usc_cache, NULL);
++   }
++
++   simple_mtx_destroy(&device->usc_cache_mtx);
++}
++
++/*
++ * Generation happens under the lock so that two threads asking for the same
++ * program do not both build it; these programs are small.
++ */
++static pco_shader *pvr_usc_cache_get(
++   struct pvr_device *device,
++   const void *key_data,
++   size_t key_size,
++   pco_shader *(*generate)(struct pvr_device *, void *, struct pvr_usc_cache_aux *),
++   void *generate_arg,
++   struct pvr_usc_cache_aux *aux)
++{
++   struct pvr_usc_cache_entry *entry;
++   struct hash_entry *he;
++   pco_shader *shader;
++   blake3_hash key;
++
++   if (!device->usc_cache)
++      return generate(device, generate_arg, aux);
++
++   _mesa_blake3_compute(key_data, key_size, key);
++
++   simple_mtx_lock(&device->usc_cache_mtx);
++
++   he = _mesa_hash_table_search(device->usc_cache, key);
++   if (he) {
++      entry = he->data;
++      *aux = entry->aux;
++      simple_mtx_unlock(&device->usc_cache_mtx);
++      return entry->shader;
++   }
++
++   shader = generate(device, generate_arg, aux);
++   if (shader) {
++      entry = malloc(sizeof(*entry));
++      if (entry) {
++         memcpy(entry->key, key, sizeof(key));
++         entry->shader = shader;
++         entry->aux = *aux;
++         _mesa_hash_table_insert(device->usc_cache, entry->key, entry);
++      }
++   }
++
++   simple_mtx_unlock(&device->usc_cache_mtx);
++
++   return shader;
++}
++
++struct pvr_usc_eot_key {
++   uint8_t kind;
++   uint8_t shared_words;
++   uint16_t emit_count;
++   uint32_t msaa_samples;
++   uint32_t num_output_regs;
++   uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
++   uint32_t state[PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_STATE_WORDS];
++};
++
++static pco_shader *pvr_usc_eot_generate(struct pvr_device *device,
++                                        void *arg,
++                                        struct pvr_usc_cache_aux *aux)
++{
++   return pvr_usc_eot(device->pdevice->pco_ctx,
++                      arg,
++                      &device->pdevice->dev_info);
++}
++
++pco_shader *pvr_usc_eot_cached(struct pvr_device *device,
++                               const struct pvr_eot_props *props)
++{
++   struct pvr_eot_props props_copy = *props;
++   struct pvr_usc_cache_aux aux = { 0 };
++   struct pvr_usc_eot_key key = {
++      .kind = 'E',
++      .shared_words = props->shared_words,
++      .emit_count = props->emit_count,
++      .msaa_samples = props->msaa_samples,
++      .num_output_regs = props->num_output_regs,
++   };
++
++   assert(props->emit_count <= PVR_MAX_COLOR_ATTACHMENTS);
++
++   memcpy(key.tile_buffer_addrs,
++          props->tile_buffer_addrs,
++          sizeof(key.tile_buffer_addrs));
++
++   if (props->shared_words) {
++      for (unsigned u = 0; u < props->emit_count; u++)
++         key.state[u] = props->state_regs[u];
++   } else {
++      memcpy(key.state,
++             props->state_words,
++             props->emit_count * ROGUE_NUM_PBESTATE_STATE_WORDS *
++                sizeof(uint32_t));
++   }
++
++   return pvr_usc_cache_get(device,
++                            &key,
++                            sizeof(key),
++                            pvr_usc_eot_generate,
++                            &props_copy,
++                            &aux);
++}
++
++struct pvr_usc_loadop_key {
++   uint8_t kind;
++   uint8_t is_hw_object;
++   uint16_t rt_clear_mask;
++   uint16_t rt_load_mask;
++   uint16_t rt_2d_view_3d_mask;
++   uint16_t unresolved_msaa_mask;
++   int32_t depth_clear_to_reg;
++   VkFormat dest_vk_format[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
++   uint32_t mrt_num_render_targets;
++   uint32_t mrt_num_output_regs;
++   uint32_t mrt_num_tile_buffers;
++   uint8_t mrt_disable_source_pos_override;
++   struct usc_mrt_resource mrt_resources[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
++};
++
++/* The generator also fills in the shared register and tile buffer counts. */
++static pco_shader *pvr_uscgen_loadop_generate(struct pvr_device *device,
++                                              void *arg,
++                                              struct pvr_usc_cache_aux *aux)
++{
++   struct pvr_load_op *load_op = arg;
++   pco_shader *shader = pvr_uscgen_loadop(device->pdevice->pco_ctx, load_op);
++
++   aux->num_tile_buffers = load_op->num_tile_buffers;
++   aux->const_shareds_count = load_op->const_shareds_count;
++   aux->shareds_count = load_op->shareds_count;
++
++   return shader;
++}
++
++pco_shader *pvr_uscgen_loadop_cached(struct pvr_device *device,
++                                     struct pvr_load_op *load_op)
++{
++   const struct usc_mrt_setup *mrt_setup = load_op->clears_loads_state.mrt_setup;
++   struct pvr_usc_cache_aux aux = { 0 };
++   struct pvr_usc_loadop_key key = {
++      .kind = 'L',
++      .is_hw_object = load_op->is_hw_object,
++      .rt_clear_mask = load_op->clears_loads_state.rt_clear_mask,
++      .rt_load_mask = load_op->clears_loads_state.rt_load_mask,
++      .rt_2d_view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask,
++      .unresolved_msaa_mask = load_op->clears_loads_state.unresolved_msaa_mask,
++      .depth_clear_to_reg = load_op->clears_loads_state.depth_clear_to_reg,
++   };
++   pco_shader *shader;
++
++   memcpy(key.dest_vk_format,
++          load_op->clears_loads_state.dest_vk_format,
++          sizeof(key.dest_vk_format));
++
++   if (mrt_setup) {
++      key.mrt_num_render_targets = mrt_setup->num_render_targets;
++      key.mrt_num_output_regs = mrt_setup->num_output_regs;
++      key.mrt_num_tile_buffers = mrt_setup->num_tile_buffers;
++      key.mrt_disable_source_pos_override =
++         mrt_setup->disable_source_pos_override;
++
++      assert(mrt_setup->num_render_targets <= ARRAY_SIZE(key.mrt_resources));
++      memcpy(key.mrt_resources,
++             mrt_setup->mrt_resources,
++             mrt_setup->num_render_targets * sizeof(key.mrt_resources[0]));
++   }
++
++   shader = pvr_usc_cache_get(device,
++                              &key,
++                              sizeof(key),
++                              pvr_uscgen_loadop_generate,
++                              load_op,
++                              &aux);
++
++   load_op->num_tile_buffers = aux.num_tile_buffers;
++   load_op->const_shareds_count = aux.const_shareds_count;
++   load_op->shareds_count = aux.shareds_count;
++
++   return shader;
++}
+-- 
+2.43.0
+

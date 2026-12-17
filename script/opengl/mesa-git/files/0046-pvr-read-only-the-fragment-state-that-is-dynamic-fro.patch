@@ -1,0 +1,246 @@
+From 23ebd1d73b763b53bfe16a6947411d8d920fab76 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:39:29 +0200
+Subject: [PATCH 07/33] pvr: read only the fragment state that is dynamic from
+ the meta word
+
+Every fragment shader read the alpha-to-coverage, alpha-to-one, sample
+mask and colour write enable state from the fs_meta word at run time and
+carried the code for all of them, even when the pipeline had them fixed at
+creation. That is around forty instructions in a shader that otherwise
+does a texture fetch and a blend.
+
+Derive what the shader has to read at run time from the pipeline state:
+a piece of state is read when it is dynamic or statically enabled, and the
+colour write enables are compared against the attachments the pipeline
+has rather than the maximum. With that, stop advertising the dynamic state
+for these so that clients which key off the extension bake the state in.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_data.h               |  7 ++++
+ src/imagination/pco/pco_internal.h           |  2 +-
+ src/imagination/pco/pco_nir.c                |  4 +--
+ src/imagination/pco/pco_nir_pvfio.c          | 34 +++++++++++++-------
+ src/imagination/vulkan/pvr_arch_pipeline.c   | 29 +++++++++++++++--
+ src/imagination/vulkan/pvr_physical_device.c | 14 ++++----
+ 6 files changed, 67 insertions(+), 23 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 7fa38a2..e896c4c 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -125,8 +125,15 @@ typedef struct _pco_fs_data {
+       bool olchk_skip;
+    } uses;
+ 
++   /*
++    * Which pieces of state the shader has to read from the fs_meta word at
++    * run time; anything not listed is baked in at compile time.
++    */
+    struct {
+       bool color_write_enable;
++      bool alpha_to_coverage;
++      bool alpha_to_one;
++      bool sample_mask;
+    } meta_present;
+ } pco_fs_data;
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index efcdb49..88a8ea8 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1824,7 +1824,7 @@ bool pco_nir_lower_alu(nir_shader *shader);
+ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
+ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+ void pco_nir_lower_clip_cull_vars(nir_shader *shader);
+-bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
++bool pco_nir_lower_fs_intrinsics(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
+ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+ bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 1fe6583..2113667 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1085,7 +1085,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+-      if (!internal)
++      if (!internal && data->fs.meta_present.alpha_to_coverage)
+          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+ 
+       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+@@ -1100,7 +1100,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
+       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+-      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
++      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, &data->fs);
+    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
+       /* If needed, duplicate the point size for xfb prior to it being clamped.
+        */
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index 5e42b8a..8762dcb 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -816,7 +816,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+    /* TODO: instead of doing multiple passes, probably better to just cache all
+     * the stores
+     */
+-   if (!shader->info.internal) {
++   if (!shader->info.internal && fs->meta_present.alpha_to_one) {
+       progress |= nir_shader_intrinsics_pass(shader,
+                                              lower_alpha_to_one,
+                                              nir_metadata_control_flow,
+@@ -1136,22 +1136,32 @@ static bool lower_front_face(nir_builder *b, nir_intrinsic_instr *intr)
+    return true;
+ }
+ 
+-static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
++static bool lower_sample_mask_in(nir_builder *b,
++                                 nir_intrinsic_instr *intr,
++                                 const pco_fs_data *fs)
+ {
+-   nir_def *mask =
+-      nir_ubitfield_extract_imm(b,
+-                                nir_load_fs_meta_pco(b),
+-                                PVR_FS_META_SAMPLE_MASK_OFFSET,
+-                                PVR_FS_META_SAMPLE_MASK_LENGTH);
+-   mask = nir_iand(b, mask, nir_load_savmsk_vm_pco(b));
++   /* With a full static sample mask only the coverage mask is left. */
++   nir_def *mask = nir_load_savmsk_vm_pco(b);
++
++   if (fs->meta_present.sample_mask) {
++      nir_def *meta_mask =
++         nir_ubitfield_extract_imm(b,
++                                   nir_load_fs_meta_pco(b),
++                                   PVR_FS_META_SAMPLE_MASK_OFFSET,
++                                   PVR_FS_META_SAMPLE_MASK_LENGTH);
++      mask = nir_iand(b, meta_mask, mask);
++   }
++
+    nir_def_rewrite_uses(&intr->def, mask);
+    nir_instr_remove(&intr->instr);
+    return true;
+ }
+ 
+ static bool
+-lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
++lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+ {
++   const pco_fs_data *fs = cb_data;
++
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+    switch (intr->intrinsic) {
+@@ -1159,7 +1169,7 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+       return lower_front_face(b, intr);
+ 
+    case nir_intrinsic_load_sample_mask_in:
+-      return lower_sample_mask_in(b, intr);
++      return lower_sample_mask_in(b, intr, fs);
+ 
+    /* Drop these, already handled by nir_lower_is_helper_invocation. */
+    case nir_intrinsic_demote:
+@@ -1174,14 +1184,14 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+    return false;
+ }
+ 
+-bool pco_nir_lower_fs_intrinsics(nir_shader *shader)
++bool pco_nir_lower_fs_intrinsics(nir_shader *shader, pco_fs_data *fs)
+ {
+    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+ 
+    return nir_shader_intrinsics_pass(shader,
+                                      lower_fs_intr,
+                                      nir_metadata_control_flow,
+-                                     NULL);
++                                     fs);
+ }
+ 
+ static bool
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 9d04511..5b38022 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2138,9 +2138,34 @@ pvr_preprocess_shader_data(pco_data *data,
+       if (state->ms)
+          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
+ 
++      /*
++       * Only read multisample state from the fs_meta word at run time when
++       * it is dynamic or statically enabled; the common case of a plain
++       * single-sampled pipeline then compiles to a straight write.
++       */
++      data->fs.meta_present.alpha_to_coverage =
++         BITSET_TEST(state->dynamic,
++                     MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
++         (state->ms && state->ms->alpha_to_coverage_enable);
++      data->fs.meta_present.alpha_to_one =
++         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
++         (state->ms && state->ms->alpha_to_one_enable);
++      if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
++          BITSET_TEST(state->dynamic,
++                      MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
++         data->fs.meta_present.sample_mask = true;
++      } else if (state->ms) {
++         const uint16_t full = BITFIELD_MASK(state->ms->rasterization_samples);
++
++         data->fs.meta_present.sample_mask =
++            (state->ms->sample_mask & full) != full;
++      }
++
+       if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
+-          (state->cb && state->cb->color_write_enables !=
+-                           BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS))) {
++          (state->cb &&
++           (state->cb->color_write_enables &
++            BITFIELD_MASK(state->cb->attachment_count)) !=
++              BITFIELD_MASK(state->cb->attachment_count))) {
+          data->fs.meta_present.color_write_enable = true;
+       }
+ 
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index f342ff7..a420acf 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -198,7 +198,9 @@ static void pvr_physical_device_get_supported_extensions(
+       .KHR_workgroup_memory_explicit_layout = true,
+       .KHR_zero_initialize_workgroup_memory = true,
+       .EXT_border_color_swizzle = true,
+-      .EXT_color_write_enable = true,
++      /* Dynamic colour write enable costs a meta read per fragment; zink keys
++       * off the extension, so leave it out until it can be baked in. */
++      .EXT_color_write_enable = false,
+       .EXT_custom_border_color = true,
+       .EXT_debug_marker = true,
+       .EXT_depth_clamp_zero_one = true,
+@@ -427,7 +429,7 @@ static void pvr_physical_device_get_supported_features(
+       .uniformBufferStandardLayout = true,
+ 
+       /* VK_EXT_color_write_enable */
+-      .colorWriteEnable = true,
++      .colorWriteEnable = false,
+ 
+       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
+       .extendedDynamicState = true,
+@@ -441,10 +443,10 @@ static void pvr_physical_device_get_supported_features(
+       .extendedDynamicState3TessellationDomainOrigin = false,
+       .extendedDynamicState3DepthClampEnable = false,
+       .extendedDynamicState3PolygonMode = false,
+-      .extendedDynamicState3RasterizationSamples = true,
+-      .extendedDynamicState3SampleMask = true,
+-      .extendedDynamicState3AlphaToCoverageEnable = true,
+-      .extendedDynamicState3AlphaToOneEnable = true,
++      .extendedDynamicState3RasterizationSamples = false,
++      .extendedDynamicState3SampleMask = false,
++      .extendedDynamicState3AlphaToCoverageEnable = false,
++      .extendedDynamicState3AlphaToOneEnable = false,
+       .extendedDynamicState3LogicOpEnable = false,
+       .extendedDynamicState3ColorBlendEnable = false,
+       .extendedDynamicState3ColorBlendEquation = false,
+-- 
+2.43.0
+

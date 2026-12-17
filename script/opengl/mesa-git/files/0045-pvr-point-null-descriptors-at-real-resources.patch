@@ -1,0 +1,440 @@
+From 6d13ac5bf577bf2ce8b7ec4fdd09ffe44a5fd683 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:37:38 +0200
+Subject: [PATCH 06/33] pvr: point null descriptors at real resources
+
+With nullDescriptor enabled the compiler wraps every descriptor access in a
+check for a zeroed descriptor and a branch around the load, which is a
+quarter of the code of a trivial fragment shader.
+
+Give the device a zeroed buffer with a buffer view and a 1x1 zero image
+with a view, write those into the read-only descriptor slots the
+application leaves null, and drop the checks for them from the shaders.
+Reads return zero either way. Null storage descriptors stay zeroed and
+checked, stores through them have to be dropped instead of landing in the
+shared zero resources.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/pco/pco_nir.c                 |   6 +-
+ .../pco/pco_nir_lower_null_descriptors.c      |   6 +
+ .../vulkan/pvr_arch_descriptor_set.c          |  66 ++++++-
+ src/imagination/vulkan/pvr_arch_device.c      | 172 ++++++++++++++++++
+ src/imagination/vulkan/pvr_device.h           |  13 ++
+ 5 files changed, 252 insertions(+), 11 deletions(-)
+
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 789c17b..1fe6583 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1027,11 +1027,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+       data->cs.global_shmem = true;
+    }
+ 
++   /* Only writable descriptors are left zeroed when null, the others point at
++    * zeroed resources.
++    */
+    if (data->common.null_descriptor) {
+       NIR_PASS(_,
+                nir,
+                pco_nir_lower_null_descriptors,
+-               pco_nir_lower_null_descriptor_all);
++               pco_nir_lower_null_descriptor_ssbo |
++                  pco_nir_lower_null_descriptor_image);
+    }
+ 
+    NIR_PASS(_, nir, pco_nir_lower_vk, data);
+diff --git a/src/imagination/pco/pco_nir_lower_null_descriptors.c b/src/imagination/pco/pco_nir_lower_null_descriptors.c
+index 0b0a3d1..de8f52b 100644
+--- a/src/imagination/pco/pco_nir_lower_null_descriptors.c
++++ b/src/imagination/pco/pco_nir_lower_null_descriptors.c
+@@ -31,6 +31,12 @@ static nir_def *get_is_null(nir_builder *b,
+          if (!(options & pco_nir_lower_null_descriptor_image))
+             return NULL;
+ 
++         /* Input attachments are never null. */
++         if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_SUBPASS ||
++             nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_SUBPASS_MS) {
++            return NULL;
++         }
++
+          is_deref = true;
+          break;
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_descriptor_set.c b/src/imagination/vulkan/pvr_arch_descriptor_set.c
+index 48c09d9..a5a8ee5 100644
+--- a/src/imagination/vulkan/pvr_arch_descriptor_set.c
++++ b/src/imagination/vulkan/pvr_arch_descriptor_set.c
+@@ -19,6 +19,22 @@
+ #include "pvr_physical_device.h"
+ #include "pvr_sampler.h"
+ 
++static inline struct pvr_device *
++pvr_set_device(const struct pvr_descriptor_set *set)
++{
++   return vk_to_pvr_device(set->base.device);
++}
++
++/* Null image views are backed by the device's 1x1 zero image */
++static inline VkImageView
++pvr_null_image_view(const struct pvr_descriptor_set *set, VkImageView view)
++{
++   if (view != VK_NULL_HANDLE)
++      return view;
++
++   return pvr_set_device(set)->null_res.image_view;
++}
++
+ static void
+ write_buffer(const struct pvr_descriptor_set *set,
+              const VkDescriptorBufferInfo *buffer_info,
+@@ -28,9 +44,20 @@ write_buffer(const struct pvr_descriptor_set *set,
+    const unsigned desc_offset = binding->offset + (elem * binding->stride);
+    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+ 
++   VkDescriptorBufferInfo null_info;
++
+    if (buffer_info->buffer == VK_NULL_HANDLE) {
+-      memset(desc_mapping, 0, sizeof(struct pvr_buffer_descriptor));
+-      return;
++      /* Shaders check for null storage buffers, stores have to be dropped. */
++      if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
++         memset(desc_mapping, 0, sizeof(struct pvr_buffer_descriptor));
++         return;
++      }
++
++      null_info = (VkDescriptorBufferInfo){
++         .buffer = pvr_set_device(set)->null_res.buffer,
++         .range = VK_WHOLE_SIZE,
++      };
++      buffer_info = &null_info;
+    }
+ 
+    VK_FROM_HANDLE(pvr_buffer, buffer, buffer_info->buffer);
+@@ -60,9 +87,19 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
+    struct pvr_buffer_descriptor *desc_mapping =
+       &set->dynamic_buffers[desc_offset];
+ 
++   VkDescriptorBufferInfo null_info;
++
+    if (buffer_info->buffer == VK_NULL_HANDLE) {
+-      memset(desc_mapping, 0, sizeof(*desc_mapping));
+-      return;
++      if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
++         memset(desc_mapping, 0, sizeof(*desc_mapping));
++         return;
++      }
++
++      null_info = (VkDescriptorBufferInfo){
++         .buffer = pvr_set_device(set)->null_res.buffer,
++         .range = VK_WHOLE_SIZE,
++      };
++      buffer_info = &null_info;
+    }
+ 
+    VK_FROM_HANDLE(pvr_buffer, buffer, buffer_info->buffer);
+@@ -120,8 +157,9 @@ write_image_sampler(const struct pvr_descriptor_set *set,
+ 
+    image_sampler_desc.sampler = sampler->descriptor;
+ 
+-   if (image_info->imageView != VK_NULL_HANDLE) {
+-      VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
++   {
++      VK_FROM_HANDLE(pvr_image_view, image_view,
++                  pvr_null_image_view(set, image_info->imageView));
+       image_sampler_desc.image =
+          image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
+ 
+@@ -151,7 +189,8 @@ write_input_attachment(const struct pvr_descriptor_set *set,
+                        const struct pvr_descriptor_set_layout_binding *binding,
+                        uint32_t elem)
+ {
+-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
++   VK_FROM_HANDLE(pvr_image_view, image_view,
++                  pvr_null_image_view(set, image_info->imageView));
+ 
+    const unsigned desc_offset = binding->offset + (elem * binding->stride);
+    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+@@ -169,7 +208,8 @@ write_sampled_image(const struct pvr_descriptor_set *set,
+                     uint32_t elem,
+                     const struct pvr_device_info *dev_info)
+ {
+-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
++   VK_FROM_HANDLE(pvr_image_view, image_view,
++                  pvr_null_image_view(set, image_info->imageView));
+ 
+    const unsigned desc_offset = binding->offset + (elem * binding->stride);
+    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+@@ -231,12 +271,16 @@ write_buffer_view(const struct pvr_descriptor_set *set,
+    const unsigned desc_offset = binding->offset + (elem * binding->stride);
+    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+ 
+-   if (_buffer_view == VK_NULL_HANDLE) {
++   if (_buffer_view == VK_NULL_HANDLE && is_texel_buffer) {
+       memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+       return;
+    }
+ 
+-   VK_FROM_HANDLE(pvr_buffer_view, buffer_view, _buffer_view);
++   VK_FROM_HANDLE(pvr_buffer_view,
++                  buffer_view,
++                  _buffer_view != VK_NULL_HANDLE
++                     ? _buffer_view
++                     : pvr_set_device(set)->null_res.buffer_view);
+    struct pvr_image_descriptor buffer_view_state = buffer_view->image_state;
+ 
+    if (is_texel_buffer &&
+@@ -622,6 +666,7 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
+    struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)alloca(set_size);
+ 
+    memset(set, 0, set_size);
++   set->base.device = layout->vk.base.device;
+    set->layout = layout;
+    set->size = layout->size;
+    set->mapping = push_set->data;
+@@ -743,6 +788,7 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
+    struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)alloca(set_size);
+ 
+    memset(set, 0, set_size);
++   set->base.device = layout->vk.base.device;
+    set->layout = layout;
+    set->size = layout->size;
+    set->mapping = push_set->data;
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index b56e3c5..7807937 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -10,6 +10,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <strings.h>
++
+ #include "pvr_device.h"
+ 
+ #include "pvr_iface.h"
+@@ -44,6 +46,9 @@
+ #include "pvr_utrace.h"
+ #include "util/os_misc.h"
+ 
++static VkResult pvr_device_init_null_resources(struct pvr_device *device);
++static void pvr_device_finish_null_resources(struct pvr_device *device);
++
+ #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
+ #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
+ #define PVR_GLOBAL_FREE_LIST_GROW_SIZE (1U * 1024U * 1024U)
+@@ -856,6 +861,15 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
+    device->rt_dataset_pool_count = 0;
+    pvr_usc_cache_init(device);
+ 
++   result = pvr_device_init_null_resources(device);
++   if (result != VK_SUCCESS) {
++      pvr_usc_cache_finish(device);
++      pvr_rt_dataset_pool_fini(device);
++      simple_mtx_destroy(&device->rs_mtx);
++      pvr_arch_border_color_table_finish(device);
++      goto err_pvr_robustness_buffer_finish;
++   }
++
+    *pDevice = pvr_device_to_handle(device);
+ 
+    return VK_SUCCESS;
+@@ -924,6 +938,163 @@ err_out:
+    return result;
+ }
+ 
++
++#define PVR_NULL_BUFFER_SIZE (64 * 1024)
++
++static void pvr_device_finish_null_resources(struct pvr_device *device)
++{
++   const struct vk_device_dispatch_table *dt = &device->vk.dispatch_table;
++   VkDevice _device = pvr_device_to_handle(device);
++
++   dt->DestroyImageView(_device, device->null_res.image_view, NULL);
++   dt->DestroyImage(_device, device->null_res.image, NULL);
++   dt->FreeMemory(_device, device->null_res.image_memory, NULL);
++   dt->DestroyBufferView(_device, device->null_res.buffer_view, NULL);
++   dt->DestroyBuffer(_device, device->null_res.buffer, NULL);
++   dt->FreeMemory(_device, device->null_res.buffer_memory, NULL);
++   memset(&device->null_res, 0, sizeof(device->null_res));
++}
++
++static VkResult pvr_device_alloc_zeroed(struct pvr_device *device,
++                                        const VkMemoryRequirements *reqs,
++                                        VkDeviceMemory *mem_out)
++{
++   const struct vk_device_dispatch_table *dt = &device->vk.dispatch_table;
++   VkDevice _device = pvr_device_to_handle(device);
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = reqs->size,
++      .memoryTypeIndex = ffs(reqs->memoryTypeBits) - 1,
++   };
++   VkResult result;
++   void *map;
++
++   result = dt->AllocateMemory(_device, &alloc_info, NULL, mem_out);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* The one memory type is host visible; recycled memory is not zeroed */
++   result = dt->MapMemory(_device, *mem_out, 0, VK_WHOLE_SIZE, 0, &map);
++   if (result != VK_SUCCESS) {
++      dt->FreeMemory(_device, *mem_out, NULL);
++      *mem_out = VK_NULL_HANDLE;
++      return result;
++   }
++
++   memset(map, 0, reqs->size);
++   dt->UnmapMemory(_device, *mem_out);
++
++   return VK_SUCCESS;
++}
++
++/*
++ * Rather than guarding every descriptor access in every shader against null
++ * descriptors, hand null descriptors a real zeroed buffer and a 1x1 zero
++ * image. Loads return zero as required; stores land in the dummies.
++ */
++static VkResult pvr_device_init_null_resources(struct pvr_device *device)
++{
++   const struct vk_device_dispatch_table *dt = &device->vk.dispatch_table;
++   VkDevice _device = pvr_device_to_handle(device);
++   VkMemoryRequirements reqs;
++   VkResult result;
++
++   memset(&device->null_res, 0, sizeof(device->null_res));
++
++   const VkBufferCreateInfo buffer_info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = PVR_NULL_BUFFER_SIZE,
++      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
++               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++               VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
++               VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   result = dt->CreateBuffer(_device, &buffer_info, NULL, &device->null_res.buffer);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   dt->GetBufferMemoryRequirements(_device, device->null_res.buffer, &reqs);
++   result = pvr_device_alloc_zeroed(device, &reqs, &device->null_res.buffer_memory);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   result = dt->BindBufferMemory(_device,
++                                 device->null_res.buffer,
++                                 device->null_res.buffer_memory,
++                                 0);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   const VkBufferViewCreateInfo buffer_view_info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
++      .buffer = device->null_res.buffer,
++      .format = VK_FORMAT_R32G32B32A32_UINT,
++      .offset = 0,
++      .range = VK_WHOLE_SIZE,
++   };
++   result = dt->CreateBufferView(_device,
++                                 &buffer_view_info,
++                                 NULL,
++                                 &device->null_res.buffer_view);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   const VkImageCreateInfo image_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = VK_FORMAT_R8G8B8A8_UNORM,
++      .extent = { 1, 1, 1 },
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++               VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   result = dt->CreateImage(_device, &image_info, NULL, &device->null_res.image);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   dt->GetImageMemoryRequirements(_device, device->null_res.image, &reqs);
++   result = pvr_device_alloc_zeroed(device, &reqs, &device->null_res.image_memory);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   result = dt->BindImageMemory(_device,
++                                device->null_res.image,
++                                device->null_res.image_memory,
++                                0);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   const VkImageViewCreateInfo image_view_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++      .image = device->null_res.image,
++      .viewType = VK_IMAGE_VIEW_TYPE_2D,
++      .format = VK_FORMAT_R8G8B8A8_UNORM,
++      .subresourceRange = {
++         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++         .levelCount = 1,
++         .layerCount = 1,
++      },
++   };
++   result = dt->CreateImageView(_device,
++                                &image_view_info,
++                                NULL,
++                                &device->null_res.image_view);
++   if (result != VK_SUCCESS)
++      goto err_out;
++
++   return VK_SUCCESS;
++
++err_out:
++   pvr_device_finish_null_resources(device);
++   return result;
++}
++
+ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+                                   const VkAllocationCallbacks *pAllocator)
+ {
+@@ -945,6 +1116,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+    }
+    simple_mtx_unlock(&device->rs_mtx);
+    simple_mtx_destroy(&device->rs_mtx);
++   pvr_device_finish_null_resources(device);
+    pvr_rt_dataset_pool_fini(device);
+    pvr_usc_cache_finish(device);
+ 
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 869f168..64ea599 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -128,6 +128,19 @@ struct pvr_device {
+ 
+    struct pvr_bo *robustness_buffer;
+ 
++   /*
++    * What a null descriptor points at: a zeroed buffer and a 1x1 zero image,
++    * so shaders need no null checks around descriptor accesses.
++    */
++   struct {
++      VkBuffer buffer;
++      VkBufferView buffer_view;
++      VkDeviceMemory buffer_memory;
++      VkImage image;
++      VkImageView image_view;
++      VkDeviceMemory image_memory;
++   } null_res;
++
+    struct vk_sync *presignaled_sync;
+ 
+    struct {
+-- 
+2.43.0
+

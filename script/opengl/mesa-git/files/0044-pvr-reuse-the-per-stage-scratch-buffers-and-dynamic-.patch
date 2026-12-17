@@ -1,0 +1,249 @@
+From f0bbfcddde83207f5e45de1da692807c2bcdc4e0 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Thu, 3 Sep 2026 15:36:43 +0200
+Subject: [PATCH 05/33] pvr: reuse the per-stage scratch buffers and dynamic
+ descriptor tables
+
+Every draw allocated a spill buffer for each shader stage, sized for the
+maximum number of instances, even when the shader spills nothing: 32 KiB
+per stage per draw, hundreds of megabytes a second for a busy GUI. The
+same went for the scratch buffer, and the dynamic buffer table of a
+descriptor set was uploaded again for every stage of every draw although it
+only changes when the set is bound.
+
+Keep one buffer of each kind per stage on the command buffer and grow it
+when a shader needs more, and keep the uploaded dynamic table with the
+descriptor state until the set is rebound.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 133 +++++++++++--------
+ src/imagination/vulkan/pvr_cmd_buffer.h      |  11 ++
+ src/imagination/vulkan/pvr_common.h          |   7 +
+ 3 files changed, 92 insertions(+), 59 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 3b25ece..0b43592 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -3194,6 +3194,9 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
+                          : 0;
+       }
+ 
++      graphics_desc_state->dynamic_bo[desc_set] = NULL;
++      compute_desc_state->dynamic_bo[desc_set] = NULL;
++
+       if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+          if (graphics_desc_state->sets[desc_set] != set) {
+             graphics_desc_state->sets[desc_set] = set;
+@@ -5704,6 +5707,49 @@ static VkResult pvr_flush_push_descriptors(
+    return VK_SUCCESS;
+ }
+ 
++/*
++ * Spill and scratch blocks are indexed by hardware instance, so a single
++ * allocation per stage covers every draw recorded into the command buffer.
++ * Only grow it, and the info words with it, when a shader needs a bigger
++ * block than what was handed out so far.
++ */
++static VkResult
++pvr_cmd_buffer_get_stage_scratch(struct pvr_cmd_buffer *cmd_buffer,
++                                 struct pvr_stage_scratch *scratch,
++                                 uint32_t block_size)
++{
++   const struct pvr_device_info *dev_info =
++      &cmd_buffer->device->pdevice->dev_info;
++   uint32_t info[3];
++   VkResult result;
++
++   if (scratch->buffer && scratch->block_size >= block_size)
++      return VK_SUCCESS;
++
++   result = pvr_arch_cmd_buffer_upload_general(
++      cmd_buffer,
++      NULL,
++      (size_t)block_size * rogue_get_total_instance_count(dev_info),
++      &scratch->buffer);
++   if (result != VK_SUCCESS)
++      return result;
++
++   info[0] = scratch->buffer->dev_addr.addr & 0xffffffff;
++   info[1] = scratch->buffer->dev_addr.addr >> 32;
++   info[2] = block_size;
++
++   result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
++                                               info,
++                                               sizeof(info),
++                                               &scratch->info);
++   if (result != VK_SUCCESS)
++      return result;
++
++   scratch->block_size = block_size;
++
++   return VK_SUCCESS;
++}
++
+ static VkResult pvr_setup_descriptor_mappings(
+    struct pvr_cmd_buffer *const cmd_buffer,
+    enum pvr_stage_allocation stage,
+@@ -5786,14 +5832,25 @@ static VkResult pvr_setup_descriptor_mappings(
+          descriptor_set = desc_state->sets[desc_set];
+          assert(descriptor_set);
+ 
+-         result = pvr_arch_cmd_buffer_upload_general(
+-            cmd_buffer,
+-            descriptor_set->dynamic_buffers,
+-            desc_set_dynamic_range->count * sizeof(uint32_t),
+-            &dynamic_desc_bo);
++         /* Every stage of every draw reads the same table until rebound. */
++         dynamic_desc_bo = desc_state->dynamic_bo[desc_set];
++         if (!dynamic_desc_bo || desc_state->dynamic_bo_size[desc_set] <
++                                    desc_set_dynamic_range->count) {
++            struct pvr_descriptor_state *mut_desc_state =
++               (struct pvr_descriptor_state *)desc_state;
++
++            result = pvr_arch_cmd_buffer_upload_general(
++               cmd_buffer,
++               descriptor_set->dynamic_buffers,
++               desc_set_dynamic_range->count * sizeof(uint32_t),
++               &dynamic_desc_bo);
++            if (result != VK_SUCCESS)
++               return result;
+ 
+-         if (result != VK_SUCCESS)
+-            return result;
++            mut_desc_state->dynamic_bo[desc_set] = dynamic_desc_bo;
++            mut_desc_state->dynamic_bo_size[desc_set] =
++               desc_set_dynamic_range->count;
++         }
+ 
+          args.buffer[buffer].addr = dynamic_desc_bo->dev_addr.addr;
+          args.buffer[buffer].start = desc_set_dynamic_range->start;
+@@ -5912,74 +5969,32 @@ static VkResult pvr_setup_descriptor_mappings(
+    }
+ 
+    if (data->common.spill_info.count) {
++      struct pvr_stage_scratch *spill = &cmd_buffer->state.spill[stage];
+       unsigned spill_block_size = data->common.spilled_temps * sizeof(uint32_t);
+       spill_block_size = spill_block_size ? spill_block_size : sizeof(uint32_t);
+ 
+-      size_t total_spill_mem_size =
+-         spill_block_size *
+-         rogue_get_total_instance_count(&cmd_buffer->device->pdevice->dev_info);
+-      struct pvr_suballoc_bo *spill_buffer_bo;
+-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+-                                                  NULL,
+-                                                  total_spill_mem_size,
+-                                                  &spill_buffer_bo);
+-
+-      if (result != VK_SUCCESS)
+-         return result;
+-
+-      uint32_t spill_info[3] = {
+-         [0] = spill_buffer_bo->dev_addr.addr & 0xffffffff,
+-         [1] = spill_buffer_bo->dev_addr.addr >> 32,
+-         [2] = spill_block_size,
+-      };
+-
+-      struct pvr_suballoc_bo *spill_info_bo;
+-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+-                                                  spill_info,
+-                                                  sizeof(spill_info),
+-                                                  &spill_info_bo);
+-
++      result =
++         pvr_cmd_buffer_get_stage_scratch(cmd_buffer, spill, spill_block_size);
+       if (result != VK_SUCCESS)
+          return result;
+ 
+-      args.buffer[buffer].addr = spill_info_bo->dev_addr.addr;
++      args.buffer[buffer].addr = spill->info->dev_addr.addr;
+       args.buffer[buffer].start = data->common.spill_info.start;
+       args.buffer[buffer].count = data->common.spill_info.count;
+       buffer++;
+    }
+ 
+    if (data->common.scratch_info.count) {
+-      assert(data->common.scratch);
+-      unsigned scratch_block_size = data->common.scratch;
+-
+-      size_t total_scratch_mem_size =
+-         scratch_block_size *
+-         rogue_get_total_instance_count(&cmd_buffer->device->pdevice->dev_info);
+-      struct pvr_suballoc_bo *scratch_buffer_bo;
+-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+-                                                  NULL,
+-                                                  total_scratch_mem_size,
+-                                                  &scratch_buffer_bo);
+-
+-      if (result != VK_SUCCESS)
+-         return result;
+-
+-      uint32_t scratch_info[3] = {
+-         [0] = scratch_buffer_bo->dev_addr.addr & 0xffffffff,
+-         [1] = scratch_buffer_bo->dev_addr.addr >> 32,
+-         [2] = scratch_block_size,
+-      };
+-
+-      struct pvr_suballoc_bo *scratch_info_bo;
+-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+-                                                  scratch_info,
+-                                                  sizeof(scratch_info),
+-                                                  &scratch_info_bo);
++      struct pvr_stage_scratch *scratch = &cmd_buffer->state.scratch[stage];
+ 
++      assert(data->common.scratch);
++      result = pvr_cmd_buffer_get_stage_scratch(cmd_buffer,
++                                                scratch,
++                                                data->common.scratch);
+       if (result != VK_SUCCESS)
+          return result;
+ 
+-      args.buffer[buffer].addr = scratch_info_bo->dev_addr.addr;
++      args.buffer[buffer].addr = scratch->info->dev_addr.addr;
+       args.buffer[buffer].start = data->common.scratch_info.start;
+       args.buffer[buffer].count = data->common.scratch_info.count;
+       buffer++;
+diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
+index d6320af..1dc8516 100644
+--- a/src/imagination/vulkan/pvr_cmd_buffer.h
++++ b/src/imagination/vulkan/pvr_cmd_buffer.h
+@@ -503,6 +503,17 @@ struct pvr_cmd_buffer_state {
+ 
+    struct pvr_push_constants push_consts[PVR_STAGE_ALLOCATION_COUNT];
+ 
++   /*
++    * Spill and scratch memory is indexed by hardware instance, so one block
++    * per stage serves every draw of the command buffer. Grown when a shader
++    * needs more, along with the info words that point at it.
++    */
++   struct pvr_stage_scratch {
++      struct pvr_suballoc_bo *buffer;
++      struct pvr_suballoc_bo *info;
++      uint32_t block_size;
++   } spill[PVR_STAGE_ALLOCATION_COUNT], scratch[PVR_STAGE_ALLOCATION_COUNT];
++
+    VkFormat depth_format;
+ 
+    struct {
+diff --git a/src/imagination/vulkan/pvr_common.h b/src/imagination/vulkan/pvr_common.h
+index c317564..d1c14d2 100644
+--- a/src/imagination/vulkan/pvr_common.h
++++ b/src/imagination/vulkan/pvr_common.h
+@@ -241,6 +241,13 @@ struct pvr_descriptor_state {
+    uint32_t dirty_sets;
+    struct pvr_push_descriptor_set *push_set;
+    bool push_set_dirty;
++
++   /*
++    * Copy of a set's dynamic buffer table already uploaded for this command
++    * buffer; valid until the set is bound again (which rewrites the offsets).
++    */
++   struct pvr_suballoc_bo *dynamic_bo[PVR_MAX_DESCRIPTOR_SETS];
++   uint32_t dynamic_bo_size[PVR_MAX_DESCRIPTOR_SETS];
+ };
+ 
+ struct pvr_pds_upload {
+-- 
+2.43.0
+
