@@ -114,6 +114,14 @@ mm_U-BOOT_BOARD_DEFCONFIG = khadas-vim4_defconfig
 FIP_BOARD                 = khadas-vim4
 endif
 
+ifeq (0,1)
+# s7 based tanix tx5
+SOC_TYPE                  = s7
+mm_U-BOOT_BOARD_TYPE      = board-s905y5.tanix_tx5
+mm_U-BOOT_BOARD_DEFCONFIG = tanix-tx5_defconfig
+FIP_BOARD                 = 
+endif
+
 # Mainline U-boot
 GARNAME      = u-boot-aml
 
@@ -208,6 +216,17 @@ PATCHFILES  += 0119-net-dwc_eth_qos-meson-add-Amlogic-S6-support.patch
 PATCHFILES  += 0120-arm-meson-add-Amlogic-S6-SoC-support.patch
 PATCHFILES  += 0121-arm-dts-add-Amlogic-S6-SoC-device-tree.patch
 PATCHFILES  += 0122-board-amlogic-add-the-S905X5-BL201-reference-board.patch
+# s7 support
+PATCHFILES  += 0140-arm-meson-add-Amlogic-S7-SoC-support.patch
+PATCHFILES  += 0141-dt-bindings-clock-add-Amlogic-S7-PLL-and-peripherals.patch
+PATCHFILES  += 0142-clk-meson-add-Amlogic-S7-clock-driver.patch
+PATCHFILES  += 0143-power-domain-meson-secure-pwrc-add-Amlogic-S7-suppor.patch
+PATCHFILES  += 0144-serial-meson-add-Amlogic-S7-UART-support.patch
+PATCHFILES  += 0145-mmc-meson-gx-add-amlogic-tx-phase-property.patch
+PATCHFILES  += 0146-net-dwc_eth_qos-meson-add-Amlogic-S7-support.patch
+PATCHFILES  += 0147-arm-dts-add-Amlogic-S7-and-Tanix-TX5-device-trees.patch
+PATCHFILES  += 0148-board-amlogic-add-Tanix-TX5-support.patch
+PATCHFILES  += 0149-arm-meson-turn-the-vendor-MMU-off-when-chainloaded.patch
 # fip additions
 PATCHFILES  += 0200-amlogic-boot-fip-add-enc-bins-support.patch
 PATCHFILES  += 0201-amlogic-boot-fip-add-x96-air-support.patch

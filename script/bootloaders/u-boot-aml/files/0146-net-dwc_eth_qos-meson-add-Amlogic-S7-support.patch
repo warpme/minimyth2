@@ -1,0 +1,261 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From a75dabb360bf0c9e954cdc965c1d580209c2dd16 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 17 Dec 2026 13:33:13 +0100
+Subject: [PATCH] net: dwc_eth_qos: meson: add Amlogic S7 support
+
+The Amlogic S7 has a dwmac 4.x (QoS) core with the PRG_ETH glue, like
+T7 and S6, and an internal 10/100 PHY behind a G12A style MDIO
+multiplexer ("amlogic,s7-mdio-mux").
+
+U-Boot talks to the PHY through the MAC's own MDIO bus, so when the PHY
+sits on the internal bus of the S7 multiplexer, set up the internal PHY
+and route the multiplexer to it, as the Linux mdio-mux-meson-g12a
+driver does. The S7 PHY PLL is a different block than on G12A, the PLL
+and PHY values are the ones programmed by the vendor bootloader.
+
+In RMII mode the S7 glue needs bit 3 of PRG_ETH0 (MAC_ENABLE_TX in the
+vendor BSP), otherwise the MAC receives a part of the frames from the
+internal PHY with a bad CRC at 100 Mbit/s.
+---
+ drivers/net/Kconfig             |   4 +-
+ drivers/net/dwc_eth_qos.c       |   4 ++
+ drivers/net/dwc_eth_qos_meson.c | 118 +++++++++++++++++++++++++++-----
+ 3 files changed, 108 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+index 1d35681f..90ba02c5 100644
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -252,8 +252,8 @@ config DWC_ETH_QOS_MESON
+ 	depends on DWC_ETH_QOS && ARCH_MESON
+ 	help
+ 	  The Synopsys Designware Ethernet QOS (dwmac 4.x) IP block with the
+-	  Amlogic PRG_ETH glue, as used on the Amlogic T7 (A311D2) and S6
+-	  (S905X5) SoCs.
++	  Amlogic PRG_ETH glue, as used on the Amlogic T7 (A311D2), S6
++	  (S905X5) and S7 (S905Y5) SoCs.
+ 
+ config DWC_ETH_QOS_MTK
+ 	bool "Synopsys DWC Ethernet QOS device support for MediaTek SoCs"
+diff --git a/drivers/net/dwc_eth_qos.c b/drivers/net/dwc_eth_qos.c
+index 397fec8f..68a77319 100644
+--- a/drivers/net/dwc_eth_qos.c
++++ b/drivers/net/dwc_eth_qos.c
+@@ -1674,6 +1674,10 @@ static const struct udevice_id eqos_ids[] = {
+ 		.compatible = "amlogic,s6-dwmac",
+ 		.data = (ulong)&eqos_meson_config
+ 	},
++	{
++		.compatible = "amlogic,s7-dwmac",
++		.data = (ulong)&eqos_meson_config
++	},
+ #endif
+ #if IS_ENABLED(CONFIG_DWC_ETH_QOS_SUNXI)
+ 	{
+diff --git a/drivers/net/dwc_eth_qos_meson.c b/drivers/net/dwc_eth_qos_meson.c
+index ac200dbe..b93eccbb 100644
+--- a/drivers/net/dwc_eth_qos_meson.c
++++ b/drivers/net/dwc_eth_qos_meson.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+  * Amlogic glue for the Synopsys DWC Ethernet QoS (dwmac 4.x) controller,
+- * as found on the T7 (A311D2) and S6 (S905X5) SoCs.
++ * as found on the T7 (A311D2), S6 (S905X5) and S7 (S905Y5) SoCs.
+  *
+  * The PRG_ETH0/PRG_ETH1 programming follows the Linux dwmac-meson8b
+  * driver (G12A variant: RX delay in PRG_ETH1).
+@@ -18,6 +18,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
++#include <linux/iopoll.h>
+ 
+ #include "dwc_eth_qos.h"
+ 
+@@ -25,6 +26,12 @@
+ #define PRG_ETH0_EXT_PHY_MODE_MASK	GENMASK(2, 0)
+ #define PRG_ETH0_EXT_RGMII_MODE		1
+ #define PRG_ETH0_EXT_RMII_MODE		4
++/*
++ * S7: must be set in RMII mode, otherwise the MAC receives a fraction of
++ * the frames from the internal PHY with a bad CRC at 100 Mbit/s. The
++ * vendor BSP calls it MAC_ENABLE_TX.
++ */
++#define PRG_ETH0_S7_RMII_MAC_TX_EN	BIT(3)
+ #define PRG_ETH0_TXDLY_MASK		GENMASK(6, 5)
+ #define PRG_ETH0_CLK_M250_DIV_MASK	GENMASK(9, 7)
+ #define PRG_ETH0_RGMII_TX_CLK_EN	BIT(10)
+@@ -35,37 +42,113 @@
+ #define PRG_ETH1_CFG_RXCLK_DLY		GENMASK(19, 16)
+ 
+ /* G12A style MDIO multiplexer, ETH_PHY_CNTL2: 0 selects external MDIO */
++#define ETH_PLL_CTL0			0x44
++#define  ETH_PLL_CTL0_LOCK		BIT(30)
++#define ETH_PHY_CNTL0			0x80
++#define  EPHY_G12A_ID			0x33010180
++#define ETH_PHY_CNTL1			0x84
++#define  PHY_CNTL1_ST_MODE		GENMASK(2, 0)
++#define  PHY_CNTL1_ST_PHYADD		GENMASK(7, 3)
++#define  PHY_CNTL1_MII_MODE		GENMASK(15, 14)
++#define   EPHY_MODE_RMII		0x1
++#define  PHY_CNTL1_CLK_EN		BIT(16)
++#define  PHY_CNTL1_CLKFREQ		BIT(17)
++#define  PHY_CNTL1_PHY_ENB		BIT(18)
+ #define ETH_PHY_CNTL2			0x88
++#define  PHY_CNTL2_USE_INTERNAL		BIT(5)
++#define  PHY_CNTL2_SMI_SRC_MAC		BIT(6)
++#define  PHY_CNTL2_RX_CLK_EPHY		BIT(9)
++#define ETH_PHY_ANA_9C			0x9c
++#define ETH_PHY_ANA_A0			0xa0
++
++/* Child bus of the multiplexer with the internal PHY */
++#define MDIO_MUX_INTERNAL_ID		1
+ 
+ struct meson_eqos_priv {
+ 	void __iomem *prg_eth;
+ 	struct clk_bulk clks;
++	bool s7;
++};
++
++/*
++ * S7 internal PHY: values programmed by the vendor bootloader, as in the
++ * Linux mdio-mux-meson-g12a driver. The PHY PLL is a different block than
++ * on G12A, without EN/RST bits in CTL0.
++ */
++static const u32 s7_ephy_pll_ctl[] = {
++	0x00118630, 0x222200a0, 0x00000000, 0xaa800000,
++	0x00000000, 0x20000000, 0x00004001, 0x00000023,
+ };
+ 
++static void meson_eqos_s7_enable_internal_phy(struct udevice *dev,
++					      void __iomem *regs)
++{
++	u32 val;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(s7_ephy_pll_ctl); i++)
++		writel(s7_ephy_pll_ctl[i], regs + ETH_PLL_CTL0 + 4 * i);
++
++	writel(s7_ephy_pll_ctl[0], regs + ETH_PLL_CTL0);
++	if (readl_poll_timeout(regs + ETH_PLL_CTL0, val,
++			       val & ETH_PLL_CTL0_LOCK, 1000000))
++		dev_warn(dev, "internal PHY PLL not locked (0x%08x)\n", val);
++
++	writel(EPHY_G12A_ID, regs + ETH_PHY_CNTL0);
++	writel(0x4417e001, regs + ETH_PHY_ANA_9C);
++	writel(0x10000000, regs + ETH_PHY_ANA_A0);
++
++	/* Make sure we get a 0 -> 1 transition on the enable bit */
++	val = BIT(30) | BIT(25) | BIT(8) |
++	      FIELD_PREP(PHY_CNTL1_ST_MODE, 7) |
++	      FIELD_PREP(PHY_CNTL1_ST_PHYADD, 8) |
++	      FIELD_PREP(PHY_CNTL1_MII_MODE, EPHY_MODE_RMII) |
++	      PHY_CNTL1_CLK_EN |
++	      PHY_CNTL1_CLKFREQ;
++	writel(val, regs + ETH_PHY_CNTL1);
++	writel(PHY_CNTL2_USE_INTERNAL | PHY_CNTL2_SMI_SRC_MAC |
++	       PHY_CNTL2_RX_CLK_EPHY, regs + ETH_PHY_CNTL2);
++	writel(val | PHY_CNTL1_PHY_ENB, regs + ETH_PHY_CNTL1);
++
++	/* The PHY needs a bit of time to power up */
++	mdelay(10);
++}
++
+ /*
+- * The MAC MDIO lines reach the external PHY through the G12A-style
+- * multiplexer the PHY node sits under. U-Boot talks to the PHY through
+- * the MAC's own MDIO bus, so route the multiplexer to the external pads.
++ * The MAC MDIO lines reach the PHY through the G12A-style multiplexer
++ * the PHY node sits under. U-Boot talks to the PHY through the MAC's own
++ * MDIO bus: route the multiplexer to the external pads, or on S7 to the
++ * internal PHY when the PHY sits on the internal bus of the multiplexer.
+  */
+-static void meson_eqos_select_ext_mdio(struct udevice *dev)
++static void meson_eqos_setup_mdio_mux(struct udevice *dev)
+ {
+ 	struct ofnode_phandle_args args;
+-	ofnode mux;
++	ofnode bus, mux;
+ 	fdt_addr_t addr;
++	void __iomem *regs;
+ 
+ 	if (dev_read_phandle_with_args(dev, "phy-handle", NULL, 0, 0, &args))
+ 		return;
+ 
+-	mux = ofnode_get_parent(ofnode_get_parent(args.node));
+-	if (!ofnode_valid(mux) ||
+-	    !ofnode_device_is_compatible(mux, "amlogic,g12a-mdio-mux"))
++	bus = ofnode_get_parent(args.node);
++	mux = ofnode_get_parent(bus);
++	if (!ofnode_valid(mux))
+ 		return;
+ 
+ 	addr = ofnode_get_addr(mux);
+ 	if (addr == FDT_ADDR_T_NONE)
+ 		return;
++	regs = (void __iomem *)addr;
++
++	if (ofnode_device_is_compatible(mux, "amlogic,s7-mdio-mux") &&
++	    ofnode_read_u32_default(bus, "reg", 0) == MDIO_MUX_INTERNAL_ID) {
++		meson_eqos_s7_enable_internal_phy(dev, regs);
++		return;
++	}
+ 
+-	writel(0, (void __iomem *)addr + ETH_PHY_CNTL2);
++	if (ofnode_device_is_compatible(mux, "amlogic,g12a-mdio-mux") ||
++	    ofnode_device_is_compatible(mux, "amlogic,s7-mdio-mux"))
++		writel(0, regs + ETH_PHY_CNTL2);
+ }
+ 
+ static int meson_eqos_set_prg_eth(struct udevice *dev)
+@@ -112,11 +195,13 @@ static int meson_eqos_set_prg_eth(struct udevice *dev)
+ 		break;
+ 
+ 	case PHY_INTERFACE_MODE_RMII:
+-		writel(FIELD_PREP(PRG_ETH0_EXT_PHY_MODE_MASK,
+-				  PRG_ETH0_EXT_RMII_MODE) |
+-		       PRG_ETH0_INVERTED_RMII_CLK |
+-		       PRG_ETH0_TX_AND_PHY_REF_CLK,
+-		       priv->prg_eth + PRG_ETH0);
++		val = FIELD_PREP(PRG_ETH0_EXT_PHY_MODE_MASK,
++				 PRG_ETH0_EXT_RMII_MODE) |
++		      PRG_ETH0_INVERTED_RMII_CLK |
++		      PRG_ETH0_TX_AND_PHY_REF_CLK;
++		if (priv->s7)
++			val |= PRG_ETH0_S7_RMII_MAC_TX_EN;
++		writel(val, priv->prg_eth + PRG_ETH0);
+ 		break;
+ 
+ 	default:
+@@ -149,6 +234,7 @@ static int eqos_probe_resources_meson(struct udevice *dev)
+ 	if (!priv)
+ 		return -ENOMEM;
+ 	pdata->priv_pdata = priv;
++	priv->s7 = device_is_compatible(dev, "amlogic,s7-dwmac");
+ 
+ 	priv->prg_eth = dev_read_addr_index_ptr(dev, 1);
+ 	if (!priv->prg_eth) {
+@@ -195,7 +281,7 @@ static int eqos_start_clks_meson(struct udevice *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	meson_eqos_select_ext_mdio(dev);
++	meson_eqos_setup_mdio_mux(dev);
+ 
+ 	return 0;
+ }
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

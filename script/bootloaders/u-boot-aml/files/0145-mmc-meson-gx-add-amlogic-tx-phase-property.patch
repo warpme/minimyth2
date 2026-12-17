@@ -1,0 +1,89 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 03ec93bd96bc18767dab503d88eb697d51dfe2c4 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 17 Dec 2026 13:32:30 +0100
+Subject: [PATCH] mmc: meson-gx: add amlogic,tx-phase property
+
+The TX clock phase is hardcoded to 0 degrees with the core phase at
+180. On the Amlogic S7 this is the only failing combination for the
+eMMC: the first CMD6 gets a response CRC error and the card does not
+initialise. The SD controller of the same SoC on the other hand needs
+the default phase.
+
+Add the optional amlogic,tx-phase property (degrees) of the Linux
+driver to set the TX phase per controller, the default stays 0.
+---
+ drivers/mmc/meson_gx_mmc.c | 19 ++++++++++++++++++-
+ drivers/mmc/meson_gx_mmc.h |  1 +
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/meson_gx_mmc.c b/drivers/mmc/meson_gx_mmc.c
+index bf8c7ac5..d2ecb90a 100644
+--- a/drivers/mmc/meson_gx_mmc.c
++++ b/drivers/mmc/meson_gx_mmc.c
+@@ -9,6 +9,7 @@
+ #include <fdtdec.h>
+ #include <malloc.h>
+ #include <pwrseq.h>
++#include <dm/device_compat.h>
+ #include <mmc.h>
+ #include <asm/io.h>
+ #include <asm/gpio.h>
+@@ -78,8 +79,12 @@ static void meson_mmc_config_clock(struct mmc *mmc)
+ 	meson_mmc_clk |= CLK_CO_PHASE_180;
+ #endif
+ 
+-	/* 180 phase tx clock */
++	/* TX clock phase, 0 degrees unless set by amlogic,tx-phase */
++#if CONFIG_IS_ENABLED(DM_MMC)
++	meson_mmc_clk |= ((struct meson_mmc_plat *)mmc->priv)->tx_phase;
++#else
+ 	meson_mmc_clk |= CLK_TX_PHASE_000;
++#endif
+ 
+ 	/* clock settings */
+ 	meson_mmc_clk |= clk_src;
+@@ -359,6 +364,18 @@ static int meson_mmc_probe(struct udevice *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Optional TX clock phase in degrees, as in Linux. Needed by the S7
++	 * eMMC: with the TX phase 180 degrees away from the core phase the
++	 * card does not answer CMD6 with a valid CRC.
++	 */
++	val = dev_read_u32_default(dev, "amlogic,tx-phase", 0);
++	if (val % 90 || val > 270) {
++		dev_warn(dev, "invalid amlogic,tx-phase %u, using 0\n", val);
++		val = 0;
++	}
++	pdata->tx_phase = (val / 90) * CLK_TX_PHASE_090;
++
+ 	if (IS_ENABLED(CONFIG_SPL_BUILD)) {
+ 		cfg->host_caps &= ~(MMC_MODE_HS_52MHz | MMC_MODE_HS);
+ 		cfg->f_max = 6000000; /* 6 MHz */
+diff --git a/drivers/mmc/meson_gx_mmc.h b/drivers/mmc/meson_gx_mmc.h
+index 317781c5..66f0419f 100644
+--- a/drivers/mmc/meson_gx_mmc.h
++++ b/drivers/mmc/meson_gx_mmc.h
+@@ -93,6 +93,7 @@ struct meson_mmc_plat {
+ 	struct mmc mmc;
+ 	void *regbase;
+ 	void *w_buf;
++	u32 tx_phase;
+ };
+ 
+ #endif
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

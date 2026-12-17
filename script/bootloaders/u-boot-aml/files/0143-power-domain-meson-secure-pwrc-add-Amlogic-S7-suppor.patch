@@ -1,0 +1,144 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 801a76fd85eca6ddd0326d04762fd4d6f967adf2 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 17 Dec 2026 13:32:03 +0100
+Subject: [PATCH] power: domain: meson-secure-pwrc: add Amlogic S7 support
+
+Add the secure power domains of the Amlogic S7 SoC family.
+
+The ethernet domain is used for the ethernet online wakeup: the Linux
+driver marks it always on and refuses to register it when it finds it
+off. Never power it off, the ethernet device is removed before the OS
+starts and would turn it off otherwise.
+---
+ drivers/power/domain/Kconfig             |  4 +-
+ drivers/power/domain/meson-secure-pwrc.c | 47 ++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/domain/Kconfig b/drivers/power/domain/Kconfig
+index eabc5160..ba7ac2d5 100644
+--- a/drivers/power/domain/Kconfig
++++ b/drivers/power/domain/Kconfig
+@@ -78,10 +78,10 @@ config MESON_GX_VPU_POWER_DOMAIN
+ 
+ config MESON_SECURE_POWER_DOMAIN
+ 	bool "Enable Amlogic Secure power domain driver"
+-	depends on POWER_DOMAIN && ARCH_MESON && (MESON_A1 || MESON_S4 || MESON_T7 || MESON_S6)
++	depends on POWER_DOMAIN && ARCH_MESON && (MESON_A1 || MESON_S4 || MESON_T7 || MESON_S6 || MESON_S7)
+ 	help
+ 	  Enable support for manipulating Amlogic Meson Secure power domains.
+-	  Support for Amlogic A1, S4, S6 and T7 series.
++	  Support for Amlogic A1, S4, S6, S7 and T7 series.
+ 
+ config MT2701_POWER_DOMAIN
+ 	bool "Enable the MediaTek power domain driver for MT2701 compatible SoC"
+diff --git a/drivers/power/domain/meson-secure-pwrc.c b/drivers/power/domain/meson-secure-pwrc.c
+index b8d26b51..00b1112a 100644
+--- a/drivers/power/domain/meson-secure-pwrc.c
++++ b/drivers/power/domain/meson-secure-pwrc.c
+@@ -12,10 +12,12 @@
+ #include <dt-bindings/power/meson-s4-power.h>
+ #include <dt-bindings/power/amlogic,t7-pwrc.h>
+ #include <dt-bindings/power/amlogic,s6-pwrc.h>
++#include <dt-bindings/power/amlogic,s7-pwrc.h>
+ 
+ struct meson_secure_pwrc_domain_desc {
+ 	char *name;
+ 	size_t index;
++	bool always_on;
+ };
+ 
+ struct meson_secure_pwrc_domain_data {
+@@ -54,6 +56,10 @@ static int meson_secure_pwrc_off(struct power_domain *power_domain)
+ 
+ 	pwrc_domain = &priv->data->domains[power_domain->id];
+ 
++	/* The OS expects this domain to be on, leave it alone */
++	if (pwrc_domain->always_on)
++		return 0;
++
+ 	err = meson_sm_pwrdm_off(pwrc_domain->index);
+ 	if (err) {
+ 		pr_err("meson_sm_pwrdm_off() failed (%d)\n", err);
+@@ -100,6 +106,14 @@ static int meson_secure_pwrc_of_xlate(struct power_domain *power_domain,
+ 	.index = PWRC_##__name##_ID,	\
+ }
+ 
++#define SEC_PD_ALWAYS_ON(__name)	\
++[PWRC_##__name##_ID] =			\
++{					\
++	.name = #__name,		\
++	.index = PWRC_##__name##_ID,	\
++	.always_on = true,		\
++}
++
+ static struct meson_secure_pwrc_domain_desc a1_pwrc_domains[] = {
+ 	SEC_PD(DSPA),
+ 	SEC_PD(DSPB),
+@@ -216,6 +230,26 @@ static struct meson_secure_pwrc_domain_desc s6_pwrc_domains[] = {
+ };
+ #endif
+ 
++#if IS_ENABLED(CONFIG_MESON_S7)
++static struct meson_secure_pwrc_domain_desc s7_pwrc_domains[] = {
++	SEC_PD(S7_DOS_HEVC),
++	SEC_PD(S7_DOS_VDEC),
++	SEC_PD(S7_VPU_HDMI),
++	SEC_PD(S7_USB_COMB),
++	SEC_PD(S7_SD_EMMC_C),
++	SEC_PD(S7_GE2D),
++	SEC_PD(S7_SD_EMMC_A),
++	SEC_PD(S7_SD_EMMC_B),
++	/*
++	 * Ethernet online wakeup: the Linux driver marks it always on and
++	 * fails to register it when it finds it off
++	 */
++	SEC_PD_ALWAYS_ON(S7_ETH),
++	SEC_PD(S7_AUCPU),
++	SEC_PD(S7_AUDIO),
++};
++#endif
++
+ static const struct power_domain_ops meson_secure_pwrc_ops = {
+ 	.on = meson_secure_pwrc_on,
+ 	.off = meson_secure_pwrc_off,
+@@ -246,6 +280,13 @@ static struct meson_secure_pwrc_domain_data meson_secure_s6_pwrc_data = {
+ };
+ #endif
+ 
++#if IS_ENABLED(CONFIG_MESON_S7)
++static struct meson_secure_pwrc_domain_data meson_secure_s7_pwrc_data = {
++	.count = ARRAY_SIZE(s7_pwrc_domains),
++	.domains = s7_pwrc_domains,
++};
++#endif
++
+ static const struct udevice_id meson_secure_pwrc_ids[] = {
+ 	{
+ 		.compatible = "amlogic,meson-a1-pwrc",
+@@ -266,6 +307,12 @@ static const struct udevice_id meson_secure_pwrc_ids[] = {
+ 		.compatible = "amlogic,s6-pwrc",
+ 		.data = (unsigned long)&meson_secure_s6_pwrc_data,
+ 	},
++#endif
++#if IS_ENABLED(CONFIG_MESON_S7)
++	{
++		.compatible = "amlogic,s7-pwrc",
++		.data = (unsigned long)&meson_secure_s7_pwrc_data,
++	},
+ #endif
+ 	{ }
+ };
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

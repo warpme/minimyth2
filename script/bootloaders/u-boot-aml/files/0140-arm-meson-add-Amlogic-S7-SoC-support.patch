@@ -1,0 +1,314 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 24e0c02e6ae22eb7cadf830aad0f5f49c2e0d729 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 17 Dec 2026 13:30:15 +0100
+Subject: [PATCH] arm: meson: add Amlogic S7 SoC support
+
+Add the Amlogic S7 SoC family (S905Y5, S805X3), based on the S4 and S6
+support.
+
+The SEC_STATUS registers have the S4 layout: the boot device, the BL31
+and BL32 reserved zones are read from there. The secure monitor zone
+the vendor firmware reserves (0x05000000 - 0x072fffff) is passed to the
+OS as reserved memory. As on S4 the whole DRAM is mapped, the secure
+monitor zone included: the memory it shares with U-Boot for the SMC
+calls sits inside it (0x050ff000). Only the DRAM that is really there
+is mapped, the top 2 MiB below 4 GiB hold the memory shared with BL31
+and are mapped as normal memory, as on S4.
+
+The board_init() disables the watchdog: the vendor U-Boot, which
+chainloads this one on S7 TV boxes, may leave it running.
+
+Load addresses are kept above the secure monitor zone, with 128 MiB
+for the kernel image (images over 32 MiB) and a 64 MiB decompression
+buffer.
+---
+ arch/arm/include/asm/arch-meson/s7.h |  54 ++++++++++
+ arch/arm/mach-meson/Kconfig          |   8 ++
+ arch/arm/mach-meson/Makefile         |   1 +
+ arch/arm/mach-meson/board-s7.c       | 141 +++++++++++++++++++++++++++
+ include/configs/meson64.h            |  14 +++
+ 5 files changed, 218 insertions(+)
+ create mode 100644 arch/arm/include/asm/arch-meson/s7.h
+ create mode 100644 arch/arm/mach-meson/board-s7.c
+
+diff --git a/arch/arm/include/asm/arch-meson/s7.h b/arch/arm/include/asm/arch-meson/s7.h
+new file mode 100644
+index 00000000..b3458e70
+--- /dev/null
++++ b/arch/arm/include/asm/arch-meson/s7.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Copyright (c) 2026 Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
++ */
++
++#ifndef __S7_H__
++#define __S7_H__
++
++#include <linux/bitops.h>
++#include <linux/sizes.h>
++
++#define S7_WDT_CTRL			0xfe002100
++#define S7_WDT_CTRL_EN			BIT(18)
++
++/*
++ * The secure firmware reports the boot device and its reserved memory
++ * zones in the SYSCTRL SEC_STATUS registers, with the same layout as on
++ * S4.
++ */
++#define S7_SYSCTRL_BASE			0xfe010000
++#define S7_SYSCTRL_ADDR(off)		(S7_SYSCTRL_BASE + ((off) << 2))
++
++#define S7_SEC_STATUS_REG2		S7_SYSCTRL_ADDR(0xc2)
++#define S7_SEC_STATUS_REG15		S7_SYSCTRL_ADDR(0xcf)
++#define S7_SEC_STATUS_REG16		S7_SYSCTRL_ADDR(0xd0)
++#define S7_SEC_STATUS_REG17		S7_SYSCTRL_ADDR(0xd1)
++
++#define S7_BOOT_DEVICE_MASK		0xF0
++#define S7_BOOT_DEVICE_SHIFT		4
++#define S7_BL31_RSVMEM_SIZE_MASK	0xFFFF0000
++#define S7_BL31_RSVMEM_SIZE_SHIFT	16
++#define S7_BL32_RSVMEM_SIZE_MASK	0xFFFF
++#define S7_RSVMEM_SIZE_64K_UNITS	0x00F00000
++
++/*
++ * Secure monitor / TEE zone, as reserved (no-map) by the vendor device
++ * tree and by the vendor U-Boot (0x05000000 - 0x072fffff). U-Boot loads
++ * nothing there and passes it to the OS as reserved memory.
++ */
++#define S7_SECMON_RSVMEM_START		0x05000000UL
++#define S7_SECMON_RSVMEM_SIZE		0x02300000UL
++
++/* DRAM ends below the peripherals */
++#define S7_DRAM_MAX			0xe0000000UL
++
++/*
++ * Peripherals, then the top 2 MiB which hold the memory shared with BL31
++ * (as on S4, mapped as normal memory)
++ */
++#define S7_DEVICE_START			0xe0000000UL
++#define S7_BL31_SHMEM_START		0xffe00000UL
++#define S7_BL31_SHMEM_SIZE		0x00200000UL
++
++#endif /* __S7_H__ */
+diff --git a/arch/arm/mach-meson/Kconfig b/arch/arm/mach-meson/Kconfig
+index 1c0cb291..84c6065d 100644
+--- a/arch/arm/mach-meson/Kconfig
++++ b/arch/arm/mach-meson/Kconfig
+@@ -89,6 +89,13 @@ config MESON_S6
+ 	help
+ 	  Select this if your SoC is an S905X5
+ 
++config MESON_S7
++	bool "S7"
++	select MESON64_COMMON
++	select ENABLE_ARM_SOC_BOOT0_HOOK
++	help
++	  Select this if your SoC is an S905Y5/S805X3
++
+ endchoice
+ 
+ config SYS_SOC
+@@ -115,6 +122,7 @@ config SYS_BOARD
+ 	default "u200" if MESON_G12A
+ 	default "vim4" if MESON_T7
+ 	default "bl201" if MESON_S6
++	default "tx5" if MESON_S7
+ 	default ""
+ 	help
+ 	  This option contains information about board name.
+diff --git a/arch/arm/mach-meson/Makefile b/arch/arm/mach-meson/Makefile
+index e1494354..889e3724 100644
+--- a/arch/arm/mach-meson/Makefile
++++ b/arch/arm/mach-meson/Makefile
+@@ -20,3 +20,4 @@ obj-$(CONFIG_MESON_A1) += board-a1.o
+ obj-$(CONFIG_MESON_S4) += board-s4.o
+ obj-$(CONFIG_MESON_T7) += board-t7.o
+ obj-$(CONFIG_MESON_S6) += board-s6.o
++obj-$(CONFIG_MESON_S7) += board-s7.o
+diff --git a/arch/arm/mach-meson/board-s7.c b/arch/arm/mach-meson/board-s7.c
+new file mode 100644
+index 00000000..d17a73ca
+--- /dev/null
++++ b/arch/arm/mach-meson/board-s7.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Copyright (c) 2026 Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
++ *
++ * Amlogic S7 (S905Y5, S805X3) SoC support, based on the S4 and S6 support.
++ */
++
++#include <fdtdec.h>
++#include <init.h>
++#include <asm/arch/boot.h>
++#include <asm/arch/mem.h>
++#include <asm/arch/s7.h>
++#include <asm/armv8/mmu.h>
++#include <asm/global_data.h>
++#include <asm/io.h>
++#include <linux/kernel.h>
++#include <linux/sizes.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++int board_init(void)
++{
++	/*
++	 * The secure firmware, or the vendor U-Boot when chainloaded, may
++	 * start us with the watchdog running, disable it.
++	 */
++	writel(readl(S7_WDT_CTRL) & ~S7_WDT_CTRL_EN, S7_WDT_CTRL);
++
++	return 0;
++}
++
++int meson_get_boot_device(void)
++{
++	return (readl(S7_SEC_STATUS_REG2) & S7_BOOT_DEVICE_MASK)
++		>> S7_BOOT_DEVICE_SHIFT;
++}
++
++/*
++ * Reserve the secure world memory for the OS: the BL31 and BL32 zones
++ * that the secure firmware reports in SEC_STATUS_REG15 (sizes), REG16
++ * (BL32 start) and REG17 (BL31 start), as on S4, and the whole secure
++ * monitor zone.
++ */
++void meson_init_reserved_memory(void *fdt)
++{
++	u64 bl31_size, bl31_start;
++	u64 bl32_size, bl32_start;
++	u64 unit = SZ_1K;
++	u32 reg;
++
++	reg = readl(S7_SEC_STATUS_REG15);
++	if (reg & S7_RSVMEM_SIZE_64K_UNITS)
++		unit = SZ_64K;
++
++	bl31_size = ((reg & S7_BL31_RSVMEM_SIZE_MASK)
++			>> S7_BL31_RSVMEM_SIZE_SHIFT) * unit;
++	bl32_size = (reg & S7_BL32_RSVMEM_SIZE_MASK) * unit;
++
++	bl31_start = readl(S7_SEC_STATUS_REG17);
++	bl32_start = readl(S7_SEC_STATUS_REG16);
++
++	if (bl31_start && bl31_size)
++		meson_board_add_reserved_memory(fdt, bl31_start, bl31_size);
++
++	if (bl32_start && bl32_size)
++		meson_board_add_reserved_memory(fdt, bl32_start, bl32_size);
++
++	meson_board_add_reserved_memory(fdt, S7_SECMON_RSVMEM_START,
++					S7_SECMON_RSVMEM_SIZE);
++}
++
++phys_size_t get_effective_memsize(void)
++{
++	/* Keep U-Boot below the peripherals */
++	return min(gd->ram_size, (phys_size_t)S7_DRAM_MAX);
++}
++
++/*
++ * As on S4, the whole DRAM is mapped, including the secure monitor zone:
++ * the memory the secure monitor shares with U-Boot for the SMC calls
++ * (e.g. 0x050ff000 for the chip ID) sits inside it. U-Boot itself never
++ * loads anything there.
++ */
++static struct mm_region s7_mem_map[] = {
++	{
++		/*
++		 * DRAM, sized for the largest configuration so that enough
++		 * page tables get reserved, trimmed to the real size in
++		 * dram_init_banksize().
++		 */
++		.virt = 0x00000000UL,
++		.phys = 0x00000000UL,
++		.size = S7_DRAM_MAX,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
++			 PTE_BLOCK_INNER_SHARE
++	}, {
++		/* Peripherals, GIC, ... */
++		.virt = S7_DEVICE_START,
++		.phys = S7_DEVICE_START,
++		.size = S7_BL31_SHMEM_START - S7_DEVICE_START,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
++			 PTE_BLOCK_NON_SHARE |
++			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
++	}, {
++		/*
++		 * This region contains the in/out memory shared with BL31,
++		 * hence it is marked as normal memory, as on S4
++		 */
++		.virt = S7_BL31_SHMEM_START,
++		.phys = S7_BL31_SHMEM_START,
++		.size = S7_BL31_SHMEM_SIZE,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
++			 PTE_BLOCK_INNER_SHARE
++	}, {
++		/* List terminator */
++		0,
++	}
++};
++
++#define S7_MEM_MAP_DRAM		0
++
++struct mm_region *mem_map = s7_mem_map;
++
++/* Only map the DRAM that is really there */
++int dram_init_banksize(void)
++{
++	struct mm_region *dram = &s7_mem_map[S7_MEM_MAP_DRAM];
++	phys_size_t size;
++	int ret;
++
++	ret = fdtdec_setup_memory_banksize();
++	if (ret)
++		return ret;
++
++	size = get_effective_memsize();
++	gd->dram[0].size = min_t(phys_size_t, gd->dram[0].size, size);
++
++	dram->size = size;
++
++	return 0;
++}
+diff --git a/include/configs/meson64.h b/include/configs/meson64.h
+index 0394841f..3f752fdc 100644
+--- a/include/configs/meson64.h
++++ b/include/configs/meson64.h
+@@ -163,6 +163,20 @@
+ #define KERNEL_COMP_ADDR_R	__stringify(0x1d000000)
+ #define KERNEL_COMP_SIZE	"0x4000000"
+ #define RAMDISK_ADDR_R		__stringify(0x21000000)
++#elif defined(CONFIG_MESON_S7)
++/*
++ * 0x05000000 - 0x07300000 belongs to the secure world, keep all load
++ * addresses above it.
++ */
++#define PXEFILE_ADDR_R		__stringify(0x09100000)
++#define FDTOVERLAY_ADDR_R	__stringify(0x09200000)
++#define SCRIPT_ADDR_R		__stringify(0x09300000)
++#define FDT_ADDR_R		__stringify(0x09400000)
++/* 128 MiB for the kernel image, then the decompression buffer and initrd */
++#define KERNEL_ADDR_R		__stringify(0x0a000000)
++#define KERNEL_COMP_ADDR_R	__stringify(0x12000000)
++#define KERNEL_COMP_SIZE	"0x4000000"
++#define RAMDISK_ADDR_R		__stringify(0x16000000)
+ #else
+ #define KERNEL_ADDR_R		__stringify(0x08080000)
+ #define FDT_ADDR_R		__stringify(0x08008000)
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
