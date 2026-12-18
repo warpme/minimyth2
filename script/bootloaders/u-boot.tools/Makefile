@@ -1,5 +1,7 @@
+
 GARNAME      = u-boot-tools
-GARVERSION   = 8e51bf746a11d7f67416859da73a83109af4e0a3
+# 2026.10 GA
+GARVERSION   = 5508406582f6f7120dce0c4b3059819a41788db2
 CATEGORIES   = bootloaders
 MASTER_SITES = https://github.com/u-boot/u-boot/archive/
 DISTFILES    = $(GARVERSION).zip
@@ -23,34 +25,20 @@ BUILD_ARGS = \
 	ARCH=$(GARCH_FAMILY) \
 
 configure-custom:
-	@$(MAKE) -C $(WORKSRC) defconfig
+	@$(MAKE) -C $(WORKSRC) tools-only_defconfig
 	@$(MAKECOOKIE)
 
 build-custom:
 	@$(call PYTHON3_SET_BUILD_SYSCONF)
-	@$(MAKE) $(PARALLELMFLAGS) -C $(WORKSRC) $(PARALLELMFLAGS) tools-all
+	@$(BUILD_ARGS) $(MAKE) $(PARALLELMFLAGS) -C $(WORKSRC) $(PARALLELMFLAGS) tools-all
 	@$(call PYTHON3_SET_MAIN_SYSCONF)
 	@$(MAKECOOKIE)
 
-git//%$(DISTNAME).tar.bz2:
-	@$(call FETCH_GIT, $*, $(word 2,$(subst -, ,$(GARVERSION))), $(DISTNAME))
-	@$(MAKECOOKIE)
-
 install-custom:
-	@cp -f $(WORKSRC)/tools/dumpimage   $(build_DESTDIR)$(build_bindir)/dumpimage
-	@cp -f $(WORKSRC)/tools/img2srec    $(build_DESTDIR)$(build_bindir)/img2srec
-	@cp -f $(WORKSRC)/tools/jtagconsole $(build_DESTDIR)$(build_bindir)/jtagconsole
-	@cp -f $(WORKSRC)/tools/mkenvimage  $(build_DESTDIR)$(build_bindir)/mkenvimage
-	@cp -f $(WORKSRC)/tools/mkimage     $(build_DESTDIR)$(build_bindir)/mkimage
-	@cp -f $(WORKSRC)/tools/ncb         $(build_DESTDIR)$(build_bindir)/ncb
-	@cp -f $(WORKSRC)/tools/netconsole  $(build_DESTDIR)$(build_bindir)/netconsole
+	@cp -f $(WORKSRC)/tools/{mk{,env}image,env/fw_printenv,img2srec,dumpimage,netconsole,jtagconsole,ncb,kwboot} \
+	  $(DESTDIR)$(bindir)/
+	@ln -srf $(DESTDIR)$(bindir)/fw_printenv $(DESTDIR)$(bindir)/fw_setenv
 	@$(MAKECOOKIE)
 
 clean-all:
-	@rm -f $(build_DESTDIR)$(build_bindir)/dumpimage
-	@rm -f $(build_DESTDIR)$(build_bindir)/img2srec
-	@rm -f $(build_DESTDIR)$(build_bindir)/jtagconsole
-	@rm -f $(build_DESTDIR)$(build_bindir)/mkenvimage
-	@rm -f $(build_DESTDIR)$(build_bindir)/mkimage
-	@rm -f $(build_DESTDIR)$(build_bindir)/ncb
-	@rm -f $(build_DESTDIR)$(build_bindir)/netconsole
+	@rm -f $(DESTDIR)$(bindir)/{mk{,env}image,fw_printenv,fw_setenv,img2srec,dumpimage,netconsole,jtagconsole,ncb,kwboot}
