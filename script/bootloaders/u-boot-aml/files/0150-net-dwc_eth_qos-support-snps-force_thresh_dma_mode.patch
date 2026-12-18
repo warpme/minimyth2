@@ -1,0 +1,136 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From d4a9e5023a823f87a843b4760da301ea431210a7 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 18 Dec 2026 11:51:16 +0100
+Subject: [PATCH] net: dwc_eth_qos: support snps,force_thresh_dma_mode
+
+The MTL queues are always run in store and forward mode. This needs
+FIFOs that hold a full frame: the Amlogic S7 MAC has 1 KiB TX and RX
+FIFOs (HW_FEATURE1 0x098418c3) and silently drops every received frame
+over 1 KiB, counted as RX FIFO overflow. DHCP and TFTP error packets
+get through, a TFTP transfer with the default 1468 byte blocks times
+out.
+
+Linux runs this MAC in threshold mode, which the device tree asks for
+with the standard stmmac "snps,force_thresh_dma_mode" property. Honour
+it: clear TSF/RSF and forward from 64 bytes (TTC/RTC), as the Linux
+driver does with its default threshold. Device trees without the
+property are not affected.
+---
+ drivers/net/dwc_eth_qos.c | 46 +++++++++++++++++++++++++++++++--------
+ drivers/net/dwc_eth_qos.h |  7 ++++++
+ 2 files changed, 44 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/net/dwc_eth_qos.c b/drivers/net/dwc_eth_qos.c
+index 68a77319..d89069ec 100644
+--- a/drivers/net/dwc_eth_qos.c
++++ b/drivers/net/dwc_eth_qos.c
+@@ -794,19 +794,45 @@ static int eqos_start(struct udevice *dev)
+ 
+ 	/* Configure MTL */
+ 
+-	/* Enable Store and Forward mode for TX */
+-	/* Program Tx operating mode */
+-	setbits_le32(&eqos->mtl_regs->txq0_operation_mode,
+-		     EQOS_MTL_TXQ0_OPERATION_MODE_TSF |
+-		     (EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_ENABLED <<
+-		      EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_SHIFT));
++	if (eqos->force_thresh_dma_mode) {
++		/*
++		 * Threshold mode (snps,force_thresh_dma_mode): needed when
++		 * the MTL FIFOs are smaller than a full frame, a 1 KiB RX
++		 * FIFO in store and forward mode silently drops every
++		 * frame over 1 KiB (counted as RX FIFO overflow).
++		 */
++		clrsetbits_le32(&eqos->mtl_regs->txq0_operation_mode,
++				EQOS_MTL_TXQ0_OPERATION_MODE_TSF |
++				(EQOS_MTL_TXQ0_OPERATION_MODE_TTC_MASK <<
++				 EQOS_MTL_TXQ0_OPERATION_MODE_TTC_SHIFT),
++				(EQOS_MTL_TXQ0_OPERATION_MODE_TTC_64 <<
++				 EQOS_MTL_TXQ0_OPERATION_MODE_TTC_SHIFT) |
++				(EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_ENABLED <<
++				 EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_SHIFT));
++	} else {
++		/* Enable Store and Forward mode for TX */
++		/* Program Tx operating mode */
++		setbits_le32(&eqos->mtl_regs->txq0_operation_mode,
++			     EQOS_MTL_TXQ0_OPERATION_MODE_TSF |
++			     (EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_ENABLED <<
++			      EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_SHIFT));
++	}
+ 
+ 	/* Transmit Queue weight */
+ 	writel(0x10, &eqos->mtl_regs->txq0_quantum_weight);
+ 
+-	/* Enable Store and Forward mode for RX, since no jumbo frame */
+-	setbits_le32(&eqos->mtl_regs->rxq0_operation_mode,
+-		     EQOS_MTL_RXQ0_OPERATION_MODE_RSF);
++	if (eqos->force_thresh_dma_mode)
++		/* RX threshold mode, forward from 64 bytes */
++		clrsetbits_le32(&eqos->mtl_regs->rxq0_operation_mode,
++				EQOS_MTL_RXQ0_OPERATION_MODE_RSF |
++				(EQOS_MTL_RXQ0_OPERATION_MODE_RTC_MASK <<
++				 EQOS_MTL_RXQ0_OPERATION_MODE_RTC_SHIFT),
++				EQOS_MTL_RXQ0_OPERATION_MODE_RTC_64 <<
++				EQOS_MTL_RXQ0_OPERATION_MODE_RTC_SHIFT);
++	else
++		/* Enable Store and Forward mode for RX, since no jumbo frame */
++		setbits_le32(&eqos->mtl_regs->rxq0_operation_mode,
++			     EQOS_MTL_RXQ0_OPERATION_MODE_RSF);
+ 
+ 	/* Transmit/Receive queue fifo size; use all RAM for 1 queue */
+ 	val = readl(&eqos->mac_regs->hw_feature1);
+@@ -1466,6 +1492,8 @@ static int eqos_probe(struct udevice *dev)
+ 	}
+ 
+ 	eqos->max_speed = dev_read_u32_default(dev, "max-speed", 0);
++	eqos->force_thresh_dma_mode =
++		dev_read_bool(dev, "snps,force_thresh_dma_mode");
+ 
+ 	ret = eqos_probe_resources_core(dev);
+ 	if (ret < 0) {
+diff --git a/drivers/net/dwc_eth_qos.h b/drivers/net/dwc_eth_qos.h
+index 9139c463..8ee161f4 100644
+--- a/drivers/net/dwc_eth_qos.h
++++ b/drivers/net/dwc_eth_qos.h
+@@ -130,6 +130,9 @@ struct eqos_mtl_regs {
+ #define EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_SHIFT	2
+ #define EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_MASK		3
+ #define EQOS_MTL_TXQ0_OPERATION_MODE_TXQEN_ENABLED	2
++#define EQOS_MTL_TXQ0_OPERATION_MODE_TTC_SHIFT		4
++#define EQOS_MTL_TXQ0_OPERATION_MODE_TTC_MASK		7
++#define EQOS_MTL_TXQ0_OPERATION_MODE_TTC_64		1
+ #define EQOS_MTL_TXQ0_OPERATION_MODE_TSF		BIT(1)
+ #define EQOS_MTL_TXQ0_OPERATION_MODE_FTQ		BIT(0)
+ 
+@@ -145,6 +148,9 @@ struct eqos_mtl_regs {
+ #define EQOS_MTL_RXQ0_OPERATION_MODE_RFA_MASK		0x3f
+ #define EQOS_MTL_RXQ0_OPERATION_MODE_EHFC		BIT(7)
+ #define EQOS_MTL_RXQ0_OPERATION_MODE_RSF		BIT(5)
++#define EQOS_MTL_RXQ0_OPERATION_MODE_RTC_SHIFT		0
++#define EQOS_MTL_RXQ0_OPERATION_MODE_RTC_MASK		3
++#define EQOS_MTL_RXQ0_OPERATION_MODE_RTC_64		0
+ 
+ #define EQOS_MTL_RXQ0_DEBUG_PRXQ_SHIFT			16
+ #define EQOS_MTL_RXQ0_DEBUG_PRXQ_MASK			0x7fff
+@@ -297,6 +303,7 @@ struct eqos_priv {
+ 	bool reg_access_ok;
+ 	bool clk_ck_enabled;
+ 	unsigned int tx_fifo_sz, rx_fifo_sz;
++	bool force_thresh_dma_mode;
+ 	u32 reset_delays[3];
+ };
+ 
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

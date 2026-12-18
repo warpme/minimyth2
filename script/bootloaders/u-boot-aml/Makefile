@@ -227,6 +227,7 @@ PATCHFILES  += 0146-net-dwc_eth_qos-meson-add-Amlogic-S7-support.patch
 PATCHFILES  += 0147-arm-dts-add-Amlogic-S7-and-Tanix-TX5-device-trees.patch
 PATCHFILES  += 0148-board-amlogic-add-Tanix-TX5-support.patch
 PATCHFILES  += 0149-arm-meson-turn-the-vendor-MMU-off-when-chainloaded.patch
+PATCHFILES  += 0150-net-dwc_eth_qos-support-snps-force_thresh_dma_mode.patch
 # fip additions
 PATCHFILES  += 0200-amlogic-boot-fip-add-enc-bins-support.patch
 PATCHFILES  += 0201-amlogic-boot-fip-add-x96-air-support.patch
