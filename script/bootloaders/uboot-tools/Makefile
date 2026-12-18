@@ -1,5 +1,5 @@
 
-GARNAME      = u-boot-tools
+GARNAME      = uboot.tools
 # 2026.10 GA
 GARVERSION   = 5508406582f6f7120dce0c4b3059819a41788db2
 CATEGORIES   = bootloaders
