@@ -233,6 +233,7 @@ PATCHFILES  += 0152-phy-meson-add-Amlogic-S7-USB2-PHY-driver.patch
 PATCHFILES  += 0153-usb-xhci-add-Amlogic-S7-CRG-host-controller-glue.patch
 PATCHFILES  += 0154-configs-tanix-tx5-enable-USB-host-support.patch
 PATCHFILES  += 0155-mmc-meson-gx-enable-resampling-for-SD-cards-on-S7.patch
+PATCHFILES  += 0156-usb-xhci-flush-the-input-control-context-before-Addr.patch
 # fip additions
 PATCHFILES  += 0200-amlogic-boot-fip-add-enc-bins-support.patch
 PATCHFILES  += 0201-amlogic-boot-fip-add-x96-air-support.patch

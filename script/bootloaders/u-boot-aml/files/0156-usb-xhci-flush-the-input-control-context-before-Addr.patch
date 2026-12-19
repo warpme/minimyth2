@@ -1,0 +1,48 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From eb4a5f5b27480bb9a98e0ac0dc5de3d41ab74887 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 19 Dec 2026 13:41:34 +0100
+Subject: [PATCH] usb: xhci: flush the input control context before Address
+ Device
+
+xhci_address_device() sets the add flags of the input control context
+after xhci_setup_addressable_virt_dev() has flushed the slot and EP0
+contexts, and queues the Address Device command without flushing them.
+On a system without coherent DMA the xHC can then read stale add flags
+(A0/A1 clear) and fail the command with a Parameter Error, as seen with
+the CRG xHC of the Amlogic S7:
+
+  ERROR: unexpected command completion code 0x11.
+  USB device not accepting new address (error=80000000)
+
+Flush the input control context before queuing the command, as
+xhci_configure_endpoints() does for the whole input context.
+---
+ drivers/usb/host/xhci.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index c3986dac..44949458 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -679,6 +679,7 @@ static int xhci_address_device(struct usb_device *udev, int root_portnr)
+ 	ctrl_ctx = xhci_get_input_control_ctx(virt_dev->in_ctx);
+ 	ctrl_ctx->add_flags = cpu_to_le32(SLOT_FLAG | EP0_FLAG);
+ 	ctrl_ctx->drop_flags = 0;
++	xhci_flush_cache((uintptr_t)ctrl_ctx, sizeof(*ctrl_ctx));
+ 
+ 	xhci_queue_command(ctrl, virt_dev->in_ctx->dma,
+ 			   slot_id, 0, TRB_ADDR_DEV);
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

@@ -5,7 +5,7 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 
 
-From 549f63cb2dc6cc9aee308d609d3b7978a6bfc2a5 Mon Sep 17 00:00:00 2001
+From 96959ad071910ddce6025cf4f4d4e4d2dc0a48af Mon Sep 17 00:00:00 2001
 From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 Date: Sat, 19 Dec 2026 10:39:38 +0100
 Subject: [PATCH] usb: xhci: add Amlogic S7 CRG host controller glue
@@ -17,16 +17,26 @@ compatible host side. As in the Linux xhci-plat support for
    not complete its reset until the role bit (0x20fc bit 0) is cleared;
  - the IN NAK retry count (0x2110) is set to 5, as the vendor driver
    does;
- - the vendor specific enable bit 0x20b0 bit 26 is set before the
-   controller is started.
+ - the vendor specific enable bit 0x20b0 bit 26 is set after the xHC
+   reset, as Linux does in its start hook.
 
 The glue enables the clock, deasserts the reset, sets up the USB2 PHY
 and registers the xHC. The controller is removed before the OS starts.
+
+Both controllers and both PHYs share the USB bus clock and power
+domain. The clock is not reference counted, so the glue leaves the
+clock and the power domain on when a controller is removed: turning
+them off stops the other controller, whose removal then aborts on its
+first register access ("usb reset" run twice).
+
+The controller reset is not asserted on removal either: after it has
+been asserted, the controller does not answer register accesses again
+once the next probe deasserts it. The OS resets the controller anyway.
 ---
  drivers/usb/host/Kconfig          |   7 ++
  drivers/usb/host/Makefile         |   1 +
- drivers/usb/host/xhci-meson-crg.c | 136 ++++++++++++++++++++++++++++++
- 3 files changed, 144 insertions(+)
+ drivers/usb/host/xhci-meson-crg.c | 152 ++++++++++++++++++++++++++++++
+ 3 files changed, 160 insertions(+)
  create mode 100644 drivers/usb/host/xhci-meson-crg.c
 
 diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
@@ -61,10 +71,10 @@ index 9cac53f0..81cc6d9d 100644
  obj-$(CONFIG_USB_XHCI_RCAR) += xhci-rcar.o
 diff --git a/drivers/usb/host/xhci-meson-crg.c b/drivers/usb/host/xhci-meson-crg.c
 new file mode 100644
-index 00000000..ab488740
+index 00000000..50fe3f04
 --- /dev/null
 +++ b/drivers/usb/host/xhci-meson-crg.c
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,152 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Amlogic CRG xHCI host controller glue, as found on the Amlogic S7
@@ -77,7 +87,11 @@ index 00000000..ab488740
 + *   complete its reset until the role bit is cleared;
 + * - the vendor driver sets the IN NAK retry count to 5;
 + * - a vendor specific bit in the extended register space has to be set
-+ *   before the controller is started.
++ *   once the controller has been reset, before it is used.
++ *
++ * Both controllers and both PHYs share the USB bus clock and power domain,
++ * so these are left on when a controller is removed. The controller reset
++ * is not asserted on removal either, so that it can be probed again.
 + */
 +
 +#include <clk.h>
@@ -114,8 +128,6 @@ index 00000000..ab488740
 +
 +	clrsetbits_le32(base + XHCI_AMLOGIC_CRG_NAK, XHCI_AMLOGIC_CRG_NAK_RTY,
 +			FIELD_PREP(XHCI_AMLOGIC_CRG_NAK_RTY, 5));
-+
-+	setbits_le32(base + XHCI_AMLOGIC_CRG_CFG, XHCI_AMLOGIC_CRG_CFG_EN);
 +}
 +
 +static int meson_crg_xhci_probe(struct udevice *dev)
@@ -139,7 +151,7 @@ index 00000000..ab488740
 +
 +	ret = reset_get_bulk(dev, &priv->resets);
 +	if (ret)
-+		goto err_clk;
++		return ret;
 +
 +	ret = reset_deassert_bulk(&priv->resets);
 +	if (ret)
@@ -159,14 +171,24 @@ index 00000000..ab488740
 +	if (ret)
 +		goto err_phy;
 +
++	/*
++	 * xhci_register() resets the controller, which may clear the vendor
++	 * bit: set it now, as Linux does in its start hook after the reset,
++	 * before any device is addressed.
++	 */
++	setbits_le32(priv->base + XHCI_AMLOGIC_CRG_CFG,
++		     XHCI_AMLOGIC_CRG_CFG_EN);
++	dev_dbg(dev, "role %08x cfg %08x nak %08x\n",
++		readl(priv->base + XHCI_AMLOGIC_CRG_ROLE),
++		readl(priv->base + XHCI_AMLOGIC_CRG_CFG),
++		readl(priv->base + XHCI_AMLOGIC_CRG_NAK));
++
 +	return 0;
 +
 +err_phy:
 +	generic_shutdown_phy(&priv->phy);
 +err_reset:
 +	reset_release_bulk(&priv->resets);
-+err_clk:
-+	clk_disable_bulk(&priv->clks);
 +	return ret;
 +}
 +
@@ -180,8 +202,11 @@ index 00000000..ab488740
 +		return ret;
 +
 +	generic_shutdown_phy(&priv->phy);
-+	reset_release_bulk(&priv->resets);
-+	clk_disable_bulk(&priv->clks);
++	/*
++	 * Do not assert the controller reset: once asserted, the controller
++	 * does not answer register accesses again after the deassert done
++	 * by the next probe ("usb reset" aborts). The OS resets it anyway.
++	 */
 +
 +	return 0;
 +}
@@ -199,7 +224,8 @@ index 00000000..ab488740
 +	.remove		= meson_crg_xhci_remove,
 +	.ops		= &xhci_usb_ops,
 +	.priv_auto	= sizeof(struct meson_crg_xhci),
-+	.flags		= DM_FLAG_ALLOC_PRIV_DMA | DM_FLAG_OS_PREPARE,
++	.flags		= DM_FLAG_ALLOC_PRIV_DMA | DM_FLAG_OS_PREPARE |
++			  DM_FLAG_LEAVE_PD_ON,
 +};
 -- 
 2.43.0

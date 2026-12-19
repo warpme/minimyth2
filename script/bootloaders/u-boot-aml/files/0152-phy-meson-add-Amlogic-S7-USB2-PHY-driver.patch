@@ -5,7 +5,7 @@ Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 
 
 
-From 76612c0615d75b998407973b2579399061a3afab Mon Sep 17 00:00:00 2001
+From 800738b837c3ca384d1b411631e72862cf21591a Mon Sep 17 00:00:00 2001
 From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 Date: Sat, 19 Dec 2026 10:39:38 +0100
 Subject: [PATCH] phy: meson: add Amlogic S7 USB2 PHY driver
@@ -19,11 +19,16 @@ taken from the efuse shadow register shared by both PHYs (default 7
 when it is not programmed), the squelch/disconnect tuning is set and
 the PLL is programmed with its two setting words until it locks. The
 optional phy-supply (VBUS) is switched on with the PHY.
+
+The USB bus clock and the power domain are shared with the other PHY
+and both controllers, so they are left on when the PHY is shut down.
+The PHY is not put back into reset either, as its controller is not:
+the next init resets the PHY state machine anyway.
 ---
  drivers/phy/Kconfig         |   7 +
  drivers/phy/Makefile        |   1 +
- drivers/phy/meson-s7-usb2.c | 250 ++++++++++++++++++++++++++++++++++++
- 3 files changed, 258 insertions(+)
+ drivers/phy/meson-s7-usb2.c | 251 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 259 insertions(+)
  create mode 100644 drivers/phy/meson-s7-usb2.c
 
 diff --git a/drivers/phy/Kconfig b/drivers/phy/Kconfig
@@ -58,10 +63,10 @@ index e46c3628..92a4e30e 100644
  obj-$(CONFIG_OMAP_USB2_PHY) += omap-usb2-phy.o
 diff --git a/drivers/phy/meson-s7-usb2.c b/drivers/phy/meson-s7-usb2.c
 new file mode 100644
-index 00000000..65ded8ab
+index 00000000..ca73773a
 --- /dev/null
 +++ b/drivers/phy/meson-s7-usb2.c
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,251 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Amlogic S7 USB2 PHY driver
@@ -209,20 +214,20 @@ index 00000000..65ded8ab
 +		dev_warn(dev, "timeout waiting for PHY ready\n");
 +
 +	ret = meson_s7_usb2_set_pll(dev, priv);
-+	if (ret) {
++	if (ret)
 +		reset_assert(&priv->phy_rst);
-+		clk_disable(&priv->clk);
-+	}
 +
 +	return ret;
 +}
 +
 +static int meson_s7_usb2_exit(struct phy *phy)
 +{
-+	struct meson_s7_usb2_phy *priv = dev_get_priv(phy->dev);
-+
-+	reset_assert(&priv->phy_rst);
-+	clk_disable(&priv->clk);
++	/*
++	 * Nothing to do. The PHY is left out of reset, as the controller is:
++	 * the next init resets its state machine anyway. The USB bus clock is
++	 * shared by both PHYs and both controllers and is not reference
++	 * counted, so it is left on too.
++	 */
 +
 +	return 0;
 +}
@@ -311,6 +316,7 @@ index 00000000..65ded8ab
 +	.probe		= meson_s7_usb2_probe,
 +	.ops		= &meson_s7_usb2_ops,
 +	.priv_auto	= sizeof(struct meson_s7_usb2_phy),
++	.flags		= DM_FLAG_LEAVE_PD_ON,
 +};
 -- 
 2.43.0
