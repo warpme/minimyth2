@@ -281,6 +281,7 @@ PATCHFILES += 1746-media-amvdec-s7-do-not-swap-the-AV1-RPM-block.patch
 PATCHFILES += 1747-net-stmmac-dwmac-meson8b-add-support-for-Amlogic-S7.patch
 PATCHFILES += 1748-media-meson-di-add-Amlogic-S7-support.patch
 PATCHFILES += 1750-media-amvdec-S7-offer-the-VC-1-Advanced-profile-only.patch
+PATCHFILES += 1751-mmc-meson-gx-enable-resampling-for-SD-high-speed-on-.patch
 # di for gxkl/gxm
 PATCHFILES += 1780-dt-bindings-clock-gxbb-clkc-add-VPU-CLKB-clock-IDs.patch
 PATCHFILES += 1781-clk-meson-gxbb-add-VPU-CLKB-clocks.patch
