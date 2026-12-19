@@ -166,7 +166,7 @@ Amlogic s905y4(s4) | Khadas VIM1S     | works  (ap6256@SDIO)                   |
 Amlogic s905x4(sc2)| X96 MaxPlusUltra | not works  (FN-Link K255B-SR@SDIO)     | not tested| n/a       | works     | works       |AiP1628 works| not works (firmware issue)     | support in-progress           |
 Amlogic s905x4(sc2)| RBox HK1         | wip (HK6334Q)                          | not tested| n/a       | works     | works       | FD6551 works| not works (firmware issue)     | support in-progress           |
 Amlogic a311d2(t7) | Khadas VIM4      | wip (AP6275@SDIO)                      | not tested| n/a       | works     | works       | n/a         | not works (firmware issue)     | support stalled               |
-Amlogic s905y5(s7) | Tanix TX5        | not works (cdtech 47W3155)             | not tested| n/a       | not works | works       | FD650 works | not works (firmware issue)     | support in-progress           |
+Amlogic s905y5(s7) | Tanix TX5        | not works (cdtech 47W3155)             | not tested| n/a       | works     | works       | FD650 works | not works (firmware issue)     | support in-progress           |
 Broadcom 2837      | Rpi3-b           | works  (brcm43430@SDIO)                | n/a       | n/a       | not tested| works       | n/a         | no plans                       | all basics works nicelly      |
 Broadcom 2711      | Rpi4-b           | works  (brcm4345@SDIO)                 | n/a       | works     | works     | works       | n/a         | no plans                       | all basics works nicelly      |
 Broadcom 2712      | Rpi5-b           | works  (brcm4345@SDIO)                 | n/a       | works     | works     | works       | n/a         | no plans                       | all basics works nicelly      |
