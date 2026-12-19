@@ -1,0 +1,30 @@
+
+# to regenerate run:
+# mkimage -C none -A arm -T script -d boot.scr.src boot.scr
+#
+# Script is based on excellent work of https://github.com/devmfc (million thx devmfc!)
+# Extened for overlays loading and mainline u-boot chainloading
+# by Piotr Oniszczuk <piotr.oniszczuk@gmail.com> of MiniMyth2 project
+
+if test "${devtype}" = ""; then
+	# LibreElec / Armbian TVBOX
+	if test "${usbdev}" != ""; then
+		devtype=usb
+		devnum=${usbdev}
+	# Fenix
+	elif test "${autoscript_source}" != ""; then
+		devtype=${autoscript_source}
+	fi;
+	test "${distro_bootpart}" = "" && distro_bootpart=${bootpart}
+	test "${distro_bootpart}" = "" && distro_bootpart=${partnum}
+fi
+
+test "${devtype}" = "" && devtype=mmc
+test "${devnum}" = "" && devnum=0
+test "${distro_bootpart}" = "" && distro_bootpart=1
+test "${cmd_read}" = "" && cmd_read="fatload ${devtype} ${devnum}:${distro_bootpart}"
+test "${loadaddr}" = "" && setenv loadaddr 0x1000000
+# vendor u-boot: autoscr, mainline u-boot (sets fdtcontroladdr): source
+if ${cmd_read} ${loadaddr} bootscript; then
+	if test "${fdtcontroladdr}" = ""; then autoscr ${loadaddr}; else source ${loadaddr}; fi
+fi

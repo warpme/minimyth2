@@ -1,0 +1,140 @@
+
+# to regenerate script:
+# mkimage -C none -A arm -T script -d bootscript.src bootscript
+#
+# Script is based on excellent work of https://github.com/devmfc (million thx devmfc!)
+# Extened for overlays loading and mainline u-boot chainloading
+# by Piotr Oniszczuk <piotr.oniszczuk@gmail.com> of MiniMyth2 project
+
+test "${devtype}" = "" && "${cmd_read}" = "" && echo "Missing boot devtype!" && exit
+test "${cmd_read}" = "" && setenv cmd_read "fatload ${devtype} ${devnum}:${distro_bootpart}"
+
+setenv cmd_var_expand		'setenv cmd_exp2 "setenv cmd_exp1 \"setenv ${arg_name} \\"\\$${arg_name}\\"\";run cmd_exp1;";run cmd_exp2'
+setenv cmd_array_append		'join_res=0; for var in "; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"; do setenv cmd1 "setenv val \$${arg_name}${var};setenv ${arg_name}${var}";run cmd1;if test "${val}" != "";then if test "${join_res}" != "0"; then join_res="${join_res} ${val}";else join_res="${val}"; fi; fi; done; test "${join_res}" != "0" && setenv ${arg_name} "${join_res}"'
+setenv cmd_process_config	'echo "Trying config ${arg_name}..."; setenv run_cmd; setenv load_config; if ${cmd_read} ${loadaddr} ${arg_name}; then env import -t ${loadaddr} ${filesize}; arg_name="cmd_pre_boot" && run cmd_array_append; arg_name="bootargs" && run cmd_array_append; arg_name="run_cmd" && run cmd_array_append; test "${run_cmd}" != "" && run run_cmd; arg_name="load_config" && run cmd_array_append cmd_var_expand; for f in "${load_config}"; do arg_name="board-config/${f}" && run cmd_process_config; done; fi'
+setenv cmd_load_dtb		'${cmd_read} ${dtb_addr} "${dtb_img}" && echo "Using devicetree [${dtb_img}]" || echo "FAILED loading devicetree [${dtb_img}]"'
+setenv cmd_do_boot		'booti ${os_addr} ${rd_addr} ${dtb_addr}'
+
+########	DEFAULTS	########
+setenv os_addr		0x02000000
+setenv dtb_addr		0x09000000
+setenv dtbo_addr	0x09100000
+setenv rd_addr		0x13000000
+setenv fdt_high		0xffffffff
+setenv os_img		'Image'
+setenv rd_img		'initramfs.img'
+setenv dtb_img		'null'
+setenv variant		'mainline'
+setenv bootargs_org ${bootargs}
+setenv bootargs
+setenv root		'/dev/sda2'
+# chainloading of mainline u-boot (can be overridden in boot.config)
+setenv chainload	'yes'
+# bootm = load ${uboot_uimg} (mkimage -T standalone wrapper) and start it with 'bootm'
+# go    = load raw ${uboot_img} to ${uboot_addr} and start it with 'go'
+# auto  = try bootm first, then go
+setenv chainload_method	'bootm'
+setenv uboot_uimg	'u-boot.uimg'
+setenv uboot_tmp_addr	0x10000000
+setenv uboot_img	'u-boot.ext'
+setenv uboot_addr	0x1000000
+
+########	  MAIN  	########
+test "${devtype}" = 'mmc' && setenv root /dev/mmcblk${devnum}p2
+
+# read boot.config (main config file)
+if ${cmd_read} ${loadaddr} boot.config; then env import -t ${loadaddr} ${filesize}; else echo "No boot.config present"; fi
+
+# process configs
+for f in "board-${board}"; do arg_name="board-config/${f}.config"; run cmd_process_config; done
+arg_name="boot.config"; run cmd_process_config;
+
+########	CHAINLOAD MAINLINE U-BOOT	########
+# If a mainline u-boot image is present on the device this script was loaded
+# from, load it and start it. Mainline u-boot then boots the system on its own
+# (distro boot / extlinux). Nothing below this block runs in that case.
+#
+# Some vendor u-boots have the 'go' command disabled. For them the mainline
+# u-boot is wrapped as a u-boot "standalone application" and started with
+# 'bootm' (see chainload_method). Create the wrapper with:
+#   mkimage -A arm64 -O u-boot -T standalone -C none -a 0x1000000 -e 0x1000000 -n mainline-u-boot -d u-boot.bin u-boot.uimg
+# -a/-e must equal the address mainline u-boot is linked to (CONFIG_TEXT_BASE).
+# bootm copies it there from ${uboot_tmp_addr}.
+#
+# - disable in boot.config with: chainload=no. chainload=force skips the check
+#   for the vendor u-boot below
+# - chainload_method, uboot_uimg, uboot_img, uboot_addr, uboot_tmp_addr can be
+#   changed in boot.config
+# - the vendor u-boot also sets fdtcontroladdr, so that can not tell the two
+#   apart. We chainload only if this is positively the vendor u-boot: it has
+#   bootloader_version (set by its get_bootloaderversion), mainline u-boot does
+#   not. A mainline u-boot can also say so with mainline_uboot=1 in its
+#   environment. This keeps us from chainloading again (boot loop) if mainline
+#   u-boot ever runs this script itself. If the vendor u-boot is not recognized
+#   the chainload is just skipped and Linux is booted directly
+# - uboot_tmp_addr must not overlap ${loadaddr} (this script, 0x3080000 on the
+#   vendor u-boot) nor the secure monitor memory (0x5000000)
+# - if the image is missing, unreadable or the jump returns, we just continue
+#   and boot Linux directly. To recover from a broken u-boot image remove or
+#   rename it, or set chainload=no
+if test "${chainload}" != "no"; then
+	setenv chainload_ok 0
+	test "${bootloader_version}" != "" && setenv chainload_ok 1
+	test "${mainline_uboot}" = "1" && setenv chainload_ok 0
+	test "${chainload}" = "force" && setenv chainload_ok 1
+	if test "${chainload_ok}" = "1"; then
+		echo "Attempting to chainload mainline u-boot"
+		setenv autostart
+		if test "${chainload_method}" != "go"; then
+			echo "Checking for mainline u-boot [${uboot_uimg}] on ${devtype} ${devnum}:${distro_bootpart}"
+			if ${cmd_read} ${uboot_tmp_addr} "${uboot_uimg}"; then
+				echo "Chainloading mainline u-boot using bootm"
+				bootm ${uboot_tmp_addr}
+				echo "bootm returned"
+			fi
+		fi
+		if test "${chainload_method}" != "bootm"; then
+			echo "Checking for mainline u-boot [${uboot_img}] on ${devtype} ${devnum}:${distro_bootpart}"
+			if ${cmd_read} ${uboot_addr} "${uboot_img}"; then
+				echo "Chainloading mainline u-boot using go"
+				go ${uboot_addr}
+				echo "go returned"
+			else
+				# fallback (as before): look on first SD card and first USB disk
+				if fatload mmc 0 ${uboot_addr} "${uboot_img}"; then go ${uboot_addr}; fi;
+				if fatload usb 0 ${uboot_addr} "${uboot_img}"; then go ${uboot_addr}; fi;
+			fi
+		fi
+		echo "No valid chainload_method ('go' or 'bootm') configured. continuing with vendor bootloader"
+	fi
+	setenv chainload_ok
+fi
+
+# Loading device tree
+setenv dtb_mem_addr ${dtb_addr}
+arg_name="dtb_img" && run cmd_var_expand
+run cmd_load_dtb
+fdt addr ${dtb_addr}
+fdt resize 131072
+
+arg_name="dtb_overlay" && run cmd_array_append cmd_var_expand
+for o in "${dtb_overlay}"; do ${cmd_read} ${dtbo_addr} "${o}" && echo "Apply dtbo: ${o}" && fdt apply ${dtbo_addr} || failed=1; test ${failed} = 1 && echo "Failed to apply: ${o}" && run cmd_load_dtb && failed=0; done
+
+# read initramfs if set
+arg_name="rd_img" && run cmd_var_expand
+tmp_addr=${rd_addr}
+setenv rd_addr "-"
+test "${rd_img}" != "" && ${cmd_read} ${tmp_addr} "${rd_img}" && setenv rd_addr "${tmp_addr}"
+
+# read Linux kernel
+arg_name="os_img" && run cmd_var_expand
+${cmd_read} ${os_addr} "${os_img}"
+
+# execute preboot command if any
+arg_name="cmd_pre_boot" && run cmd_var_expand
+test "${cmd_pre_boot}" != "" && run cmd_pre_boot
+
+arg_name="bootargs" && run cmd_var_expand
+
+echo "Starting linux with cmdline: ${bootargs}"
+run cmd_do_boot;
