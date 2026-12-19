@@ -1,0 +1,321 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 76612c0615d75b998407973b2579399061a3afab Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 19 Dec 2026 10:39:38 +0100
+Subject: [PATCH] phy: meson: add Amlogic S7 USB2 PHY driver
+
+Add a driver for the USB2 PHYs of the two CRG USB controllers of the
+Amlogic S7 SoC family ("amlogic,s7-usb2-phy"), host mode only.
+
+It is a port of the S7 part of the Linux phy-meson-s6-usb driver, based
+on the vendor BSP: the PHY state machine is reset, the trim value is
+taken from the efuse shadow register shared by both PHYs (default 7
+when it is not programmed), the squelch/disconnect tuning is set and
+the PLL is programmed with its two setting words until it locks. The
+optional phy-supply (VBUS) is switched on with the PHY.
+---
+ drivers/phy/Kconfig         |   7 +
+ drivers/phy/Makefile        |   1 +
+ drivers/phy/meson-s7-usb2.c | 250 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 258 insertions(+)
+ create mode 100644 drivers/phy/meson-s7-usb2.c
+
+diff --git a/drivers/phy/Kconfig b/drivers/phy/Kconfig
+index bb2f5ad2..5ade2402 100644
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -207,6 +207,13 @@ config MESON_G12A_USB_PHY
+ 	  This is the generic phy driver for the Amlogic Meson G12A
+ 	  USB2 and USB3 PHYS.
+ 
++config MESON_S7_USB2_PHY
++	bool "Amlogic S7 USB2 PHY"
++	depends on PHY && ARCH_MESON && MESON_S7
++	help
++	  This is the driver for the USB2 PHYs of the two CRG USB
++	  controllers of the Amlogic S7 SoC family (host mode).
++
+ config MESON_AXG_MIPI_DPHY
+ 	bool "Amlogic Meson AXG MIPI D-PHY"
+ 	depends on PHY && ARCH_MESON && MESON_AXG
+diff --git a/drivers/phy/Makefile b/drivers/phy/Makefile
+index e46c3628..92a4e30e 100644
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -28,6 +28,7 @@ obj-$(CONFIG_PHY_STM32_USBPHYC) += phy-stm32-usbphyc.o
+ obj-$(CONFIG_MESON_GXBB_USB_PHY) += meson-gxbb-usb2.o
+ obj-$(CONFIG_MESON_GXL_USB_PHY) += meson-gxl-usb2.o
+ obj-$(CONFIG_MESON_G12A_USB_PHY) += meson-g12a-usb2.o meson-g12a-usb3-pcie.o
++obj-$(CONFIG_MESON_S7_USB2_PHY) += meson-s7-usb2.o
+ obj-$(CONFIG_MESON_AXG_MIPI_DPHY) += meson-axg-mipi-dphy.o
+ obj-$(CONFIG_MESON_AXG_MIPI_PCIE_ANALOG_PHY) += meson-axg-mipi-pcie-analog.o
+ obj-$(CONFIG_OMAP_USB2_PHY) += omap-usb2-phy.o
+diff --git a/drivers/phy/meson-s7-usb2.c b/drivers/phy/meson-s7-usb2.c
+new file mode 100644
+index 00000000..65ded8ab
+--- /dev/null
++++ b/drivers/phy/meson-s7-usb2.c
+@@ -0,0 +1,250 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Amlogic S7 USB2 PHY driver
++ *
++ * Copyright (c) 2026 Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
++ *
++ * Port of the S7 part of the Linux phy-meson-s6-usb driver, itself based
++ * on the Amlogic BSP. The S7 has two CRG USB controllers, each of them
++ * with its own USB2 PHY and no USB3 PHY. Host mode only.
++ */
++
++#include <clk.h>
++#include <dm.h>
++#include <generic-phy.h>
++#include <reset.h>
++#include <asm/io.h>
++#include <dm/device_compat.h>
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <power/regulator.h>
++
++/* USB2 PHY "ctrl" registers */
++#define U2P_R0				0x0
++#define  U2P_R0_HOST_DEVICE		BIT(0)
++#define  U2P_R0_POR			BIT(3)
++#define U2P_R1				0x4
++#define  U2P_R1_PHY_RDY			BIT(0)
++
++/* USB2 PHY "cfg" registers */
++#define U2_CFG_DISC_SQUELCH		0x0c
++#define  S7_U2_CFG_DISC_SQUELCH_VAL	0x07
++#define U2_CFG_TRIM			0x10
++#define  U2_CFG_TRIM_MASK		GENMASK(11, 0)
++#define S7_U2_CFG_PLL0			0x40
++#define  S7_U2_PLL0_LOCKED		BIT(31)
++#define  S7_U2_PLL0_LK_RST		BIT(28)
++#define  S7_U2_PLL0_EN			BIT(11)
++#define  S7_U2_PLL0_MPLL_EN_CTRL	BIT(1)
++#define  S7_U2_PLL0_RST			BIT(0)
++#define  S7_U2_PLL0_DEFAULT		0x244a0030
++#define S7_U2_CFG_PLL1			0x44
++#define  S7_U2_PLL1_DEFAULT		0x03200022
++
++/* USB2 PHY efuse trim shadow register, shared by both PHYs */
++#define U2_TRIM_EN			BIT(12)
++#define U2_TRIM_VAL			GENMASK(11, 8)
++#define U2_TRIM_MAX			12
++#define U2_TRIM_DEFAULT			7
++
++struct meson_s7_usb2_phy {
++	void __iomem *ctrl;
++	void __iomem *cfg;
++	void __iomem *trim;
++	struct clk clk;
++	struct reset_ctl phy_rst;
++	struct reset_ctl comb_rst;
++	struct udevice *vbus;
++	bool vbus_on;
++};
++
++static void meson_s7_modify(void __iomem *reg, u32 clear, u32 set)
++{
++	clrsetbits_le32(reg, clear, set);
++}
++
++static int meson_s7_usb2_set_pll(struct udevice *dev,
++				 struct meson_s7_usb2_phy *priv)
++{
++	void __iomem *pll0 = priv->cfg + S7_U2_CFG_PLL0;
++	u32 base = S7_U2_PLL0_DEFAULT | S7_U2_PLL0_MPLL_EN_CTRL;
++	int retry;
++
++	for (retry = 0; retry < 5; retry++) {
++		writel(base | S7_U2_PLL0_LK_RST | S7_U2_PLL0_RST, pll0);
++		udelay(100);
++		writel(S7_U2_PLL1_DEFAULT, priv->cfg + S7_U2_CFG_PLL1);
++		udelay(100);
++		writel(base | S7_U2_PLL0_LK_RST | S7_U2_PLL0_RST |
++		       S7_U2_PLL0_EN, pll0);
++		udelay(100);
++		writel(base | S7_U2_PLL0_LK_RST | S7_U2_PLL0_EN, pll0);
++		udelay(100);
++		writel(base | S7_U2_PLL0_EN, pll0);
++		udelay(100);
++
++		if (readl(pll0) & S7_U2_PLL0_LOCKED)
++			return 0;
++	}
++
++	dev_err(dev, "USB2 PLL did not lock (0x%08x)\n", readl(pll0));
++	return -ETIMEDOUT;
++}
++
++static void meson_s7_usb2_calibrate(struct meson_s7_usb2_phy *priv)
++{
++	u32 cali = U2_TRIM_DEFAULT, val;
++
++	if (priv->trim) {
++		val = readl(priv->trim);
++		if (val & U2_TRIM_EN)
++			cali = min_t(u32, FIELD_GET(U2_TRIM_VAL, val),
++				     U2_TRIM_MAX);
++	}
++
++	/* The trim code is thermometer coded */
++	meson_s7_modify(priv->cfg + U2_CFG_TRIM, U2_CFG_TRIM_MASK,
++			(1U << cali) - 1);
++
++	/* squelch trim 0b111, disconnect trim 0b000 */
++	writel(S7_U2_CFG_DISC_SQUELCH_VAL, priv->cfg + U2_CFG_DISC_SQUELCH);
++	udelay(300);
++}
++
++static int meson_s7_usb2_init(struct phy *phy)
++{
++	struct udevice *dev = phy->dev;
++	struct meson_s7_usb2_phy *priv = dev_get_priv(dev);
++	u32 val;
++	int ret;
++
++	ret = clk_enable(&priv->clk);
++	if (ret)
++		return ret;
++
++	reset_deassert(&priv->phy_rst);
++	reset_deassert(&priv->comb_rst);
++	udelay(100);
++
++	/* Host mode */
++	meson_s7_modify(priv->ctrl + U2P_R0, U2P_R0_POR, U2P_R0_HOST_DEVICE);
++
++	/* Reset the PHY configuration state machine */
++	reset_assert(&priv->phy_rst);
++	udelay(100);
++	reset_deassert(&priv->phy_rst);
++	udelay(100);
++
++	meson_s7_usb2_calibrate(priv);
++
++	ret = readl_poll_timeout(priv->ctrl + U2P_R1, val,
++				 val & U2P_R1_PHY_RDY, 2500);
++	if (ret)
++		dev_warn(dev, "timeout waiting for PHY ready\n");
++
++	ret = meson_s7_usb2_set_pll(dev, priv);
++	if (ret) {
++		reset_assert(&priv->phy_rst);
++		clk_disable(&priv->clk);
++	}
++
++	return ret;
++}
++
++static int meson_s7_usb2_exit(struct phy *phy)
++{
++	struct meson_s7_usb2_phy *priv = dev_get_priv(phy->dev);
++
++	reset_assert(&priv->phy_rst);
++	clk_disable(&priv->clk);
++
++	return 0;
++}
++
++static int meson_s7_usb2_power_on(struct phy *phy)
++{
++	struct meson_s7_usb2_phy *priv = dev_get_priv(phy->dev);
++	int ret;
++
++	if (!priv->vbus || priv->vbus_on)
++		return 0;
++
++	ret = regulator_set_enable_if_allowed(priv->vbus, true);
++	if (ret && ret != -ENOSYS)
++		return ret;
++	priv->vbus_on = true;
++
++	return 0;
++}
++
++static int meson_s7_usb2_power_off(struct phy *phy)
++{
++	struct meson_s7_usb2_phy *priv = dev_get_priv(phy->dev);
++
++	if (priv->vbus_on) {
++		regulator_set_enable_if_allowed(priv->vbus, false);
++		priv->vbus_on = false;
++	}
++
++	return 0;
++}
++
++static const struct phy_ops meson_s7_usb2_ops = {
++	.init		= meson_s7_usb2_init,
++	.exit		= meson_s7_usb2_exit,
++	.power_on	= meson_s7_usb2_power_on,
++	.power_off	= meson_s7_usb2_power_off,
++};
++
++static int meson_s7_usb2_probe(struct udevice *dev)
++{
++	struct meson_s7_usb2_phy *priv = dev_get_priv(dev);
++	int ret;
++
++	priv->ctrl = dev_read_addr_name_ptr(dev, "ctrl");
++	priv->cfg = dev_read_addr_name_ptr(dev, "cfg");
++	if (!priv->ctrl || !priv->cfg)
++		return -EINVAL;
++
++	/* Optional efuse shadow register with the trim value */
++	priv->trim = dev_read_addr_name_ptr(dev, "trim");
++
++	ret = clk_get_by_index(dev, 0, &priv->clk);
++	if (ret)
++		return ret;
++
++	ret = reset_get_by_name(dev, "phy", &priv->phy_rst);
++	if (ret)
++		return ret;
++
++	ret = reset_get_by_name(dev, "comb", &priv->comb_rst);
++	if (ret)
++		return ret;
++
++	ret = device_get_supply_regulator(dev, "phy-supply", &priv->vbus);
++	if (ret && ret != -ENOENT)
++		return ret;
++	if (ret)
++		priv->vbus = NULL;
++
++	/* Keep the PHY in reset until it is initialized */
++	reset_assert(&priv->phy_rst);
++
++	return 0;
++}
++
++static const struct udevice_id meson_s7_usb2_ids[] = {
++	{ .compatible = "amlogic,s7-usb2-phy" },
++	{ }
++};
++
++U_BOOT_DRIVER(meson_s7_usb2_phy) = {
++	.name		= "meson_s7_usb2_phy",
++	.id		= UCLASS_PHY,
++	.of_match	= meson_s7_usb2_ids,
++	.probe		= meson_s7_usb2_probe,
++	.ops		= &meson_s7_usb2_ops,
++	.priv_auto	= sizeof(struct meson_s7_usb2_phy),
++};
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

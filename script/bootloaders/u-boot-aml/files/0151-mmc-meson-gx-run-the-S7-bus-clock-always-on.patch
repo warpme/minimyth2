@@ -1,0 +1,105 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 7f2bed4a48eb1b8bcf7459310b0a2965549053db Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 19 Dec 2026 10:39:38 +0100
+Subject: [PATCH] mmc: meson-gx: run the S7 bus clock always on
+
+U-Boot lets the controller gate the bus clock between commands (CFG
+auto clock) and does not set the always on bit of the clock register.
+Linux does the opposite on the S7 (CLOCK 0x10000254, CFG 0x08004891 at
+50 MHz): bit 28 of SD_EMMC_CLOCK, the always on bit of these v3
+controllers, set and no auto clock. With the gated clock reads from
+some SD cards fail in U-Boot:
+
+  Bus Width: 1-bit
+  Error reading cluster
+
+the 4-bit bus width can not be selected and file reads fail, while the
+same cards work in Linux, and in the vendor U-Boot, which sets the
+always on bit as well.
+
+On S7, set the always on bit and do not enable the auto clock, as
+Linux does. Other SoCs are not affected.
+---
+ drivers/mmc/meson_gx_mmc.c | 18 ++++++++++++++++--
+ drivers/mmc/meson_gx_mmc.h |  2 ++
+ 2 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/mmc/meson_gx_mmc.c b/drivers/mmc/meson_gx_mmc.c
+index d2ecb90a..26a707a4 100644
+--- a/drivers/mmc/meson_gx_mmc.c
++++ b/drivers/mmc/meson_gx_mmc.c
+@@ -82,6 +82,8 @@ static void meson_mmc_config_clock(struct mmc *mmc)
+ 	/* TX clock phase, 0 degrees unless set by amlogic,tx-phase */
+ #if CONFIG_IS_ENABLED(DM_MMC)
+ 	meson_mmc_clk |= ((struct meson_mmc_plat *)mmc->priv)->tx_phase;
++	if (((struct meson_mmc_plat *)mmc->priv)->clk_always_on)
++		meson_mmc_clk |= CLK_V3_ALWAYS_ON;
+ #else
+ 	meson_mmc_clk |= CLK_TX_PHASE_000;
+ #endif
+@@ -376,6 +378,15 @@ static int meson_mmc_probe(struct udevice *dev)
+ 	}
+ 	pdata->tx_phase = (val / 90) * CLK_TX_PHASE_090;
+ 
++	/*
++	 * Run the S7 bus clock as Linux does: always on (CLOCK bit 28 on
++	 * these v3 controllers) instead of gated by the controller between
++	 * commands (CFG auto clock). With the gated clock reads from some
++	 * SD cards fail with CRC errors and the 4-bit bus width can not be
++	 * selected, the same cards work in Linux.
++	 */
++	pdata->clk_always_on = device_is_compatible(dev, "amlogic,s7-mmc");
++
+ 	if (IS_ENABLED(CONFIG_SPL_BUILD)) {
+ 		cfg->host_caps &= ~(MMC_MODE_HS_52MHz | MMC_MODE_HS);
+ 		cfg->f_max = 6000000; /* 6 MHz */
+@@ -407,10 +418,13 @@ static int meson_mmc_probe(struct udevice *dev)
+ 	/* disable interrupts */
+ 	meson_write(mmc, 0, MESON_SD_EMMC_IRQ_EN);
+ 
+-	/* enable auto clock mode */
++	/* enable auto clock mode, unless the clock runs all the time */
+ 	val = meson_read(mmc, MESON_SD_EMMC_CFG);
+ 	val &= ~CFG_SDCLK_ALWAYS_ON;
+-	val |= CFG_AUTO_CLK;
++	if (pdata->clk_always_on)
++		val &= ~CFG_AUTO_CLK;
++	else
++		val |= CFG_AUTO_CLK;
+ 	meson_write(mmc, val, MESON_SD_EMMC_CFG);
+ 
+ 	return 0;
+diff --git a/drivers/mmc/meson_gx_mmc.h b/drivers/mmc/meson_gx_mmc.h
+index 66f0419f..f6992859 100644
+--- a/drivers/mmc/meson_gx_mmc.h
++++ b/drivers/mmc/meson_gx_mmc.h
+@@ -34,6 +34,7 @@ enum meson_gx_mmc_compatible {
+ #define   CLK_TX_PHASE_180		(2 << 10)
+ #define   CLK_TX_PHASE_270		(3 << 10)
+ #define   CLK_ALWAYS_ON			BIT(24)
++#define   CLK_V3_ALWAYS_ON		BIT(28)
+ 
+ #define MESON_SD_EMMC_DELAY1		0x04
+ #define MESON_SD_EMMC_DELAY2		0x08
+@@ -94,6 +95,7 @@ struct meson_mmc_plat {
+ 	void *regbase;
+ 	void *w_buf;
+ 	u32 tx_phase;
++	bool clk_always_on;
+ };
+ 
+ #endif
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

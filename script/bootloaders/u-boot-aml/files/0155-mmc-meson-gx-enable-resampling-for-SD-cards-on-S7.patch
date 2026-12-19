@@ -1,0 +1,102 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 71df5e2895c292e7544d62155f6be0e73e625537 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 19 Dec 2026 11:50:54 +0100
+Subject: [PATCH] mmc: meson-gx: enable resampling for SD cards on S7
+
+Some SD cards give data CRC errors on the S7 at 50 MHz (SD high speed)
+when the data lines are sampled with the bus clock. With the 4-bit bus
+the SD status read (ACMD13) fails with a CRC error on DAT3, U-Boot
+falls back to a 1-bit bus and then multi block reads fail with a CRC
+error on DAT0:
+
+  status 0xa1ff2008 (cmd 13), status 0xa1fe2001 (cmd 18)
+
+The same cards work at 25 MHz, and at 50 MHz with the vendor U-Boot,
+which runs the SD controller with resampling enabled (ADJUST
+0x00002000: the data is sampled with the 1 GHz source clock, delay 0).
+With that setting the card selects the 4-bit bus and reads at 22 MiB/s.
+
+The eMMC (TX phase 180) has to keep the bus clock sampling: with
+resampling it does not pass the 8-bit 52 MHz bus test and ends up in
+4-bit 26 MHz mode.
+
+On S7, enable resampling with delay 0 for SD cards when the bus clock
+is above the legacy rates, and turn it off otherwise. Other SoCs are not
+affected.
+---
+ drivers/mmc/meson_gx_mmc.c | 19 +++++++++++++++++++
+ drivers/mmc/meson_gx_mmc.h |  3 +++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/drivers/mmc/meson_gx_mmc.c b/drivers/mmc/meson_gx_mmc.c
+index 26a707a4..14ddce61 100644
+--- a/drivers/mmc/meson_gx_mmc.c
++++ b/drivers/mmc/meson_gx_mmc.c
+@@ -93,6 +93,24 @@ static void meson_mmc_config_clock(struct mmc *mmc)
+ 	meson_mmc_clk |= clk_div;
+ 
+ 	meson_write(mmc, meson_mmc_clk, MESON_SD_EMMC_CLOCK);
++
++#if CONFIG_IS_ENABLED(DM_MMC)
++	/*
++	 * Sample the data of SD cards with the source clock (resampling,
++	 * delay 0) above the legacy rates, as the vendor U-Boot does on S7:
++	 * some SD cards give CRC errors at 50 MHz with the bus clock
++	 * sampling. The eMMC (TX phase 180) needs the bus clock sampling:
++	 * with resampling it does not pass the 8-bit 52 MHz bus test.
++	 */
++	if (((struct meson_mmc_plat *)mmc->priv)->hs_resampling) {
++		u32 adj = meson_read(mmc, MESON_SD_EMMC_ADJUST);
++
++		adj &= ~(ADJUST_ADJ_EN | ADJUST_ADJ_DELAY_MASK);
++		if (IS_SD(mmc) && mmc->clock > 26000000)
++			adj |= ADJUST_ADJ_EN;
++		meson_write(mmc, adj, MESON_SD_EMMC_ADJUST);
++	}
++#endif
+ }
+ 
+ #if CONFIG_IS_ENABLED(DM_MMC)
+@@ -386,6 +404,7 @@ static int meson_mmc_probe(struct udevice *dev)
+ 	 * selected, the same cards work in Linux.
+ 	 */
+ 	pdata->clk_always_on = device_is_compatible(dev, "amlogic,s7-mmc");
++	pdata->hs_resampling = pdata->clk_always_on;
+ 
+ 	if (IS_ENABLED(CONFIG_SPL_BUILD)) {
+ 		cfg->host_caps &= ~(MMC_MODE_HS_52MHz | MMC_MODE_HS);
+diff --git a/drivers/mmc/meson_gx_mmc.h b/drivers/mmc/meson_gx_mmc.h
+index f6992859..89471572 100644
+--- a/drivers/mmc/meson_gx_mmc.h
++++ b/drivers/mmc/meson_gx_mmc.h
+@@ -39,6 +39,8 @@ enum meson_gx_mmc_compatible {
+ #define MESON_SD_EMMC_DELAY1		0x04
+ #define MESON_SD_EMMC_DELAY2		0x08
+ #define MESON_SD_EMMC_ADJUST		0x0c
++#define   ADJUST_ADJ_EN			BIT(13)
++#define   ADJUST_ADJ_DELAY_MASK		GENMASK(21, 16)
+ 
+ #define MESON_SD_EMMC_CFG		0x44
+ #define   CFG_BUS_WIDTH_MASK		GENMASK(1, 0)
+@@ -96,6 +98,7 @@ struct meson_mmc_plat {
+ 	void *w_buf;
+ 	u32 tx_phase;
+ 	bool clk_always_on;
++	bool hs_resampling;
+ };
+ 
+ #endif
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

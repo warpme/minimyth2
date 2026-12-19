@@ -1,0 +1,210 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 549f63cb2dc6cc9aee308d609d3b7978a6bfc2a5 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 19 Dec 2026 10:39:38 +0100
+Subject: [PATCH] usb: xhci: add Amlogic S7 CRG host controller glue
+
+The Amlogic S7 has two CRG dual role USB controllers with an xHCI
+compatible host side. As in the Linux xhci-plat support for
+"amlogic,s7-xhci":
+ - the controllers come out of reset in device role and the xHC does
+   not complete its reset until the role bit (0x20fc bit 0) is cleared;
+ - the IN NAK retry count (0x2110) is set to 5, as the vendor driver
+   does;
+ - the vendor specific enable bit 0x20b0 bit 26 is set before the
+   controller is started.
+
+The glue enables the clock, deasserts the reset, sets up the USB2 PHY
+and registers the xHC. The controller is removed before the OS starts.
+---
+ drivers/usb/host/Kconfig          |   7 ++
+ drivers/usb/host/Makefile         |   1 +
+ drivers/usb/host/xhci-meson-crg.c | 136 ++++++++++++++++++++++++++++++
+ 3 files changed, 144 insertions(+)
+ create mode 100644 drivers/usb/host/xhci-meson-crg.c
+
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+index 6bbed9cb..b78dac45 100644
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -58,6 +58,13 @@ config USB_XHCI_MTK
+ 	help
+ 	  Enables support for the on-chip xHCI controller on MediaTek SoCs.
+ 
++config USB_XHCI_MESON_CRG
++	bool "Amlogic CRG xHCI host controller support"
++	depends on ARCH_MESON && OF_CONTROL
++	help
++	  Enables support for the host side of the CRG USB controllers of
++	  the Amlogic S7 SoC family.
++
+ config USB_XHCI_MVEBU
+ 	bool "MVEBU USB 3.0 support"
+ 	default y
+diff --git a/drivers/usb/host/Makefile b/drivers/usb/host/Makefile
+index 9cac53f0..81cc6d9d 100644
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -51,6 +51,7 @@ obj-$(CONFIG_USB_XHCI_FSL) += xhci-fsl.o
+ obj-$(CONFIG_USB_XHCI_MTK) += xhci-mtk.o
+ obj-$(CONFIG_USB_XHCI_MVEBU) += xhci-mvebu.o
+ obj-$(CONFIG_USB_XHCI_GENERIC) += xhci-generic.o
++obj-$(CONFIG_USB_XHCI_MESON_CRG) += xhci-meson-crg.o
+ obj-$(CONFIG_USB_XHCI_OMAP) += xhci-omap.o
+ obj-$(CONFIG_USB_XHCI_PCI) += xhci-pci.o
+ obj-$(CONFIG_USB_XHCI_RCAR) += xhci-rcar.o
+diff --git a/drivers/usb/host/xhci-meson-crg.c b/drivers/usb/host/xhci-meson-crg.c
+new file mode 100644
+index 00000000..ab488740
+--- /dev/null
++++ b/drivers/usb/host/xhci-meson-crg.c
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Amlogic CRG xHCI host controller glue, as found on the Amlogic S7
++ *
++ * Copyright (c) 2026 Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
++ *
++ * The S7 has two CRG dual role USB controllers whose host side is xHCI
++ * compatible. As in the Linux xhci-plat "amlogic,s7-xhci" support:
++ * - the controllers come out of reset in device role, the xHC does not
++ *   complete its reset until the role bit is cleared;
++ * - the vendor driver sets the IN NAK retry count to 5;
++ * - a vendor specific bit in the extended register space has to be set
++ *   before the controller is started.
++ */
++
++#include <clk.h>
++#include <dm.h>
++#include <generic-phy.h>
++#include <reset.h>
++#include <usb.h>
++#include <asm/io.h>
++#include <dm/device_compat.h>
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <usb/xhci.h>
++
++#define XHCI_AMLOGIC_CRG_CFG		0x20b0
++#define  XHCI_AMLOGIC_CRG_CFG_EN	BIT(26)
++#define XHCI_AMLOGIC_CRG_ROLE		0x20fc
++#define  XHCI_AMLOGIC_CRG_ROLE_DEVICE	BIT(0)
++#define XHCI_AMLOGIC_CRG_NAK		0x2110
++#define  XHCI_AMLOGIC_CRG_NAK_RTY	GENMASK(20, 13)
++
++struct meson_crg_xhci {
++	struct xhci_ctrl ctrl;	/* Needs to come first in this struct! */
++	struct clk_bulk clks;
++	struct reset_ctl_bulk resets;
++	struct phy phy;
++	void __iomem *base;
++};
++
++static void meson_crg_xhci_setup(void __iomem *base)
++{
++	/* Host role */
++	clrbits_le32(base + XHCI_AMLOGIC_CRG_ROLE,
++		     XHCI_AMLOGIC_CRG_ROLE_DEVICE);
++
++	clrsetbits_le32(base + XHCI_AMLOGIC_CRG_NAK, XHCI_AMLOGIC_CRG_NAK_RTY,
++			FIELD_PREP(XHCI_AMLOGIC_CRG_NAK_RTY, 5));
++
++	setbits_le32(base + XHCI_AMLOGIC_CRG_CFG, XHCI_AMLOGIC_CRG_CFG_EN);
++}
++
++static int meson_crg_xhci_probe(struct udevice *dev)
++{
++	struct meson_crg_xhci *priv = dev_get_priv(dev);
++	struct xhci_hccr *hccr;
++	struct xhci_hcor *hcor;
++	int ret;
++
++	priv->base = dev_read_addr_ptr(dev);
++	if (!priv->base)
++		return -EINVAL;
++
++	ret = clk_get_bulk(dev, &priv->clks);
++	if (ret)
++		return ret;
++
++	ret = clk_enable_bulk(&priv->clks);
++	if (ret)
++		return ret;
++
++	ret = reset_get_bulk(dev, &priv->resets);
++	if (ret)
++		goto err_clk;
++
++	ret = reset_deassert_bulk(&priv->resets);
++	if (ret)
++		goto err_reset;
++
++	ret = generic_setup_phy(dev, &priv->phy, 0, PHY_MODE_USB_HOST, 0);
++	if (ret)
++		goto err_reset;
++
++	meson_crg_xhci_setup(priv->base);
++
++	hccr = (struct xhci_hccr *)priv->base;
++	hcor = (struct xhci_hcor *)((uintptr_t)hccr +
++			HC_LENGTH(xhci_readl(&hccr->cr_capbase)));
++
++	ret = xhci_register(dev, hccr, hcor);
++	if (ret)
++		goto err_phy;
++
++	return 0;
++
++err_phy:
++	generic_shutdown_phy(&priv->phy);
++err_reset:
++	reset_release_bulk(&priv->resets);
++err_clk:
++	clk_disable_bulk(&priv->clks);
++	return ret;
++}
++
++static int meson_crg_xhci_remove(struct udevice *dev)
++{
++	struct meson_crg_xhci *priv = dev_get_priv(dev);
++	int ret;
++
++	ret = xhci_deregister(dev);
++	if (ret)
++		return ret;
++
++	generic_shutdown_phy(&priv->phy);
++	reset_release_bulk(&priv->resets);
++	clk_disable_bulk(&priv->clks);
++
++	return 0;
++}
++
++static const struct udevice_id meson_crg_xhci_ids[] = {
++	{ .compatible = "amlogic,s7-xhci" },
++	{ }
++};
++
++U_BOOT_DRIVER(meson_crg_xhci) = {
++	.name		= "meson_crg_xhci",
++	.id		= UCLASS_USB,
++	.of_match	= meson_crg_xhci_ids,
++	.probe		= meson_crg_xhci_probe,
++	.remove		= meson_crg_xhci_remove,
++	.ops		= &xhci_usb_ops,
++	.priv_auto	= sizeof(struct meson_crg_xhci),
++	.flags		= DM_FLAG_ALLOC_PRIV_DMA | DM_FLAG_OS_PREPARE,
++};
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
