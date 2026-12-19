@@ -30,6 +30,7 @@ install-bootloader:
 	@mkdir -p $(DESTDIR)/boot
 	@cp -f $(WORKSRC)/boot.scr                   $(DESTDIR)/boot/
 	@cp -f $(WORKSRC)/bootscript                 $(DESTDIR)/boot/
+	@cp -f $(WORKSRC)/bootscript.src             $(DESTDIR)/boot/
 	@cp -f $(WORKSRC)/vendor-noscript-install.sh $(DESTDIR)/boot/
 	@cp -f $(WORKSRC)/vendor-noscript.env.src    $(DESTDIR)/boot/
 	@mkdir -p $(DESTDIR)/boot/board-config
@@ -37,7 +38,7 @@ install-bootloader:
 	@# do not do $(MAKECOOKIE) as reinstall-board uses this install also to reinstall board files
 
 clean-bootloader:
-	@rm -f  $(DESTDIR)/boot/{boot.scr,bootscript,vendor-noscript-install.sh,vendor-noscript.env.src}
+	@rm -f  $(DESTDIR)/boot/{boot.scr,bootscript,bootscript.src,vendor-noscript-install.sh,vendor-noscript.env.src}
 	@rm -rf $(DESTDIR)/boot/board-config*
 
 clean-all: clean-bootloader cookieclean downloadclean
