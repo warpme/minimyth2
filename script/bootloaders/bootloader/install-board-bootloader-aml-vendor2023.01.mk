@@ -10,6 +10,8 @@ DESCRIPTION  =
 define BLURB
 endef
 
+BUILDDEPS = bootloaders/mkbootimg
+
 INSTALL_SCRIPTS += bootloader
 CLEAN_SCRIPTS   += bootloader
 
