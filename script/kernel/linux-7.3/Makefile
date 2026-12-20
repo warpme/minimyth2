@@ -956,8 +956,8 @@ DEPENDS = \
 	firmware/firmware \
 
 CONFIGURE_SCRIPTS = custom
-BUILD_SCRIPTS     = custom cpupower tmon
-INSTALL_SCRIPTS   = custom cpupower tmon
+BUILD_SCRIPTS     = custom
+INSTALL_SCRIPTS   = custom
 
 CONFIGURE_ARGS    = $(LINUX_MAKE_ARGS)
 BUILD_ARGS        = $(LINUX_MAKE_ARGS)
