@@ -106,6 +106,7 @@ PATCHFILES += 0181-FFmpeg-deinterlace_v4l2m2m-robustness-fixes.patch
 PATCHFILES += 0182-FFmpeg-deinterlace_v4l2m2m-add-device-buffer-count-a.patch
 PATCHFILES += 0183-FFmpeg-deinterlace_v4l2m2m-support-temporal-deinterl.patch
 PATCHFILES += 0184-FFmpeg-deinterlace_v4l2m2m-add-timing-statistics.patch
+endif
 # mythtv hardware DI support
 PATCHFILES += 0185-MythTV-add-hooks-for-hardware-deinterlacing-in-the-d.patch
 PATCHFILES += 0186-MythTV-use-the-V4L2-M2M-deinterlacer-for-DRM-PRIME-v.patch
@@ -114,7 +115,7 @@ PATCHFILES += 0188-MythTV-use-the-refresh-rate-of-the-current-video-mod.patch
 PATCHFILES += 0189-MythTV-MythDRMDevice-add-GetLastVblank.patch
 PATCHFILES += 0190-MythTV-lock-frame-presentation-to-vsync.patch
 PATCHFILES += 0191-MythTV-MythDRMPRIMEContext-add-decode-timing-statist.patch
-endif
+
 # Mediamonitor patches
 PATCHFILES += 0200-Mediamonitor-Exclude-minimyth-from-mediamonitor-paths.patch
 PATCHFILES += 0201-Mediamonitor-reduce-udisks-timeout-to-1500msec.patch
