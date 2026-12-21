@@ -1,0 +1,73 @@
+Patch from MiniMyth2 project
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+From: domeneponuda-beep
+Subject: [PATCH 4/4] media: amvdec: S4: vmalloc OUTPUT buffers for VP9 too
+
+Same as 2/3, extended to VP9: on S4 (no hardware ESPARSER) the VP9
+OUTPUT buffer is also only read by the CPU when it is copied into
+request_job.input_vaddr, so give it vb2_vmalloc_memops as well. All
+other uses of a DMA address in the VP9 path are on CAPTURE buffers,
+which stay dma-contig; esparser_queue() already asks for the OUTPUT
+DMA address only when the queue is dma-contig.
+
+Applies on top of 1/3-3/3.
+
+S905Y4, 7.3.5, 666 MHz, ftrace device_run -> request_input_ready
+(input hand-over) per picture:
+                                   before     with 4/4
+  Kodi 22, VP9 profile 2 4K        4.13 ms    0.67 ms   (total 15.96 -> 12.64 ms)
+  ffmpeg -f null, VP9 P0 4K        2.79 ms    0.33 ms   (63.6 -> 75.1 fps)
+  ffmpeg -f null, VP9 P2 4K        3.17 ms    0.41 ms   (52.7 -> 61.3 fps)
+HW decode time per picture unchanged (as expected).
+
+framemd5 of the HW output identical before/after on 10 files, among them
+VP9 x3, HEVC, H.264 and MPEG-2. No dmesg errors.
+
+The tested module was built from my test variant of 2/3 (with the module
+parameter, left on); the VP9 change is the same line.
+
+Patch comes from nice findings & great work of domeneponuda-beep done
+in MiniAarch ticket #152.
+Many thx for domeneponuda-beep for this work!
+
+---
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.c
+@@ -785,8 +785,8 @@
+ }
+ 
+ /*
+- * S4 has no hardware ESPARSER: HEVC OUTPUT buffers are only read by the
+- * CPU (copied into the VIFIFO), so give them cached vmalloc memory.
++ * S4 has no hardware ESPARSER: HEVC and VP9 OUTPUT buffers are only read
++ * by the CPU (copied into the VIFIFO), so give them cached vmalloc memory.
+  * Formats whose OUTPUT buffer is read by the hardware (MPEG-2, H.264
+  * direct) keep dma-contig. Callers guarantee the queue has no buffers
+  * (vb2_is_busy() in s_fmt, or a freshly opened session).
+@@ -796,7 +796,8 @@
+ 	struct vb2_queue *q = v4l2_m2m_get_src_vq(sess->m2m_ctx);
+ 
+ 	if (!amvdec_has_esparser(sess->core) &&
+-	    sess->fmt_out->pixfmt == V4L2_PIX_FMT_HEVC_SLICE)
++	    (sess->fmt_out->pixfmt == V4L2_PIX_FMT_HEVC_SLICE ||
++	     sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9_FRAME))
+ 		q->mem_ops = &vb2_vmalloc_memops;
+ 	else
+ 		q->mem_ops = &vb2_dma_contig_memops;
+--- a/drivers/media/platform/amlogic/amvdec/esparser.c
++++ b/drivers/media/platform/amlogic/amvdec/esparser.c
+@@ -337,7 +337,7 @@
+ 	u32 payload_size = vb2_get_plane_payload(vb, 0);
+ 	u32 original_payload_size = payload_size;
+ 	/* Only a dma-contig OUTPUT buffer has a DMA address; the vmalloc
+-	 * OUTPUT queue (S4 HEVC) has no cookie. phy is set again below
++	 * OUTPUT queue (S4 HEVC, VP9) has no cookie. phy is set again below
+ 	 * before the hardware ESPARSER uses it.
+ 	 */
+ 	dma_addr_t phy = vb->vb2_queue->mem_ops == &vb2_dma_contig_memops ?
+--
+
+MiniMyth2
+

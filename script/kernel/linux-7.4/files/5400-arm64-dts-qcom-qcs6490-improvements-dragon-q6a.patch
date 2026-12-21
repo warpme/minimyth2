@@ -1,0 +1,397 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+diff --speed-large-files --no-dereference --minimal -Naur linux-7.3-rc6/arch/arm64/boot/dts/qcom/qcs6490-radxa-dragon-q6a.dts linux-7.3-rc6/arch/arm64/boot/dts/qcom/qcs6490-radxa-dragon-q6a.dts
+--- linux-7.3-rc6/arch/arm64/boot/dts/qcom/qcs6490-radxa-dragon-q6a.dts	2026-10-04 22:45:25.000000000 +0200
++++ linux-7.3-rc6/arch/arm64/boot/dts/qcom/qcs6490-radxa-dragon-q6a.dts	2026-10-05 19:19:07.953296230 +0200
+@@ -111,6 +111,71 @@
+ 		};
+ 	};
+ 
++	usb3_con: connector {
++		compatible = "usb-a-connector";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				usb3_con_hs_in: endpoint {
++					remote-endpoint = <&usb_1_dwc3_hs>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				usb3_con_ss_in: endpoint {
++					remote-endpoint = <&usb_1_qmpphy_out_usb>;
++				};
++			};
++		};
++	};
++
++	hdmi-bridge {
++		compatible = "radxa,ra620";
++
++		pinctrl-0 = <&dp_hot_plug_det>;
++		pinctrl-names = "default";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				hdmi_bridge_in: endpoint {
++					remote-endpoint = <&usb_1_qmpphy_out_dp>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				hdmi_bridge_out: endpoint {
++					remote-endpoint = <&hdmi_connector_in>;
++				};
++			};
++		};
++	};
++
++	hdmi-connector {
++		compatible = "hdmi-connector";
++		label = "hdmi";
++		type = "a";
++
++		port {
++			hdmi_connector_in: endpoint {
++				remote-endpoint = <&hdmi_bridge_out>;
++			};
++		};
++	};
++
+ 	leds {
+ 		compatible = "gpio-leds";
+ 
+@@ -119,11 +184,9 @@
+ 
+ 		user-led {
+ 			color = <LED_COLOR_ID_BLUE>;
+-			function = LED_FUNCTION_INDICATOR;
++			function = LED_FUNCTION_DISK_ACTIVITY;
+ 			gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
+-			linux,default-trigger = "none";
+-			default-state = "off";
+-			panic-indicator;
++			linux,default-trigger = "disk-activity";
+ 		};
+ 	};
+ 
+@@ -188,6 +251,10 @@
+ 			no-map;
+ 		};
+ 
++		iris_iova: iris-iova {
++			iommu-addresses = <&venus 0x0 0x0 0x0 0x25800000>;
++		};
++
+ 		debug_vm_mem: debug-vm@d0600000 {
+ 			reg = <0x0 0xd0600000 0x0 0x100000>;
+ 			no-map;
+@@ -448,6 +515,9 @@
+ 			   <GCC_MSS_Q6SS_BOOT_CLK_SRC>,
+ 			   <GCC_MSS_Q6_MEMNOC_AXI_CLK>,
+ 			   <GCC_MSS_SNOC_AXI_CLK>,
++			   <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
++			   <GCC_QSPI_CORE_CLK>,
++			   <GCC_QSPI_CORE_CLK_SRC>,
+ 			   <GCC_SEC_CTRL_CLK_SRC>,
+ 			   <GCC_WPSS_AHB_BDG_MST_CLK>,
+ 			   <GCC_WPSS_AHB_CLK>,
+@@ -504,6 +574,21 @@
+ 	status = "okay";
+ };
+ 
++&mdss {
++	status = "okay";
++};
++
++&mdss_dp {
++	sound-name-prefix = "Display Port0";
++
++	status = "okay";
++};
++
++&mdss_dp_out {
++	data-lanes = <0 1>;
++	remote-endpoint = <&usb_dp_qmpphy_dp_in>;
++};
++
+ &ipa {
+ 	/delete-property/ memory-region;
+ };
+@@ -575,10 +660,24 @@
+ };
+ 
+ &pm7325_gpios {
+-	pm7325_adc_default: adc-default-state {
+-		pins = "gpio2";
+-		function = PMIC_GPIO_FUNC_NORMAL;
+-		bias-high-impedance;
++	pinctrl-0 = <&hardware_version_sel>;
++	pinctrl-names = "default";
++	gpio-line-names = "",   /* GPIO_01 */
++			  "UFS_THERM",
++			  "Version_ADC",
++			  "",
++			  "",
++			  "KYPD_VOL_UP_N",
++			  "Version_SEL",
++			  "",
++			  "MICRO USB DET",
++			  "";
++
++	hardware_version_sel: hardware-version-sel-state {
++			pins = "gpio7";
++			function = PMIC_GPIO_FUNC_NORMAL;
++			bias-high-impedance;
++			power-source = <1>;
+ 	};
+ };
+ 
+@@ -620,9 +719,6 @@
+ };
+ 
+ &pmk8350_vadc {
+-	pinctrl-0 = <&pm7325_adc_default>;
+-	pinctrl-names = "default";
+-
+ 	channel@3 {
+ 		reg = <PMK8350_ADC7_DIE_TEMP>;
+ 		label = "pmk7325_die_temp";
+@@ -643,6 +739,13 @@
+ 		qcom,pre-scaling = <1 1>;
+ 	};
+ 
++	channel@10b {
++		reg = <PM7325_ADC7_GPIO2>;
++		qcom,hw-settle-time = <200>;
++		qcom,pre-scaling = <1 1>;
++		label = "hardware_version_adc";
++	};
++
+ 	channel@144 {
+ 		reg = <PM7325_ADC7_AMUX_THM1_100K_PU>;
+ 		qcom,ratiometric;
+@@ -711,7 +814,7 @@
+ };
+ 
+ &remoteproc_cdsp {
+-	firmware-name = "qcom/qcs6490/cdsp.mbn";
++	firmware-name = "qcom/qcs6490/radxa/dragon-q6a/cdsp.mbn";
+ 	status = "okay";
+ };
+ 
+@@ -746,6 +849,22 @@
+ 			"AMIC2", "MIC BIAS2",
+ 			"TX SWR_ADC1", "ADC2_OUTPUT";
+ 
++	dp0-dai-link {
++		link-name = "DP0 Playback";
++
++		codec {
++			sound-dai = <&mdss_dp>;
++		};
++
++		cpu {
++			sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++	};
++
+ 	wcd-playback-dai-link {
+ 		link-name = "WCD Playback";
+ 
+@@ -818,6 +937,10 @@
+ };
+ 
+ &tlmm {
++	/*
++	 * 12-17: reserved for QSPI flash
++	 */
++	gpio-reserved-ranges = <12 6>;
+ 	gpio-line-names =
+ 		/* GPIO_0 ~ GPIO_3 */
+ 		"PIN_13", "PIN_15", "", "",
+@@ -832,7 +955,7 @@
+ 		/* GPIO_20 ~ GPIO_23 */
+ 		"", "", "PIN_8", "PIN_10",
+ 		/* GPIO_24 ~ GPIO_27 */
+-		"PIN_3", "PIN_5", "PIN_16", "PIN_27",
++		"PIN_3", "PIN_5", "PIN_16", "PIN_18",
+ 		/* GPIO_28 ~ GPIO_31 */
+ 		"PIN_31", "PIN_11", "PIN_32", "PIN_29",
+ 		/* GPIO_32 ~ GPIO_35 */
+@@ -942,6 +1065,12 @@
+ 		output-disable;
+ 	};
+ 
++	dp_hot_plug_det: dp-hot-plug-det-state {
++		pins = "gpio47";
++		function = "dp_hot";
++		bias-disable;
++	};
++
+ 	sd_cd: sd-cd-state {
+ 		pins = "gpio91";
+ 		function = "gpio";
+@@ -967,6 +1096,81 @@
+ 	status = "okay";
+ };
+ 
++&ufs_mem_hc {
++	reset-gpios = <&tlmm 175 GPIO_ACTIVE_LOW>;
++	vcc-supply = <&vreg_l7b_2p96>;
++	vcc-max-microamp = <800000>;
++	vccq-supply = <&vreg_l9b_1p2>;
++	vccq-max-microamp = <900000>;
++	vccq2-supply = <&vreg_l9b_1p2>;
++	vccq2-max-microamp = <1300000>;
++
++	/* Gear-4 Rate-B is unstable due to board */
++	/* and UFS module design limitations */
++	limit-gear-rate = "rate-a";
++
++	status = "okay";
++};
++
++&ufs_mem_phy {
++	vdda-phy-supply = <&vreg_l10c_0p88>;
++	vdda-pll-supply = <&vreg_l6b_1p2>;
++
++	status = "okay";
++};
++
++&usb_1 {
++	dr_mode = "host";
++
++	status = "okay";
++};
++
++&usb_1_dwc3_hs {
++	remote-endpoint = <&usb3_con_hs_in>;
++};
++
++&usb_1_hsphy {
++	vdda-pll-supply = <&vreg_l10c_0p88>;
++	vdda33-supply = <&vreg_l2b_3p072>;
++	vdda18-supply = <&vreg_l1c_1p8>;
++
++	status = "okay";
++};
++
++&usb_1_qmpphy {
++	vdda-phy-supply = <&vreg_l6b_1p2>;
++	vdda-pll-supply = <&vreg_l1b_0p912>;
++
++	/delete-property/ orientation-switch;
++
++	status = "okay";
++
++	ports {
++		port@0 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			/delete-node/ endpoint;
++
++			/* RX0/TX0 is statically connected to RA620 bridge */
++			usb_1_qmpphy_out_dp: endpoint@0 {
++				reg = <0>;
++
++				data-lanes = <0 1>;
++				remote-endpoint = <&hdmi_bridge_in>;
++			};
++
++			/* RX1/TX1 is statically connected to USB-A port */
++			usb_1_qmpphy_out_usb: endpoint@1 {
++				reg = <1>;
++
++				data-lanes = <2 3>;
++				remote-endpoint = <&usb3_con_ss_in>;
++			};
++		};
++	};
++};
++
+ &usb_2 {
+ 	dr_mode = "host";
+ 
+@@ -1029,10 +1233,17 @@
+ };
+ 
+ &venus {
++	firmware-name = "qcom/vpu/vpu20_p1_gen2_s6.mbn";
++	memory-region = <&video_mem>, <&iris_iova>;
++
+ 	status = "okay";
+ };
+ 
+ /* PINCTRL - additions to nodes defined in sc7280.dtsi */
++&dp_hot_plug_det {
++	bias-disable;
++};
++
+ &pcie0_clkreq_n {
+ 	bias-pull-up;
+ 	drive-strength = <2>;
+@@ -1101,3 +1312,35 @@
+ 	bias-pull-up;
+ 	drive-strength = <10>;
+ };
++
++&mdss_dsi {
++	status = "disabled";
++};
++
++&mdss_dsi_phy {
++	status = "disabled";
++};
++
++&mdss_edp {
++	status = "disabled";
++};
++
++&mdss_edp_phy {
++	status = "disabled";
++};
++
++&gpucc {
++	status = "okay";
++};
++
++&gmu {
++	status = "okay";
++};
++
++&dispcc {
++	status = "okay";
++};
++
++&mdss {
++	status = "okay";
++};
+--
+
+MiniMyth2
+

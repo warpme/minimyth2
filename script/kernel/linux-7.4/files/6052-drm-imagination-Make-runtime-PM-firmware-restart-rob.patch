@@ -1,0 +1,87 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 5ee78eb13f7356ce9f01c9b1561e9bd688be0e50 Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Wed, 2 Dec 2026 09:06:26 +0000
+Subject: [PATCH 3/5] drm/imagination: Make runtime PM firmware restart robust
+
+Two problems show up on the Allwinner A733 (BXM-4-64) once runtime
+power-down is enabled:
+
+ 1. fwif_sysinit->firmware_started is only cleared once in
+    pvr_fw_init(). It lives in the firmware heap and survives a power
+    cycle, so after a runtime resume pvr_wait_for_fw_boot() may return
+    on the stale value before the firmware has booted. Clear it before
+    every firmware start.
+
+ 2. If pvr_power_fw_disable() fails during runtime suspend, the error is
+    returned with the firmware already partly powered down. Runtime PM
+    then keeps the device "active" and all later jobs lock up. Restart
+    the firmware before returning the error.
+
+Both paths are generic, but they only change behaviour on a failed or
+repeated firmware boot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ drivers/gpu/drm/imagination/pvr_power.c | 26 ++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_power.c b/drivers/gpu/drm/imagination/pvr_power.c
+index eb4b6ec..17a106a 100644
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -126,6 +126,14 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
+ 	if (rpm_resume)
+ 		enable_irq(pvr_dev->irq);
+ 
++	/*
++	 * firmware_started lives in the firmware heap and survives a power
++	 * cycle, so clear it before every (re)start. Otherwise
++	 * pvr_wait_for_fw_boot() can return on the previous boot's value
++	 * before the restarted firmware is actually up.
++	 */
++	WRITE_ONCE(pvr_dev->fw_dev.fwif_sysinit->firmware_started, false);
++
+ 	err = pvr_fw_start(pvr_dev);
+ 	if (err)
+ 		goto out;
+@@ -380,8 +388,24 @@ pvr_power_device_suspend(struct device *dev)
+ 
+ 	if (READ_ONCE(pvr_dev->fw_dev.initialised)) {
+ 		err = pvr_power_fw_disable(pvr_dev, false, true);
+-		if (err)
++		if (err) {
++			/*
++			 * The firmware may already have powered its units down
++			 * when the idle/power-off handshake fails. Returning the
++			 * error leaves runtime PM believing the GPU is active
++			 * while the firmware is half stopped, and every later job
++			 * times out. Restart the firmware so the device stays
++			 * usable; pvr_power_fw_disable() has already re-enabled
++			 * the IRQ on its failure path.
++			 */
++			drm_warn(drm_dev,
++				 "runtime suspend aborted (%d), restarting firmware\n",
++				 err);
++			if (pvr_power_fw_enable(pvr_dev, false))
++				drm_err(drm_dev,
++					"firmware restart after aborted suspend failed\n");
+ 			goto err_drm_dev_exit;
++		}
+ 	}
+ 
+ 	err = pvr_dev->device_data->pwr_ops->power_off(pvr_dev);
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

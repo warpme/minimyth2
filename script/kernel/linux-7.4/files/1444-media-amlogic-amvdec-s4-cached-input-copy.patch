@@ -1,0 +1,101 @@
+Patch from MiniMyth2 project
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+From: domeneponuda-beep
+Subject: [PATCH 1/2] media: amvdec: S4: use cached memory for the request input copy
+
+On SoCs without a hardware ESPARSER (S4) the request input buffer
+(request_job.input_vaddr) is only touched by the CPU: the payload is
+copied into it and then copied again into the VIFIFO by
+esparser_sw_write(). No hardware reads it, but it was allocated with
+dma_alloc_coherent(), and the second copy (reading from it) was slow.
+
+Use kvmalloc()/kvfree() for it when !amvdec_has_esparser().
+
+S905Y4, 7.3.5, ffmpeg 9.0.2 v4l2request, DJI 4K60 HEVC ~120 Mbit/s:
+  input_vaddr -> VIFIFO copy: 3.70 ms -> 0.16 ms per picture
+  decode 600 pictures: 45.4 -> 53.9 fps
+  framemd5 HW vs SW unchanged (HEVC x4, VP9, H.264), no dmesg errors
+
+Patch comes from nice findings & great work of domeneponuda-beep done
+in MiniAarch ticket #152.
+Many thx for domeneponuda-beep for this work!
+
+---
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.c
+@@ -15,6 +15,7 @@
+ #include <linux/reset.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/slab.h>
++#include <linux/mm.h>
+ #include <linux/interrupt.h>
+ #include <linux/workqueue.h>
+ #include <media/v4l2-ioctl.h>
+@@ -543,9 +544,12 @@
+ 			if (meson_amvdec_request_jobs(sess))
+ 				meson_amvdec_request_retire(sess, true);
+ 			if (sess->request_job.input_vaddr) {
+-				dma_free_coherent(core->dev, sess->request_job.input_size,
+-						  sess->request_job.input_vaddr,
+-						  sess->request_job.input_paddr);
++				if (amvdec_has_esparser(core))
++					dma_free_coherent(core->dev, sess->request_job.input_size,
++							  sess->request_job.input_vaddr,
++							  sess->request_job.input_paddr);
++				else
++					kvfree(sess->request_job.input_vaddr);
+ 				sess->request_job.input_vaddr = NULL;
+ 				sess->request_job.input_size = 0;
+ 			}
+--- a/drivers/media/platform/amlogic/amvdec/esparser.c
++++ b/drivers/media/platform/amlogic/amvdec/esparser.c
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/init.h>
+ #include <linux/slab.h>
++#include <linux/mm.h>
+ #include <linux/cleanup.h>
+ #include <linux/ioctl.h>
+ #include <linux/list.h>
+@@ -1040,16 +1041,29 @@
+ 		void *new_data;
+ 		dma_addr_t new_phy;
+ 
+-		new_data = dma_alloc_coherent(core->dev, needed, &new_phy,
+-					      GFP_KERNEL);
++		/* S4 (no hardware ESPARSER): only the CPU reads this buffer
++		 * (esparser_sw_write), so use cached memory instead of
++		 * a non-cacheable coherent mapping.
++		 */
++		if (amvdec_has_esparser(core)) {
++			new_data = dma_alloc_coherent(core->dev, needed, &new_phy,
++						      GFP_KERNEL);
++		} else {
++			new_data = kvmalloc(needed, GFP_KERNEL);
++			new_phy = 0;
++		}
+ 		if (!new_data) {
+ 			esparser_src_error(sess, vbuf);
+ 			return -ENOMEM;
+ 		}
+-		if (sess->request_job.input_vaddr)
+-			dma_free_coherent(core->dev, sess->request_job.input_size,
+-					  sess->request_job.input_vaddr,
+-					sess->request_job.input_paddr);
++		if (sess->request_job.input_vaddr) {
++			if (amvdec_has_esparser(core))
++				dma_free_coherent(core->dev, sess->request_job.input_size,
++						  sess->request_job.input_vaddr,
++						  sess->request_job.input_paddr);
++			else
++				kvfree(sess->request_job.input_vaddr);
++		}
+ 		sess->request_job.input_vaddr = new_data;
+ 		sess->request_job.input_paddr = new_phy;
+ 		sess->request_job.input_size = needed;
+--
+
+MiniMyth2
+

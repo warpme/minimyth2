@@ -1,0 +1,171 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 2787e0a0c0f1cf26f33b53a006a0dd3e1ac4226f Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 4 Dec 2026 22:42:44 +0100
+Subject: [PATCH] clk: meson: t7-peripherals: add VPU and VPU CLKB clocks
+
+Add the VPU clock (two parallel dividers/gates, selected by a mux) and
+the VPU CLKB clock chain (mux, divider and gate in front of a final
+divider and gate) found in the VPU_CLK_CTRL and VPU_CLKB_CTRL registers.
+
+The VPU CLKB clock is needed by the video deinterlacer. The VPU gates
+are left alone by the clock framework at boot, as the VPU is already
+running when the kernel starts.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/meson/t7-peripherals.c            | 91 +++++++++++++++++++
+ .../clock/amlogic,t7-peripherals-clkc.h       | 13 +++
+ 2 files changed, 104 insertions(+)
+
+diff --git a/drivers/clk/meson/t7-peripherals.c b/drivers/clk/meson/t7-peripherals.c
+index 0738af5..9b153d2 100644
+--- a/drivers/clk/meson/t7-peripherals.c
++++ b/drivers/clk/meson/t7-peripherals.c
+@@ -28,6 +28,8 @@
+ #define DSPB_CLK_CTRL0		0xa0
+ #define CLK12_24_CTRL		0xa8
+ #define ANAKIN_CLK_CTRL		0xac
++#define VPU_CLK_CTRL		0xe8
++#define VPU_CLKB_CTRL		0xec
+ #define MIPI_CSI_PHY_CLK_CTRL	0x10c
+ #define MIPI_ISP_CLK_CTRL	0x110
+ #define VDEC_CLK_CTRL		0x140
+@@ -631,6 +633,83 @@ static struct clk_regmap t7_mipi_csi_phy = {
+ 	},
+ };
+ 
++static const struct clk_parent_data t7_vpu_parents[] = {
++	{ .fw_name = "fdiv3", },
++	{ .fw_name = "fdiv4", },
++	{ .fw_name = "fdiv5", },
++	{ .fw_name = "fdiv7", },
++};
++
++static T7_COMP_SEL(vpu_0, VPU_CLK_CTRL, 9, 0x3, t7_vpu_parents);
++static T7_COMP_DIV(vpu_0, VPU_CLK_CTRL, 0, 7);
++static T7_COMP_GATE(vpu_0, VPU_CLK_CTRL, 8, CLK_IGNORE_UNUSED);
++
++static T7_COMP_SEL(vpu_1, VPU_CLK_CTRL, 25, 0x3, t7_vpu_parents);
++static T7_COMP_DIV(vpu_1, VPU_CLK_CTRL, 16, 7);
++static T7_COMP_GATE(vpu_1, VPU_CLK_CTRL, 24, CLK_IGNORE_UNUSED);
++
++static struct clk_regmap t7_vpu = {
++	.data = &(struct clk_regmap_mux_data){
++		.offset = VPU_CLK_CTRL,
++		.mask = 0x1,
++		.shift = 31,
++	},
++	.hw.init = &(struct clk_init_data){
++		.name = "vpu",
++		.ops = &clk_regmap_mux_ops,
++		.parent_hws = (const struct clk_hw *[]) {
++			&t7_vpu_0.hw,
++			&t7_vpu_1.hw
++		},
++		.num_parents = 2,
++		.flags = CLK_SET_RATE_NO_REPARENT | CLK_OPS_PARENT_ENABLE,
++	},
++};
++
++static const struct clk_parent_data t7_vpu_clkb_tmp_parents[] = {
++	{ .hw = &t7_vpu.hw },
++	{ .fw_name = "fdiv4", },
++	{ .fw_name = "fdiv5", },
++	{ .fw_name = "fdiv7", },
++};
++
++static T7_COMP_SEL(vpu_clkb_tmp, VPU_CLKB_CTRL, 20, 0x3, t7_vpu_clkb_tmp_parents);
++static T7_COMP_DIV(vpu_clkb_tmp, VPU_CLKB_CTRL, 16, 4);
++static T7_COMP_GATE(vpu_clkb_tmp, VPU_CLKB_CTRL, 24, 0);
++
++static struct clk_regmap t7_vpu_clkb_div = {
++	.data = &(struct clk_regmap_div_data){
++		.offset = VPU_CLKB_CTRL,
++		.shift = 0,
++		.width = 8,
++	},
++	.hw.init = &(struct clk_init_data){
++		.name = "vpu_clkb_div",
++		.ops = &clk_regmap_divider_ops,
++		.parent_hws = (const struct clk_hw *[]) {
++			&t7_vpu_clkb_tmp.hw
++		},
++		.num_parents = 1,
++		.flags = CLK_SET_RATE_PARENT,
++	},
++};
++
++static struct clk_regmap t7_vpu_clkb = {
++	.data = &(struct clk_regmap_gate_data){
++		.offset = VPU_CLKB_CTRL,
++		.bit_idx = 8,
++	},
++	.hw.init = &(struct clk_init_data){
++		.name = "vpu_clkb",
++		.ops = &clk_regmap_gate_ops,
++		.parent_hws = (const struct clk_hw *[]) {
++			&t7_vpu_clkb_div.hw
++		},
++		.num_parents = 1,
++		.flags = CLK_SET_RATE_PARENT,
++	},
++};
++
+ static const struct clk_parent_data t7_mipi_isp_parents[] = {
+ 	{ .fw_name = "xtal", },
+ 	{ .fw_name = "fdiv4", },
+@@ -1170,6 +1249,18 @@ static struct clk_hw *t7_peripherals_hw_clks[] = {
+ 	[CLKID_MIPI_CSI_PHY_1_DIV]	= &t7_mipi_csi_phy_1_div.hw,
+ 	[CLKID_MIPI_CSI_PHY_1]		= &t7_mipi_csi_phy_1.hw,
+ 	[CLKID_MIPI_CSI_PHY]		= &t7_mipi_csi_phy.hw,
++	[CLKID_VPU_0_SEL]		= &t7_vpu_0_sel.hw,
++	[CLKID_VPU_0_DIV]		= &t7_vpu_0_div.hw,
++	[CLKID_VPU_0]			= &t7_vpu_0.hw,
++	[CLKID_VPU_1_SEL]		= &t7_vpu_1_sel.hw,
++	[CLKID_VPU_1_DIV]		= &t7_vpu_1_div.hw,
++	[CLKID_VPU_1]			= &t7_vpu_1.hw,
++	[CLKID_VPU]			= &t7_vpu.hw,
++	[CLKID_VPU_CLKB_TMP_SEL]	= &t7_vpu_clkb_tmp_sel.hw,
++	[CLKID_VPU_CLKB_TMP_DIV]	= &t7_vpu_clkb_tmp_div.hw,
++	[CLKID_VPU_CLKB_TMP]		= &t7_vpu_clkb_tmp.hw,
++	[CLKID_VPU_CLKB_DIV]		= &t7_vpu_clkb_div.hw,
++	[CLKID_VPU_CLKB]		= &t7_vpu_clkb.hw,
+ 	[CLKID_MIPI_ISP_SEL]		= &t7_mipi_isp_sel.hw,
+ 	[CLKID_MIPI_ISP_DIV]		= &t7_mipi_isp_div.hw,
+ 	[CLKID_MIPI_ISP]		= &t7_mipi_isp.hw,
+diff --git a/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h b/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h
+index 91d015e..7f31e8d 100644
+--- a/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h
++++ b/include/dt-bindings/clock/amlogic,t7-peripherals-clkc.h
+@@ -247,4 +247,17 @@
+ #define CLKID_HEVCB_1			237
+ #define CLKID_HEVCB			238
+ 
++#define CLKID_VPU_0_SEL		239
++#define CLKID_VPU_0_DIV		240
++#define CLKID_VPU_0		241
++#define CLKID_VPU_1_SEL		242
++#define CLKID_VPU_1_DIV		243
++#define CLKID_VPU_1		244
++#define CLKID_VPU		245
++#define CLKID_VPU_CLKB_TMP_SEL	246
++#define CLKID_VPU_CLKB_TMP_DIV	247
++#define CLKID_VPU_CLKB_TMP	248
++#define CLKID_VPU_CLKB_DIV	249
++#define CLKID_VPU_CLKB		250
++
+ #endif /* __T7_PERIPHERALS_CLKC_H */
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

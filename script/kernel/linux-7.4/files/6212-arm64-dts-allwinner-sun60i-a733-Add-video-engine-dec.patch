@@ -1,0 +1,104 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 09a31a928f76d8e599a83b8874f284a5c677e2db Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Wed, 2 Dec 2026 16:43:06 +0000
+Subject: [PATCH 4/4] arm64: dts: allwinner: sun60i-a733: Add video engine
+ decoder
+
+Add the VE decoder node for the cedrus driver: 8K register window at
+0x1c0e000 (GIC interrupt 81), VE_DEC clocks/reset, VE_DEC power domain,
+and the decoder clocked from PLL_VE0 at 600 MHz like the vendor driver.
+
+Also add the SRAM sections the VE claims. The vendor driver flips the
+same SYS_CFG bits (0x0 bit 0, 0x4 bit 24) as the A523 VE and SRAM C
+sections do, so reuse those descriptions. The A733 manual does not
+document these SRAMs; the A523 locations are used, with SRAM C trimmed
+so it does not overlap SRAM A2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ .../arm64/boot/dts/allwinner/sun60i-a733.dtsi | 50 +++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi b/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
+index 2cbe068..ca3c36e 100644
+--- a/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733.dtsi
+@@ -145,6 +145,22 @@
+ 			status = "disabled";
+ 		};
+ 
++		video-codec@1c0e000 {
++			compatible = "allwinner,sun60i-a733-video-engine";
++			reg = <0x01c0e000 0x2000>;
++			interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_BUS_VE_DEC0>, <&ccu CLK_VE_DEC0>,
++				 <&ccu CLK_MBUS_VE_DEC0>;
++			clock-names = "ahb", "mod", "ram";
++			/* The vendor driver always runs the decoder from PLL_VE0. */
++			assigned-clocks = <&ccu CLK_PLL_VE0>, <&ccu CLK_VE_DEC0>;
++			assigned-clock-parents = <0>, <&ccu CLK_PLL_VE0>;
++			assigned-clock-rates = <600000000>, <600000000>;
++			resets = <&ccu RST_BUS_VE_DEC0>;
++			allwinner,sram = <&ve_sram 1>, <&de2_sram 1>;
++			power-domains = <&pck600 PD_VE_DEC>;
++		};
++
+ 		pio: pinctrl@2000000 {
+ 			compatible = "allwinner,sun60i-a733-pinctrl";
+ 			reg = <0x02000000 0x600>;
+@@ -584,6 +600,40 @@
+ 			#address-cells = <1>;
+ 			#size-cells = <1>;
+ 			ranges;
++
++			/*
++			 * The vendor VE driver clears SYS_CFG 0x0 bit 0 (SRAM
++			 * to VE) and 0x4 bit 24 (SRAM C out of boot mode),
++			 * exactly like the A523 VE/C sections. The A733 manual
++			 * does not list these SRAMs, so the A523 locations are
++			 * used, trimmed to stay clear of SRAM A2 at 0x40000.
++			 */
++			sram@28000 {
++				compatible = "mmio-sram";
++				reg = <0x00028000 0x18000>;
++				#address-cells = <1>;
++				#size-cells = <1>;
++				ranges = <0 0x00028000 0x18000>;
++
++				de2_sram: sram-section@0 {
++					compatible = "allwinner,sun50i-h616-sram-c",
++						     "allwinner,sun50i-a64-sram-c";
++					reg = <0x00000 0x18000>;
++				};
++			};
++
++			sram@1a00000 {
++				compatible = "mmio-sram";
++				reg = <0x01a00000 0x200000>;
++				#address-cells = <1>;
++				#size-cells = <1>;
++				ranges = <0 0x01a00000 0x200000>;
++
++				ve_sram: sram-section@0 {
++					compatible = "allwinner,sun50i-h616-ve-sram";
++					reg = <0x000000 0x200000>;
++				};
++			};
+ 		};
+ 
+ 		sid: efuse@3006000 {
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

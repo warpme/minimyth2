@@ -1,0 +1,52 @@
+Patch from MiniMyth2 project
+
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+From: domeneponuda-beep
+Subject: [PATCH 3/3] media: amvdec: default HEVC CAPTURE format to AM21C
+
+On S4 the HEVC firmware always writes compressed references and, for
+NV12M output, an extra NV12 double write. ffmpeg v4l2request takes the
+G_FMT CAPTURE default when it matches the bit depth, so 8-bit HEVC ended
+up as NV12M (NV12 LINEAR scanout) and only 10-bit used AM21C.
+
+Make AM21C the default CAPTURE format once the OUTPUT format is HEVC
+(if the platform offers it). Userspace can still select NV12M with
+S_FMT.
+
+S905Y4, Kodi 22 (Direct to plane), 1080p60 output:
+- before: 8-bit 4K60 HEVC as NV12 LINEAR; with the Kodi GUI plane on
+  top (OSD/info) the picture tears (horizontal bands, blocks of other
+  frames). 10-bit/AV1 (FBC) and 4K25/30 were clean; EGL render clean.
+- after: 8-bit HEVC as YU08 + AMLOGIC_FBC (SCATTER, MEM_SAVING), clean
+  with the GUI plane, colours correct, no dmesg errors.
+H.264, MPEG-2 and VP9 framemd5 unchanged. With S_FMT NV12M HEVC framemd5
+is identical to the driver without this patch.
+
+
+Patch comes from nice findings & great work of domeneponuda-beep done
+in MiniAarch ticket #152.
+Many thx for domeneponuda-beep for this work!
+
+---
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.c
+@@ -862,6 +862,14 @@
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		sess->fmt_out = fmt_out;
+ 		vdec_update_src_mem_ops(sess);
++		/*
++		 * Default HEVC to AM21C (Amlogic FBC) so that userspace following
++		 * the G_FMT default (ffmpeg v4l2request) scans out compressed
++		 * frames for 8-bit too, instead of the NV12 double write.
++		 */
++		if (fmt_out->pixfmt == V4L2_PIX_FMT_HEVC_SLICE &&
++		    vdec_supports_pixfmt_cap(fmt_out, V4L2_PIX_FMT_AM21C))
++			sess->pixfmt_cap = V4L2_PIX_FMT_AM21C;
+ 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+ 		sess->pixfmt_cap = format.fmt.pix_mp.pixelformat;
+ 
+--
+
+MiniMyth2
+

@@ -1,0 +1,214 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+
+Some transparent bridges need to stay powered even when no video stream is
+active. Otherwise they cannot forward late hotplug events to the upstream
+source once their supplies have been shut down by the regulator framework.
+
+Keep the bridge powered while HPD monitoring is enabled by proxying HPD
+operations to the previous bridge and holding the local power resources for
+as long as HPD remains armed.
+
+This lets power-gated simple bridges handle hotplug after boot while still
+allowing their supplies to be turned off again during suspend and output
+disable.
+
+diff --speed-large-files --no-dereference --minimal -Naur linux-7.3-rc6/drivers/gpu/drm/bridge/simple-bridge.c linux-7.3-rc6/drivers/gpu/drm/bridge/simple-bridge.c
+--- linux-7.3-rc6/drivers/gpu/drm/bridge/simple-bridge.c	2026-10-06 09:25:08.966047394 +0200
++++ linux-7.3-rc6/drivers/gpu/drm/bridge/simple-bridge.c	2026-10-06 09:53:52.195154382 +0200
+@@ -7,11 +7,13 @@
+  */
+ 
+ #include <linux/gpio/consumer.h>
++#include <linux/mutex.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
+ 
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_bridge.h>
+@@ -31,8 +33,14 @@
+ 
+ 	const struct simple_bridge_info *info;
+ 
++	struct mutex		lock;
+ 	struct regulator	*vdd;
+ 	struct gpio_desc	*enable;
++	struct work_struct	hpd_work;
++	enum drm_connector_status hpd_status;
++	bool			hpd_enabled;
++	bool			stream_enabled;
++	bool			powered;
+ };
+ 
+ static inline struct simple_bridge *
+@@ -106,6 +114,7 @@
+ 				enum drm_bridge_attach_flags flags)
+ {
+ 	struct simple_bridge *sbridge = drm_bridge_to_simple_bridge(bridge);
++	struct drm_bridge *prev __free(drm_bridge_put) = drm_bridge_get_prev_bridge(bridge);
+ 	int ret;
+ 
+ 	ret = drm_bridge_attach(encoder, sbridge->bridge.next_bridge, bridge,
+@@ -113,6 +122,18 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/*
++	 * Some transparent bridges need to stay powered while HPD monitoring
++	 * is enabled, otherwise late hotplug events never reach the upstream
++	 * source. Proxy HPD to the previous bridge so we can keep power
++	 * applied only while HPD or video streaming is active.
++	 */
++	if ((sbridge->vdd || sbridge->enable) && prev &&
++	    (prev->ops & DRM_BRIDGE_OP_HPD))
++		sbridge->bridge.ops |= DRM_BRIDGE_OP_HPD;
++	else
++		sbridge->bridge.ops &= ~DRM_BRIDGE_OP_HPD;
++
+ 	if (flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR)
+ 		return 0;
+ 
+@@ -158,11 +179,121 @@
+ 		regulator_disable(sbridge->vdd);
+ }
+ 
++static int simple_bridge_update_power_locked(struct simple_bridge *sbridge)
++{
++	bool enable = sbridge->hpd_enabled || sbridge->stream_enabled;
++	int ret = 0;
++
++	if (sbridge->powered == enable)
++		return 0;
++
++	if (enable) {
++		if (sbridge->vdd) {
++			ret = regulator_enable(sbridge->vdd);
++			if (ret) {
++				DRM_ERROR("Failed to enable vdd regulator: %d\n", ret);
++				return ret;
++			}
++		}
++
++		gpiod_set_value_cansleep(sbridge->enable, 1);
++	} else {
++		gpiod_set_value_cansleep(sbridge->enable, 0);
++
++		if (sbridge->vdd) {
++			ret = regulator_disable(sbridge->vdd);
++			if (ret) {
++				DRM_ERROR("Failed to disable vdd regulator: %d\n", ret);
++				return ret;
++			}
++		}
++	}
++
++	sbridge->powered = enable;
++
++	return 0;
++}
++
++static void simple_bridge_upstream_hpd_work(struct work_struct *work)
++{
++	struct simple_bridge *sbridge =
++		container_of(work, struct simple_bridge, hpd_work);
++
++	drm_bridge_hpd_notify(&sbridge->bridge, READ_ONCE(sbridge->hpd_status));
++}
++
++static void simple_bridge_upstream_hpd_cb(void *data,
++					  enum drm_connector_status status)
++{
++	struct simple_bridge *sbridge = data;
++
++	WRITE_ONCE(sbridge->hpd_status, status);
++	schedule_work(&sbridge->hpd_work);
++}
++
++static void simple_bridge_hpd_enable(struct drm_bridge *bridge)
++{
++	struct simple_bridge *sbridge = drm_bridge_to_simple_bridge(bridge);
++	struct drm_bridge *prev __free(drm_bridge_put) = drm_bridge_get_prev_bridge(bridge);
++	int ret;
++
++	mutex_lock(&sbridge->lock);
++	sbridge->hpd_enabled = true;
++	ret = simple_bridge_update_power_locked(sbridge);
++	if (ret)
++		sbridge->hpd_enabled = false;
++	mutex_unlock(&sbridge->lock);
++
++	if (ret || !prev || !(prev->ops & DRM_BRIDGE_OP_HPD))
++		return;
++
++	drm_bridge_hpd_enable(prev, simple_bridge_upstream_hpd_cb, sbridge);
++}
++
++static void simple_bridge_hpd_disable(struct drm_bridge *bridge)
++{
++	struct simple_bridge *sbridge = drm_bridge_to_simple_bridge(bridge);
++	struct drm_bridge *prev __free(drm_bridge_put) = drm_bridge_get_prev_bridge(bridge);
++	bool was_enabled;
++
++	mutex_lock(&sbridge->lock);
++	was_enabled = sbridge->hpd_enabled;
++	sbridge->hpd_enabled = false;
++	mutex_unlock(&sbridge->lock);
++
++	if (was_enabled && prev && (prev->ops & DRM_BRIDGE_OP_HPD))
++		drm_bridge_hpd_disable(prev);
++
++	mutex_lock(&sbridge->lock);
++	simple_bridge_update_power_locked(sbridge);
++	mutex_unlock(&sbridge->lock);
++}
++
++static void simple_bridge_detach(struct drm_bridge *bridge)
++{
++	struct simple_bridge *sbridge = drm_bridge_to_simple_bridge(bridge);
++	struct drm_bridge *prev __free(drm_bridge_put) = drm_bridge_get_prev_bridge(bridge);
++
++	if (sbridge->hpd_enabled && prev && (prev->ops & DRM_BRIDGE_OP_HPD))
++		drm_bridge_hpd_disable(prev);
++
++	cancel_work_sync(&sbridge->hpd_work);
++
++	mutex_lock(&sbridge->lock);
++	sbridge->hpd_enabled = false;
++	sbridge->stream_enabled = false;
++	simple_bridge_update_power_locked(sbridge);
++	mutex_unlock(&sbridge->lock);
++}
++
+ static const struct drm_bridge_funcs simple_bridge_bridge_funcs = {
+ 	.atomic_create_state = drm_atomic_helper_bridge_create_state,
+ 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+ 	.attach		= simple_bridge_attach,
++	.detach		= simple_bridge_detach,
++	.hpd_enable	= simple_bridge_hpd_enable,
++	.hpd_disable	= simple_bridge_hpd_disable,
+ 	.atomic_enable = simple_bridge_enable,
+ 	.atomic_disable = simple_bridge_disable,
+ };
+@@ -178,6 +309,8 @@
+ 		return PTR_ERR(sbridge);
+ 
+ 	sbridge->info = of_device_get_match_data(&pdev->dev);
++	mutex_init(&sbridge->lock);
++	INIT_WORK(&sbridge->hpd_work, simple_bridge_upstream_hpd_work);
+ 
+ 	/* Get the next bridge in the pipeline. */
+ 	remote = of_graph_get_remote_node(pdev->dev.of_node, 1, -1);
+--
+
+MiniMyth2
+

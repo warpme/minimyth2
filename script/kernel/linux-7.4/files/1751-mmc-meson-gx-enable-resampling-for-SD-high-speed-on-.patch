@@ -1,0 +1,112 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 71ddf4f7d30419fae81fb273007ae72d80319512 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Sat, 19 Dec 2026 12:08:00 +0100
+Subject: [PATCH] mmc: meson-gx: enable resampling for SD high speed on S7
+
+Some SD cards give data CRC errors on the S7 in SD high speed mode
+(50 MHz) when the data lines are sampled with the bus clock. Reads fail
+or the card falls back to a slower mode. The same cards work at 25 MHz,
+and at 50 MHz with the vendor bootloader, which runs the SD controller
+with resampling enabled and delay 0 (ADJUST 0x00002000): the data is
+sampled with the source clock.
+
+The S7 controllers use the AXG data, which turns resampling off for all
+the non-tuned timings. Add S7 data, matched on "amlogic,s7-mmc", that
+enables resampling with delay 0 for MMC_TIMING_SD_HS. The other timings
+keep the existing handling: the eMMC in MMC high speed (TX phase 180)
+needs the bus clock sampling, with resampling it does not pass the
+8-bit bus test at 52 MHz.
+
+Tested on a Tanix TX5 (S905Y5) with an SD card that failed before
+(I/O errors reading sector 0): it now runs in SD high speed with a 4-bit
+bus at 50 MHz and reads 500 MB at 22.3 MB/s without errors. The eMMC
+is not affected and reads at 43.5 MB/s.
+---
+ drivers/mmc/host/meson-gx-mmc.c | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/host/meson-gx-mmc.c b/drivers/mmc/host/meson-gx-mmc.c
+index 7a54c25..8359bdc 100644
+--- a/drivers/mmc/host/meson-gx-mmc.c
++++ b/drivers/mmc/host/meson-gx-mmc.c
+@@ -145,6 +145,7 @@ struct meson_mmc_data {
+ 	unsigned int irq_sdio_sleep;
+ 	bool has_pipeline_clk;
+ 	bool intf3_tuning;
++	bool sd_hs_resampling;
+ };
+ 
+ struct sd_emmc_desc {
+@@ -697,13 +698,33 @@ static int meson_mmc_prepare_ios_clock(struct meson_host *host,
+ 	return meson_mmc_clk_set(host, ios->clock, ddr);
+ }
+ 
++/*
++ * Sample the data with the source clock (resampling) at delay 0. Used for
++ * SD high speed on the S7, as the vendor bootloader does: some SD cards
++ * give data CRC errors at 50 MHz when the data is sampled with the bus
++ * clock.
++ */
++static void meson_mmc_sd_hs_resampling(struct meson_host *host)
++{
++	unsigned int val = readl(host->regs + host->data->adjust);
++
++	val &= ~ADJUST_ADJ_DELAY_MASK;
++	val |= ADJUST_ADJ_EN;
++	writel(val, host->regs + host->data->adjust);
++}
++
+ static void meson_mmc_check_resampling(struct meson_host *host,
+ 				       struct mmc_ios *ios)
+ {
+ 	switch (ios->timing) {
++	case MMC_TIMING_SD_HS:
++		if (host->data->sd_hs_resampling) {
++			meson_mmc_sd_hs_resampling(host);
++			break;
++		}
++		fallthrough;
+ 	case MMC_TIMING_LEGACY:
+ 	case MMC_TIMING_MMC_HS:
+-	case MMC_TIMING_SD_HS:
+ 	case MMC_TIMING_MMC_DDR52:
+ 		meson_mmc_disable_resampling(host);
+ 		if (host->data->intf3_tuning)
+@@ -1456,6 +1477,15 @@ static const struct meson_mmc_data meson_axg_data = {
+ 	.irq_sdio_sleep	= CLK_V3_IRQ_SDIO_SLEEP,
+ };
+ 
++static const struct meson_mmc_data meson_s7_data = {
++	.tx_delay_mask	= CLK_V3_TX_DELAY_MASK,
++	.rx_delay_mask	= CLK_V3_RX_DELAY_MASK,
++	.always_on	= CLK_V3_ALWAYS_ON,
++	.adjust		= SD_EMMC_V3_ADJUST,
++	.irq_sdio_sleep	= CLK_V3_IRQ_SDIO_SLEEP,
++	.sd_hs_resampling = true,
++};
++
+ static const struct meson_mmc_data meson_s4_data = {
+ 	.tx_delay_mask	= CLK_V3_TX_DELAY_MASK,
+ 	.rx_delay_mask	= CLK_V3_RX_DELAY_MASK,
+@@ -1482,6 +1512,7 @@ static const struct of_device_id meson_mmc_of_match[] = {
+ 	{ .compatible = "amlogic,meson-gxm-mmc",	.data = &meson_gx_data },
+ 	{ .compatible = "amlogic,meson-axg-mmc",	.data = &meson_axg_data },
+ 	{ .compatible = "amlogic,s4-mmc",		.data = &meson_s4_data },
++	{ .compatible = "amlogic,s7-mmc",		.data = &meson_s7_data },
+ 	{ .compatible = "amlogic,t7-mmc",		.data = &meson_t7_data },
+ 	{}
+ };
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

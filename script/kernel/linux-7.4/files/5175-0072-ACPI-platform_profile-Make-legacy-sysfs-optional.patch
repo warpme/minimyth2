@@ -1,0 +1,141 @@
+From 1115e50129c2a5d4891af769f2960d2116758d2f Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Mon, 27 Apr 2026 09:47:22 +0800
+Subject: [PATCH 072/309] ACPI: platform_profile: Make legacy sysfs optional
+
+The platform profile core creates both the per-handler class devices and
+the legacy aggregate files under /sys/firmware/acpi.  The latter need
+acpi_kobj, which is not present when ACPI support is built but the system
+boots without enabling the ACPI interpreter.
+
+Keep the class device registration available in that case and make the
+legacy ACPI sysfs notifications/group updates no-ops when acpi_kobj is
+absent. This preserves the fix for non-ACPI boot warnings while allowing
+non-ACPI platform profile handlers to use the generic class interface.
+
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+---
+ drivers/acpi/platform_profile.c | 39 +++++++++++++++++++++++----------
+ 1 file changed, 27 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/acpi/platform_profile.c b/drivers/acpi/platform_profile.c
+index b4c91d5..65adcfc 100644
+--- a/drivers/acpi/platform_profile.c
++++ b/drivers/acpi/platform_profile.c
+@@ -54,6 +54,12 @@ static_assert(ARRAY_SIZE(profile_names) == PLATFORM_PROFILE_LAST);
+ 
+ static DEFINE_IDA(platform_profile_ida);
+ 
++static void platform_profile_legacy_notify(void)
++{
++	if (acpi_kobj)
++		sysfs_notify(acpi_kobj, NULL, "platform_profile");
++}
++
+ static int profile_for_each_handler(void *data,
+ 				    int (*fn)(struct device *dev, void *data))
+ {
+@@ -243,7 +249,7 @@ static ssize_t profile_store(struct device *dev,
+ 			return ret;
+ 	}
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	platform_profile_legacy_notify();
+ 
+ 	return count;
+ }
+@@ -458,7 +464,7 @@ static ssize_t platform_profile_store(struct kobject *kobj,
+ 			return ret;
+ 	}
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	platform_profile_legacy_notify();
+ 
+ 	return count;
+ }
+@@ -484,6 +490,14 @@ static const struct attribute_group platform_profile_group = {
+ 	.is_visible = profile_class_is_visible,
+ };
+ 
++static int platform_profile_legacy_update_group(void)
++{
++	if (!acpi_kobj)
++		return 0;
++
++	return sysfs_update_group(acpi_kobj, &platform_profile_group);
++}
++
+ /**
+  * platform_profile_notify - Notify class device and legacy sysfs interface
+  * @dev: The class device
+@@ -493,7 +507,7 @@ void platform_profile_notify(struct device *dev)
+ 	scoped_cond_guard(mutex_intr, return, &profile_lock) {
+ 		_notify_class_profile(dev, NULL);
+ 	}
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	platform_profile_legacy_notify();
+ }
+ EXPORT_SYMBOL_GPL(platform_profile_notify);
+ 
+@@ -540,7 +554,7 @@ int platform_profile_cycle(void)
+ 			return err;
+ 	}
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	platform_profile_legacy_notify();
+ 
+ 	return 0;
+ }
+@@ -615,9 +629,9 @@ struct device *platform_profile_register(struct device *dev, const char *name,
+ 	scoped_guard(mutex, &profile_lock)
+ 		list_add_tail(&to_pprof_handler(ppdev)->node, &profile_handlers);
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	platform_profile_legacy_notify();
+ 
+-	err = sysfs_update_group(acpi_kobj, &platform_profile_group);
++	err = platform_profile_legacy_update_group();
+ 	if (err)
+ 		goto cleanup_cur;
+ 
+@@ -657,8 +671,8 @@ void platform_profile_remove(struct device *dev)
+ 	ida_free(&platform_profile_ida, pprof->minor);
+ 	device_unregister(&pprof->dev);
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
+-	sysfs_update_group(acpi_kobj, &platform_profile_group);
++	platform_profile_legacy_notify();
++	platform_profile_legacy_update_group();
+ }
+ EXPORT_SYMBOL_GPL(platform_profile_remove);
+ 
+@@ -706,13 +720,13 @@ static int __init platform_profile_init(void)
+ {
+ 	int err;
+ 
+-	if (acpi_disabled)
+-		return -EOPNOTSUPP;
+-
+ 	err = class_register(&platform_profile_class);
+ 	if (err)
+ 		return err;
+ 
++	if (!acpi_kobj)
++		return 0;
++
+ 	err = sysfs_create_group(acpi_kobj, &platform_profile_group);
+ 	if (err)
+ 		class_unregister(&platform_profile_class);
+@@ -722,7 +736,8 @@ static int __init platform_profile_init(void)
+ 
+ static void __exit platform_profile_exit(void)
+ {
+-	sysfs_remove_group(acpi_kobj, &platform_profile_group);
++	if (acpi_kobj)
++		sysfs_remove_group(acpi_kobj, &platform_profile_group);
+ 	class_unregister(&platform_profile_class);
+ }
+ module_init(platform_profile_init);
+-- 
+2.43.0
+

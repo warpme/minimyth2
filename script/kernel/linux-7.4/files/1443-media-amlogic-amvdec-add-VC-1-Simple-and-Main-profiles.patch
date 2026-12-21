@@ -1,0 +1,333 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Fri, 11 Dec 2026 23:41:42 +0100
+Subject: [PATCH] media: amlogic: amvdec: add VC-1 Simple and Main profiles on
+ S4
+
+The Amlogic VC-1 microcode loaded by the secure world decodes the Simple
+and Main profiles (WMV3) too, in a mode selected by VC1_FORMAT when it
+starts. These profiles have no start codes in the bitstream: in its WMV3
+mode the microcode takes the stream framing of the Amlogic player, which
+puts a chunk with the size of the picture data in front of every picture
+and a sequence header chunk with the picture size and STRUCT_C in front of
+every I picture. The fields of the chunks are separated by 0x88 marker
+bytes, so that they cannot form a start code.
+
+Synthesize STRUCT_C (SMPTE 421M Annex J) from the sequence and entry-point
+controls, write the chunks in front of the picture data, and start the
+microcode in the mode of the profile of the stream, restarting it when the
+profile changes.
+
+In WMV3 mode the microcode does not stop with PARAM_CHECK at the 0x1D
+start code which closes an Advanced profile picture: it reads through it
+and waits for the next chunk. It does stop at a frame chunk, so close every
+picture with an empty frame chunk (length 0). The picture is then complete
+at that PARAM_CHECK, as in the Advanced profile.
+The Complex profile and interlaced Simple/Main pictures are refused.
+
+The VC-1 format of the S4 family (SC2, T7, S6, S7) now advertises the
+Simple and Main profiles.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/amlogic/amvdec/amvdec_platform.c |   4 +-
+ .../platform/amlogic/amvdec/codec_vc1_tee.c   | 169 ++++++++++++++++--
+ 2 files changed, 156 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+index 0fd63429a..025516ff4 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+@@ -529,7 +529,9 @@ static const struct amvdec_format amvdec_formats_s4[] = {
+ 		.default_profile = V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED,
+ 		.level_ctrl = V4L2_CID_MPEG_VIDEO_VC1_LEVEL,
+ 		.default_level = V4L2_MPEG_VIDEO_VC1_LEVEL_3,
+-		.profiles = BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED),
++		.profiles = BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_SIMPLE) |
++			    BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_MAIN) |
++			    BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED),
+ 		.max_level = V4L2_MPEG_VIDEO_VC1_LEVEL_3,
+ 		.min_buffers = 4,
+ 		.max_buffers = 24,
+diff --git a/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c b/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
+index f4eaff133..a68f651ba 100644
+--- a/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
++++ b/drivers/media/platform/amlogic/amvdec/codec_vc1_tee.c
+@@ -20,10 +20,20 @@
+  * therefore marks the end of its decoding.
+  *
+  * The protocol follows the Amlogic vvc1 driver with NEW_DRV_VER 3.
+- * Only the Advanced profile is supported.
++ *
++ * The Simple and Main profiles have no start codes in the bitstream. For
++ * them the microcode runs in its WMV3 mode, in which it takes the stream
++ * framing of the Amlogic player: a sequence header chunk carrying the
++ * picture size and STRUCT_C, and in front of every picture a chunk with
++ * the size of the picture data. The fields of these chunks are separated
++ * by 0x88 marker bytes so that they cannot form a start code. In this mode
++ * the microcode reads through other start codes and stops with PARAM_CHECK
++ * only at a chunk, so a picture is closed by an empty frame chunk. The
++ * Complex profile is not supported.
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ #include <media/v4l2-mem2mem.h>
+ #include <media/videobuf2-dma-contig.h>
+@@ -67,6 +77,7 @@
+ /* Written to VC1_BUFFEROUT before the start: host protocol version */
+ #define VC1_TEE_DRV_VER		3
+ /* VC1_FORMAT */
++#define VC1_TEE_FORMAT_WMV3	0
+ #define VC1_TEE_FORMAT_WVC1	1
+ 
+ #define VC1_TEE_SLOTS		4
+@@ -90,6 +101,13 @@
+ #define VC1_SC_FRAME		0x0d
+ #define VC1_SC_FIELD		0x0c
+ #define VC1_SC_FRAME_USER	0x1d
++/* Chunk types of the WMV3 stream framing */
++#define VC1_WMV3_SEQUENCE	0x10
++#define VC1_WMV3_FRAME		0x0d
++#define VC1_WMV3_CHUNK_SIZE	22
++#define VC1_WMV3_STRUCT_C_SIZE	4
++#define VC1_WMV3_SEQUENCE_SIZE	(VC1_WMV3_CHUNK_SIZE + 4 + \
++				 VC1_WMV3_STRUCT_C_SIZE)
+ 
+ /*
+  * The microcode stops with PARAM_CHECK at the start code which follows a
+@@ -112,6 +130,8 @@ struct codec_vc1_tee {
+ 
+ 	bool running;
+ 	bool reload;
++	/* The microcode runs in its WMV3 mode (Simple and Main profiles) */
++	bool wmv3;
+ 	bool headers_valid;
+ 	struct v4l2_ctrl_vc1_sequence seq;
+ 	struct v4l2_ctrl_vc1_entrypoint_header ep;
+@@ -263,6 +283,92 @@ static void vc1_tee_entrypoint(struct vc1_tee_bits *b,
+ 	vc1_tee_flush(b);
+ }
+ 
++/*
++ * A chunk of the WMV3 stream framing: start code, 24-bit length and a
++ * 16-bit checksum of the length field, separated by 0x88 markers.
++ */
++static void vc1_wmv3_chunk(u8 *c, u8 type, u32 len)
++{
++	u32 i, sum = 0;
++
++	c[0] = 0;
++	c[1] = 0;
++	c[2] = 1;
++	c[3] = type;
++	c[4] = 0;
++	c[5] = (len >> 16) & 0xff;
++	c[6] = 0x88;
++	c[7] = (len >> 8) & 0xff;
++	c[8] = len & 0xff;
++	c[9] = 0x88;
++	c[10] = 0xff;
++	c[11] = 0xff;
++	c[12] = 0x88;
++	c[13] = 0xff;
++	c[14] = 0xff;
++	c[15] = 0x88;
++	for (i = 4; i < 16; i++)
++		sum += c[i];
++	c[16] = (sum >> 8) & 0xff;
++	c[17] = sum & 0xff;
++	c[18] = 0x88;
++	c[19] = (sum >> 8) & 0xff;
++	c[20] = sum & 0xff;
++	c[21] = 0x88;
++}
++
++/* SMPTE 421M Annex J.2: STRUCT_C of the Simple and Main profiles */
++static u32 vc1_wmv3_struct_c(const struct v4l2_ctrl_vc1_sequence *seq,
++			     const struct v4l2_ctrl_vc1_entrypoint_header *ep)
++{
++	u32 sf = seq->flags, ef = ep->flags, c = 0;
++
++#define PUT(v, n)	(c = (c << (n)) | ((v) & GENMASK((n) - 1, 0)))
++	PUT(seq->profile, 2);
++	PUT(0, 1);			/* RES_Y411 */
++	PUT(0, 1);			/* RES_SPRITE */
++	PUT(seq->frmrtq_postproc, 3);
++	PUT(seq->bitrtq_postproc, 5);
++	PUT(!!(ef & V4L2_VC1_ENTRYPOINT_HEADER_FLAG_LOOPFILTER), 1);
++	PUT(0, 1);			/* RES_X8 */
++	PUT(!!(sf & V4L2_VC1_SEQUENCE_FLAG_MULTIRES), 1);
++	PUT(1, 1);			/* RES_FASTTX */
++	PUT(!!(ef & V4L2_VC1_ENTRYPOINT_HEADER_FLAG_FASTUVMC), 1);
++	PUT(!!(ef & V4L2_VC1_ENTRYPOINT_HEADER_FLAG_EXTENDED_MV), 1);
++	PUT(ep->dquant, 2);
++	PUT(!!(ef & V4L2_VC1_ENTRYPOINT_HEADER_FLAG_VSTRANSFORM), 1);
++	PUT(0, 1);			/* RES_TRANSTAB */
++	PUT(!!(ef & V4L2_VC1_ENTRYPOINT_HEADER_FLAG_OVERLAP), 1);
++	PUT(!!(sf & V4L2_VC1_SEQUENCE_FLAG_SYNCMARKER), 1);
++	PUT(!!(sf & V4L2_VC1_SEQUENCE_FLAG_RANGERED), 1);
++	PUT(seq->maxbframes, 3);
++	PUT(ep->quantizer, 2);
++	PUT(!!(sf & V4L2_VC1_SEQUENCE_FLAG_FINTERPFLAG), 1);
++	PUT(!!(sf & V4L2_VC1_SEQUENCE_FLAG_RES_RTM), 1);
++#undef PUT
++	return c;
++}
++
++/*
++ * The WMV3 sequence header chunk: the picture size, big endian, and
++ * STRUCT_C as the codec private data of the stream.
++ */
++static u32 vc1_wmv3_sequence(u8 *buf,
++			     const struct v4l2_ctrl_vc1_sequence *seq,
++			     const struct v4l2_ctrl_vc1_entrypoint_header *ep)
++{
++	u32 c = vc1_wmv3_struct_c(seq, ep);
++	u8 *p = buf + VC1_WMV3_CHUNK_SIZE;
++
++	vc1_wmv3_chunk(buf, VC1_WMV3_SEQUENCE, VC1_WMV3_STRUCT_C_SIZE + 4);
++	p[0] = (ep->coded_width >> 8) & 0xff;
++	p[1] = ep->coded_width & 0xff;
++	p[2] = (ep->coded_height >> 8) & 0xff;
++	p[3] = ep->coded_height & 0xff;
++	put_unaligned_be32(c, p + 4);
++	return VC1_WMV3_SEQUENCE_SIZE;
++}
++
+ static void codec_vc1_tee_timeout(struct work_struct *work);
+ static void codec_vc1_tee_field_done(struct work_struct *work);
+ 
+@@ -394,7 +500,8 @@ static int codec_vc1_tee_run(struct codec_vc1_tee *m)
+ 
+ 	codec_vc1_tee_ring_init(m);
+ 
+-	meson_amvdec_write_dos(core, VC1_FORMAT, VC1_TEE_FORMAT_WVC1);
++	meson_amvdec_write_dos(core, VC1_FORMAT, m->wmv3 ? VC1_TEE_FORMAT_WMV3 :
++						       VC1_TEE_FORMAT_WVC1);
+ 	meson_amvdec_write_dos(core, MEM_OFFSET_REG,
+ 			       (u32)m->ws_paddr - VC1_TEE_WORKSPACE_BASE);
+ 	meson_amvdec_write_dos(core, PSCALE_CTRL, 0);
+@@ -429,8 +536,8 @@ static int codec_vc1_tee_run(struct codec_vc1_tee *m)
+ 	meson_amvdec_read_dos(core, DOS_SW_RESET0);
+ 	meson_amvdec_write_dos(core, MPSR, 1);
+ 	m->running = true;
+-	dev_dbg(core->dev, "vc1 tee: started, workspace %pad ring %pad\n",
+-		&m->ws_paddr, &m->ring_paddr);
++	dev_dbg(core->dev, "vc1 tee: started (%s), workspace %pad ring %pad\n",
++		m->wmv3 ? "wmv3" : "wvc1", &m->ws_paddr, &m->ring_paddr);
+ 	return 0;
+ }
+ 
+@@ -631,7 +738,8 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+ 	const u8 *data = vb2_plane_vaddr(vb, 0);
+ 	u8 headers[VC1_TEE_HEADERS_MAX];
+ 	struct vc1_tee_bits b = { .buf = headers, .max = sizeof(headers) };
+-	bool second, field, new_headers;
++	u8 chunk[VC1_WMV3_CHUNK_SIZE];
++	bool second, field, new_headers, wmv3;
+ 	struct v4l2_ctrl *ctrl;
+ 	u32 spec, need;
+ 	u8 prefix;
+@@ -649,13 +757,22 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+ 			      V4L2_CID_STATELESS_VC1_PICTURE_LAYER);
+ 	pic = ctrl->p_cur.p_vc1_picture_layer;
+ 
+-	if (seq->profile != V4L2_VC1_PROFILE_ADVANCED)
++	if (seq->profile == V4L2_VC1_PROFILE_COMPLEX ||
++	    seq->profile > V4L2_VC1_PROFILE_ADVANCED)
+ 		return -EOPNOTSUPP;
++	wmv3 = seq->profile != V4L2_VC1_PROFILE_ADVANCED;
++	/* No interlacing, and a 24-bit size field in the WMV3 framing */
++	if (wmv3 && (pic->fcm != V4L2_VC1_FCM_PROGRESSIVE || bytes >= SZ_16M))
++		return -EINVAL;
+ 	if (DIV_ROUND_UP(ep->coded_width, 16) > DIV_ROUND_UP(sess->width, 16) ||
+ 	    DIV_ROUND_UP(ep->coded_height, 16) > DIV_ROUND_UP(sess->height, 16))
+ 		return -EINVAL;
+ 
++	/* The stream mode of the microcode is chosen when it starts */
++	if (m->running && m->wmv3 != wmv3)
++		m->running = false;
+ 	if (!m->running) {
++		m->wmv3 = wmv3;
+ 		ret = codec_vc1_tee_run(m);
+ 		if (ret) {
+ 			dev_err(core->dev, "vc1 tee: firmware start failed: %d\n", ret);
+@@ -669,15 +786,28 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+ 
+ 	new_headers = !m->headers_valid || memcmp(&m->seq, seq, sizeof(*seq)) ||
+ 		      memcmp(&m->ep, ep, sizeof(*ep));
+-	if (new_headers && !second) {
+-		vc1_tee_sequence(&b, seq);
+-		vc1_tee_entrypoint(&b, seq, ep);
+-		if (b.len >= b.max)
+-			return -EINVAL;
++	if (wmv3) {
++		/*
++		 * As the Amlogic player does, the sequence header also goes
++		 * in front of every I picture, the entry points of the
++		 * stream.
++		 */
++		if (new_headers || pic->ptype == V4L2_VC1_PICTURE_TYPE_I)
++			b.len = vc1_wmv3_sequence(headers, seq, ep);
++		vc1_wmv3_chunk(chunk, VC1_WMV3_FRAME, bytes);
++		prefix = 0;
++	} else {
++		if (new_headers && !second) {
++			vc1_tee_sequence(&b, seq);
++			vc1_tee_entrypoint(&b, seq, ep);
++			if (b.len >= b.max)
++				return -EINVAL;
++		}
++		prefix = codec_vc1_tee_prefix(data, bytes, pic);
+ 	}
+-	prefix = codec_vc1_tee_prefix(data, bytes, pic);
+ 
+-	need = b.len + (prefix ? 4 : 0) + bytes + 4 + VC1_TEE_PADDING;
++	need = b.len + (wmv3 ? 2 * sizeof(chunk) : 0) + (prefix ? 4 : 0) +
++	       bytes + 4 + VC1_TEE_PADDING;
+ 	if (codec_vc1_tee_ring_free(m) < need) {
+ 		dev_dbg(core->dev, "vc1 tee: stream ring full\n");
+ 		return -EAGAIN;
+@@ -725,16 +855,23 @@ int meson_amvdec_codec_vc1_tee_feed(struct amvdec_session *sess,
+ 		m->seq = *seq;
+ 		m->ep = *ep;
+ 		m->headers_valid = true;
+-		codec_vc1_tee_ring_write(m, headers, b.len);
+ 	}
++	if (b.len)
++		codec_vc1_tee_ring_write(m, headers, b.len);
++	if (wmv3)
++		codec_vc1_tee_ring_write(m, chunk, sizeof(chunk));
+ 	if (prefix) {
+ 		const u8 sc[4] = { 0, 0, 1, prefix };
+ 
+ 		codec_vc1_tee_ring_write(m, sc, sizeof(sc));
+ 	}
+ 	codec_vc1_tee_ring_write(m, data, bytes);
+-	/* The second field follows the first one directly */
+-	if (vc1_tee_end_sc && !m->first_field) {
++	if (wmv3) {
++		/* An empty frame chunk closes the picture */
++		vc1_wmv3_chunk(chunk, VC1_WMV3_FRAME, 0);
++		codec_vc1_tee_ring_write(m, chunk, sizeof(chunk));
++	} else if (vc1_tee_end_sc && !m->first_field) {
++		/* The second field follows the first one directly */
+ 		const u8 sc[4] = { 0, 0, 1, vc1_tee_end_sc };
+ 
+ 		codec_vc1_tee_ring_write(m, sc, sizeof(sc));
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

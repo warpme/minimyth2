@@ -1,0 +1,101 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 693c7e3f4d53808903e44c3d2a727753266dbca8 Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Wed, 2 Dec 2026 16:42:03 +0000
+Subject: [PATCH 1/4] clk: sunxi-ng: a733: Chain VE bus and MBUS gates behind
+ their master gates
+
+On the A733 the VE decoder and encoder each have an AHB master gate
+(0x5c0 bit 0/1) and an MBUS master gate (0x5e0 bit 14/12) in addition
+to the per-module bus (0xa8c) and MBUS port (0x5e4) gates. The vendor
+driver enables both levels. Nothing references the master gates though,
+so they are switched off as unused and the VE becomes inaccessible.
+
+Make the master gates the parents of the module gates, as already done
+for ahb-gpu0/bus-gpu0, so enabling the module clocks opens the whole
+path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EwquNd6jSVfeaJKDqA4G7B
+---
+ drivers/clk/sunxi-ng/ccu-sun60i-a733.c | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu-sun60i-a733.c b/drivers/clk/sunxi-ng/ccu-sun60i-a733.c
+index 1f8c9b9..9fc7cb5 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun60i-a733.c
++++ b/drivers/clk/sunxi-ng/ccu-sun60i-a733.c
+@@ -495,8 +495,10 @@ static SUNXI_CCU_GATE_HWS(ahb_iommu1_sys_clk, "ahb_iommu1-sys", ahb_hws, 0x5b4,
+ 
+ static SUNXI_CCU_GATE_HWS(ahb_ve_dec_clk, "ahb-ve-dec", ahb_hws,
+ 			  0x5c0, BIT(0), 0);
++static const struct clk_hw *ahb_ve_dec_hws[] = { &ahb_ve_dec_clk.common.hw };
+ static SUNXI_CCU_GATE_HWS(ahb_ve_enc_clk, "ahb-ve-enc", ahb_hws,
+ 			  0x5c0, BIT(1), 0);
++static const struct clk_hw *ahb_ve_enc_hws[] = { &ahb_ve_enc_clk.common.hw };
+ static SUNXI_CCU_GATE_HWS(ahb_vid_in_clk, "ahb-vid-in", ahb_hws,
+ 			  0x5c0, BIT(2), 0);
+ /*
+@@ -544,8 +546,14 @@ static SUNXI_CCU_GATE_HWS(mbus_desys_clk, "mbus-desys", mbus_hws,
+ 			  0x5e0, BIT(11), CLK_IS_CRITICAL);
+ static SUNXI_CCU_GATE_HWS(mbus_ve_enc0_gate_clk, "mbus-ve-enc0-gate", mbus_hws,
+ 			  0x5e0, BIT(12), 0);
++static const struct clk_hw *mbus_ve_enc0_gate_hws[] = {
++	&mbus_ve_enc0_gate_clk.common.hw
++};
+ static SUNXI_CCU_GATE_HWS(mbus_ve_dec0_gate_clk, "mbus-ve-dec0-gate", mbus_hws,
+ 			  0x5e0, BIT(14), 0);
++static const struct clk_hw *mbus_ve_dec0_gate_hws[] = {
++	&mbus_ve_dec0_gate_clk.common.hw
++};
+ static SUNXI_CCU_GATE_HWS(mbus_gpu0_clk, "mbus-gpu0", mbus_hws,
+ 			  0x5e0, BIT(16), 0);
+ static SUNXI_CCU_GATE_HWS(mbus_npu_clk, "mbus-npu", mbus_hws,
+@@ -563,7 +571,7 @@ static SUNXI_CCU_GATE_HWS(mbus_msi_lite2_clk, "mbus-msi-lite2", mbus_hws,
+ 
+ static SUNXI_CCU_GATE_HWS(mbus_dma0_clk, "mbus-dma0", mbus_hws,
+ 			  0x5e4, BIT(0), 0);
+-static SUNXI_CCU_GATE_HWS(mbus_ve_enc0_clk, "mbus-ve-enc0", mbus_hws,
++static SUNXI_CCU_GATE_HWS(mbus_ve_enc0_clk, "mbus-ve-enc0", mbus_ve_enc0_gate_hws,
+ 			  0x5e4, BIT(1), 0);
+ static SUNXI_CCU_GATE_HWS(mbus_ce_clk, "mbus-ce", mbus_hws,
+ 			  0x5e4, BIT(2), 0);
+@@ -580,7 +588,7 @@ static SUNXI_CCU_GATE_HWS(mbus_gmac0_clk, "mbus-gmac0", mbus_hws,
+ /* Undocumented, taken from the vendor kernel. */
+ static SUNXI_CCU_GATE_HWS(mbus_gmac1_clk, "mbus-gmac1", mbus_hws,
+ 			  0x5e4, BIT(12), 0);
+-static SUNXI_CCU_GATE_HWS(mbus_ve_dec0_clk, "mbus-ve-dec0", mbus_hws,
++static SUNXI_CCU_GATE_HWS(mbus_ve_dec0_clk, "mbus-ve-dec0", mbus_ve_dec0_gate_hws,
+ 			  0x5e4, BIT(18), 0);
+ 
+ static SUNXI_CCU_GATE_HWS(bus_dma0_clk, "bus-dma0", ahb_hws,
+@@ -785,8 +793,14 @@ static SUNXI_CCU_M_HW_WITH_MUX_GATE(ve_dec0_clk, "ve-dec0", ve_dec_parents, 0xa8
+ 				    BIT(31),	/* gate */
+ 				    CLK_SET_RATE_PARENT);
+ 
+-static SUNXI_CCU_GATE_HWS(bus_ve_enc0_clk, "bus-ve-enc0", ahb_hws, 0xa8c, BIT(0), 0);
+-static SUNXI_CCU_GATE_HWS(bus_ve_dec0_clk, "bus-ve-dec0", ahb_hws, 0xa8c, BIT(2), 0);
++/*
++ * The VE bus and MBUS port gates only work with the matching AHB/MBUS master
++ * gate open (the vendor driver enables both), so chain them like ahb-gpu0.
++ */
++static SUNXI_CCU_GATE_HWS(bus_ve_enc0_clk, "bus-ve-enc0", ahb_ve_enc_hws,
++			  0xa8c, BIT(0), 0);
++static SUNXI_CCU_GATE_HWS(bus_ve_dec0_clk, "bus-ve-dec0", ahb_ve_dec_hws,
++			  0xa8c, BIT(2), 0);
+ 
+ static const struct clk_hw *ce_parents[] = {
+ 	&sys_24M_clk.hw,
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+

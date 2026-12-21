@@ -1,0 +1,499 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From c54310788f433b204e53ced043386a27f3b35a3d Mon Sep 17 00:00:00 2001
+From: mm2 <mm2@localhost>
+Date: Sun, 6 Dec 2026 12:19:11 +0000
+Subject: [PATCH] media: sun50i-di300: Add Allwinner A733 (DI301) support
+
+The A733 has a DI301 deinterlace core. Its TOP registers (control,
+format, pitches, buffer addresses, flag buffers) are identical to DI300,
+but the MD, DIT, FMD and TNR register blocks were moved to separate
+4 KiB pages at 0x1000, 0x2000, 0x3000 and 0x4000. The MD block also got
+three confidence registers in front of its crop window and the DIT
+block lost its reserved words, so the offsets inside the blocks differ
+as well. Field layouts are unchanged.
+
+Describe the MD/DIT register offsets per variant and add the DI301
+layout taken from the vendor di301 low level driver.
+
+DI301 also sits in the DE_SYS domain: the vendor driver deasserts the
+DE_SYS reset, which it shares with the display engine, before touching
+the core. Get it as a shared "desys" reset next to the "di" reset, and
+take the optional DE "ahb" and "mbus" bus gates.
+
+A733 boards can have DRAM above 4 GiB, so program the upper address
+byte registers for all buffers and allow 40-bit DMA on DI301. The upper
+bytes are always zero on DI300, whose DMA mask is left at 32 bits, so
+H616 and A523 keep programming exactly the same register values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/sunxi/sun50i-di300/Kconfig |   2 +-
+ .../sunxi/sun50i-di300/sun50i-di300.c         | 230 ++++++++++++++----
+ .../sunxi/sun50i-di300/sun50i-di300.h         |  55 +++++
+ 3 files changed, 244 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/media/platform/sunxi/sun50i-di300/Kconfig b/drivers/media/platform/sunxi/sun50i-di300/Kconfig
+index 92fe3c5..86a721c 100644
+--- a/drivers/media/platform/sunxi/sun50i-di300/Kconfig
++++ b/drivers/media/platform/sunxi/sun50i-di300/Kconfig
+@@ -10,6 +10,6 @@ config VIDEO_SUN50I_DI300
+ 	select V4L2_MEM2MEM_DEV
+ 	help
+ 	   Support for the Allwinner DI300 deinterlace unit found on
+-	   H616 and A523/T527 SoCs.
++	   H616 and A523/T527 SoCs, and the DI301 unit found on A733.
+ 
+ 	   To compile this driver as a module choose m here.
+diff --git a/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.c b/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.c
+index 1589588..acf8dd6 100644
+--- a/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.c
++++ b/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.c
+@@ -14,9 +14,14 @@
+  * run, unlike the older sun8i-di block which needs one run per output
+  * field. Only the plain motion-adaptive DIT path is implemented here;
+  * temporal noise reduction and film mode detection are not used.
++ *
++ * The DI301 block found on A733 is the same core with the MD, DIT, FMD
++ * and TNR register blocks moved to separate pages and 40-bit DMA
++ * addressing.
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/minmax.h>
+@@ -52,6 +57,12 @@ static inline void deinterlace_write(struct deinterlace_dev *dev,
+ 	writel(value, dev->base + reg);
+ }
+ 
++static inline void deinterlace_write_reg(struct deinterlace_dev *dev,
++					 enum deinterlace_reg reg, u32 value)
++{
++	writel(value, dev->base + dev->variant->regs[reg]);
++}
++
+ static inline void deinterlace_set_bits(struct deinterlace_dev *dev,
+ 					u32 reg, u32 bits)
+ {
+@@ -147,16 +158,28 @@ static void deinterlace_write_in_addr(struct deinterlace_dev *dev,
+ 
+ 	deinterlace_plane_offsets(fmt, offset, present);
+ 
+-	for (i = 0; i < 3; i++)
+-		deinterlace_write(dev, top_reg + i * 4,
+-				  present[i] ? addr + offset[i] : 0);
+-	deinterlace_write(dev, top_hreg, 0);
++	u32 haddr;
+ 
+-	for (i = 0; i < 3; i++)
+-		deinterlace_write(dev, bot_reg + i * 4,
+-				  present[i] ?
+-				  addr + offset[i] + fmt->bytesperline : 0);
+-	deinterlace_write(dev, bot_hreg, 0);
++	deinterlace_plane_offsets(fmt, offset, present);
++
++	haddr = 0;
++	for (i = 0; i < 3; i++) {
++		dma_addr_t plane = present[i] ? addr + offset[i] : 0;
++
++		deinterlace_write(dev, top_reg + i * 4, lower_32_bits(plane));
++		haddr |= DEINTERLACE_HADDR(i, plane);
++	}
++	deinterlace_write(dev, top_hreg, haddr);
++
++	haddr = 0;
++	for (i = 0; i < 3; i++) {
++		dma_addr_t plane = present[i] ?
++				   addr + offset[i] + fmt->bytesperline : 0;
++
++		deinterlace_write(dev, bot_reg + i * 4, lower_32_bits(plane));
++		haddr |= DEINTERLACE_HADDR(i, plane);
++	}
++	deinterlace_write(dev, bot_hreg, haddr);
+ }
+ 
+ static void deinterlace_write_out_addr(struct deinterlace_dev *dev,
+@@ -166,13 +189,17 @@ static void deinterlace_write_out_addr(struct deinterlace_dev *dev,
+ 	unsigned int offset[3];
+ 	bool present[3];
+ 	unsigned int i;
++	u32 haddr = 0;
+ 
+ 	deinterlace_plane_offsets(fmt, offset, present);
+ 
+-	for (i = 0; i < 3; i++)
+-		deinterlace_write(dev, reg + i * 4,
+-				  present[i] ? addr + offset[i] : 0);
+-	deinterlace_write(dev, hreg, 0);
++	for (i = 0; i < 3; i++) {
++		dma_addr_t plane = present[i] ? addr + offset[i] : 0;
++
++		deinterlace_write(dev, reg + i * 4, lower_32_bits(plane));
++		haddr |= DEINTERLACE_HADDR(i, plane);
++	}
++	deinterlace_write(dev, hreg, haddr);
+ }
+ 
+ static void deinterlace_device_run(void *priv)
+@@ -284,9 +311,13 @@ static void deinterlace_device_run(void *priv)
+ 				   &ctx->dst_fmt);
+ 
+ 	deinterlace_write(dev, DEINTERLACE_FLAG_PITCH, 0x200);
+-	deinterlace_write(dev, DEINTERLACE_IN_FLAG_ADDR, ctx->flag1_buf_dma);
+-	deinterlace_write(dev, DEINTERLACE_OUT_FLAG_ADDR, ctx->flag2_buf_dma);
+-	deinterlace_write(dev, DEINTERLACE_FLAG_HADDR, 0);
++	deinterlace_write(dev, DEINTERLACE_IN_FLAG_ADDR,
++			  lower_32_bits(ctx->flag1_buf_dma));
++	deinterlace_write(dev, DEINTERLACE_OUT_FLAG_ADDR,
++			  lower_32_bits(ctx->flag2_buf_dma));
++	deinterlace_write(dev, DEINTERLACE_FLAG_HADDR,
++			  DEINTERLACE_HADDR(0, ctx->flag1_buf_dma) |
++			  DEINTERLACE_HADDR(1, ctx->flag2_buf_dma));
+ 	swap(ctx->flag1_buf, ctx->flag2_buf);
+ 	swap(ctx->flag1_buf_dma, ctx->flag2_buf_dma);
+ 
+@@ -297,11 +328,11 @@ static void deinterlace_device_run(void *priv)
+ 	 * never signals completion.
+ 	 */
+ 	reg = (ctx->src_fmt.width - 1) << 16;
+-	deinterlace_write(dev, DEINTERLACE_DIT_CROP_H, reg);
+-	deinterlace_write(dev, DEINTERLACE_MD_CROP_H, reg);
++	deinterlace_write_reg(dev, DI_DIT_CROP_H, reg);
++	deinterlace_write_reg(dev, DI_MD_CROP_H, reg);
+ 	reg = (ctx->src_fmt.height - 1) << 16;
+-	deinterlace_write(dev, DEINTERLACE_DIT_CROP_V, reg);
+-	deinterlace_write(dev, DEINTERLACE_MD_CROP_V, reg);
++	deinterlace_write_reg(dev, DI_DIT_CROP_V, reg);
++	deinterlace_write_reg(dev, DI_MD_CROP_V, reg);
+ 
+ 	reg = DEINTERLACE_FUNC_EN_DIT;
+ 	if (motion)
+@@ -323,10 +354,10 @@ static void deinterlace_device_run(void *priv)
+ 	if (motion)
+ 		reg |= DEINTERLACE_DIT_SETTING_MOTION_BLEND_LUMA |
+ 		       DEINTERLACE_DIT_SETTING_MOTION_BLEND_CHROMA;
+-	deinterlace_write(dev, DEINTERLACE_DIT_SETTING, reg);
++	deinterlace_write_reg(dev, DI_DIT_SETTING, reg);
+ 
+-	deinterlace_write(dev, DEINTERLACE_DIT_INTER_PARA,
+-			  DEINTERLACE_DIT_INTER_PARA_DEFAULT);
++	deinterlace_write_reg(dev, DI_DIT_INTER_PARA,
++			      DEINTERLACE_DIT_INTER_PARA_DEFAULT);
+ 
+ 	reg = DEINTERLACE_DMA_CTL_C | DEINTERLACE_DMA_CTL_P |
+ 	      DEINTERLACE_DMA_CTL_DI | DEINTERLACE_DMA_CTL_W0 |
+@@ -400,17 +431,17 @@ static irqreturn_t deinterlace_irq(int irq, void *data)
+ 
+ static void deinterlace_init(struct deinterlace_dev *dev)
+ {
+-	deinterlace_write(dev, DEINTERLACE_MD_PARA, DEINTERLACE_MD_PARA_DEFAULT);
+-
+-	deinterlace_write(dev, DEINTERLACE_DIT_CHR_PARA0,
+-			  DEINTERLACE_DIT_CHR_PARA0_DEFAULT);
+-	deinterlace_write(dev, DEINTERLACE_DIT_CHR_PARA1,
+-			  DEINTERLACE_DIT_CHR_PARA1_DEFAULT);
+-	deinterlace_write(dev, DEINTERLACE_DIT_INTRA_PARA,
+-			  DEINTERLACE_DIT_INTRA_PARA_DEFAULT);
+-	/* DEINTERLACE_DIT_INTER_PARA is written every job in device_run() */
+-	deinterlace_write(dev, DEINTERLACE_DIT_DEMO_H, 0);
+-	deinterlace_write(dev, DEINTERLACE_DIT_DEMO_V, 0);
++	deinterlace_write_reg(dev, DI_MD_PARA, DEINTERLACE_MD_PARA_DEFAULT);
++
++	deinterlace_write_reg(dev, DI_DIT_CHR_PARA0,
++			      DEINTERLACE_DIT_CHR_PARA0_DEFAULT);
++	deinterlace_write_reg(dev, DI_DIT_CHR_PARA1,
++			      DEINTERLACE_DIT_CHR_PARA1_DEFAULT);
++	deinterlace_write_reg(dev, DI_DIT_INTRA_PARA,
++			      DEINTERLACE_DIT_INTRA_PARA_DEFAULT);
++	/* DI_DIT_INTER_PARA is written every job in device_run() */
++	deinterlace_write_reg(dev, DI_DIT_DEMO_H, 0);
++	deinterlace_write_reg(dev, DI_DIT_DEMO_V, 0);
+ }
+ 
+ static inline struct deinterlace_ctx *deinterlace_file2ctx(struct file *file)
+@@ -950,6 +981,20 @@ static int deinterlace_probe(struct platform_device *pdev)
+ 	dev->vfd = deinterlace_video_device;
+ 	dev->dev = &pdev->dev;
+ 
++	dev->variant = of_device_get_match_data(&pdev->dev);
++	if (!dev->variant)
++		return -EINVAL;
++
++	if (dev->variant->dma_bits) {
++		ret = dma_set_mask_and_coherent(dev->dev,
++						DMA_BIT_MASK(dev->variant->dma_bits));
++		if (ret) {
++			dev_err(dev->dev, "Failed to set DMA mask\n");
++
++			return ret;
++		}
++	}
++
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq <= 0)
+ 		return irq;
+@@ -980,11 +1025,36 @@ static int deinterlace_probe(struct platform_device *pdev)
+ 		return PTR_ERR(dev->mod_clk);
+ 	}
+ 
+-	dev->rstc = devm_reset_control_get(dev->dev, NULL);
+-	if (IS_ERR(dev->rstc)) {
+-		dev_err(dev->dev, "Failed to get reset control\n");
++	/* only described on DI301, where DI sits in the DE_SYS domain */
++	dev->ahb_clk = devm_clk_get_optional(dev->dev, "ahb");
++	if (IS_ERR(dev->ahb_clk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->ahb_clk),
++				     "Failed to get ahb clock\n");
++
++	dev->mbus_clk = devm_clk_get_optional(dev->dev, "mbus");
++	if (IS_ERR(dev->mbus_clk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->mbus_clk),
++				     "Failed to get mbus clock\n");
++
++	if (dev->variant->has_desys_reset) {
++		dev->rstc = devm_reset_control_get_exclusive(dev->dev, "di");
++		if (IS_ERR(dev->rstc))
++			return dev_err_probe(dev->dev, PTR_ERR(dev->rstc),
++					     "Failed to get reset control\n");
++
++		dev->desys_rstc = devm_reset_control_get_shared(dev->dev,
++								 "desys");
++		if (IS_ERR(dev->desys_rstc))
++			return dev_err_probe(dev->dev,
++					     PTR_ERR(dev->desys_rstc),
++					     "Failed to get DE_SYS reset\n");
++	} else {
++		dev->rstc = devm_reset_control_get(dev->dev, NULL);
++		if (IS_ERR(dev->rstc)) {
++			dev_err(dev->dev, "Failed to get reset control\n");
+ 
+-		return PTR_ERR(dev->rstc);
++			return PTR_ERR(dev->rstc);
++		}
+ 	}
+ 
+ 	mutex_init(&dev->dev_mutex);
+@@ -1093,18 +1163,39 @@ static int deinterlace_runtime_resume(struct device *device)
+ 		return ret;
+ 	}
+ 
++	ret = reset_control_deassert(dev->desys_rstc);
++	if (ret) {
++		dev_err(dev->dev, "Failed to deassert DE_SYS reset\n");
++
++		goto err_exclusive_rate;
++	}
++
+ 	ret = reset_control_deassert(dev->rstc);
+ 	if (ret) {
+ 		dev_err(dev->dev, "Failed to deassert reset\n");
+ 
+-		goto err_exclusive_rate;
++		goto err_desys_rst;
++	}
++
++	ret = clk_prepare_enable(dev->ahb_clk);
++	if (ret) {
++		dev_err(dev->dev, "Failed to enable ahb clock\n");
++
++		goto err_rst;
++	}
++
++	ret = clk_prepare_enable(dev->mbus_clk);
++	if (ret) {
++		dev_err(dev->dev, "Failed to enable mbus clock\n");
++
++		goto err_ahb_clk;
+ 	}
+ 
+ 	ret = clk_prepare_enable(dev->bus_clk);
+ 	if (ret) {
+ 		dev_err(dev->dev, "Failed to enable bus clock\n");
+ 
+-		goto err_rst;
++		goto err_mbus_clk;
+ 	}
+ 
+ 	ret = clk_prepare_enable(dev->mod_clk);
+@@ -1120,8 +1211,14 @@ static int deinterlace_runtime_resume(struct device *device)
+ 
+ err_bus_clk:
+ 	clk_disable_unprepare(dev->bus_clk);
++err_mbus_clk:
++	clk_disable_unprepare(dev->mbus_clk);
++err_ahb_clk:
++	clk_disable_unprepare(dev->ahb_clk);
+ err_rst:
+ 	reset_control_assert(dev->rstc);
++err_desys_rst:
++	reset_control_assert(dev->desys_rstc);
+ err_exclusive_rate:
+ 	clk_rate_exclusive_put(dev->mod_clk);
+ 
+@@ -1134,17 +1231,66 @@ static int deinterlace_runtime_suspend(struct device *device)
+ 
+ 	clk_disable_unprepare(dev->mod_clk);
+ 	clk_disable_unprepare(dev->bus_clk);
++	clk_disable_unprepare(dev->mbus_clk);
++	clk_disable_unprepare(dev->ahb_clk);
+ 
+ 	reset_control_assert(dev->rstc);
++	reset_control_assert(dev->desys_rstc);
+ 
+ 	clk_rate_exclusive_put(dev->mod_clk);
+ 
+ 	return 0;
+ }
+ 
++static const struct deinterlace_variant sun50i_h616_variant = {
++	.regs = {
++		[DI_MD_PARA]		= DEINTERLACE_MD_PARA,
++		[DI_MD_CROP_H]		= DEINTERLACE_MD_CROP_H,
++		[DI_MD_CROP_V]		= DEINTERLACE_MD_CROP_V,
++		[DI_DIT_SETTING]	= DEINTERLACE_DIT_SETTING,
++		[DI_DIT_CHR_PARA0]	= DEINTERLACE_DIT_CHR_PARA0,
++		[DI_DIT_CHR_PARA1]	= DEINTERLACE_DIT_CHR_PARA1,
++		[DI_DIT_INTRA_PARA]	= DEINTERLACE_DIT_INTRA_PARA,
++		[DI_DIT_INTER_PARA]	= DEINTERLACE_DIT_INTER_PARA,
++		[DI_DIT_CROP_H]		= DEINTERLACE_DIT_CROP_H,
++		[DI_DIT_CROP_V]		= DEINTERLACE_DIT_CROP_V,
++		[DI_DIT_DEMO_H]		= DEINTERLACE_DIT_DEMO_H,
++		[DI_DIT_DEMO_V]		= DEINTERLACE_DIT_DEMO_V,
++	},
++};
++
++static const struct deinterlace_variant sun60i_a733_variant = {
++	.regs = {
++		[DI_MD_PARA]		= DI301_MD_PARA,
++		[DI_MD_CROP_H]		= DI301_MD_CROP_H,
++		[DI_MD_CROP_V]		= DI301_MD_CROP_V,
++		[DI_DIT_SETTING]	= DI301_DIT_SETTING,
++		[DI_DIT_CHR_PARA0]	= DI301_DIT_CHR_PARA0,
++		[DI_DIT_CHR_PARA1]	= DI301_DIT_CHR_PARA1,
++		[DI_DIT_INTRA_PARA]	= DI301_DIT_INTRA_PARA,
++		[DI_DIT_INTER_PARA]	= DI301_DIT_INTER_PARA,
++		[DI_DIT_CROP_H]		= DI301_DIT_CROP_H,
++		[DI_DIT_CROP_V]		= DI301_DIT_CROP_V,
++		[DI_DIT_DEMO_H]		= DI301_DIT_DEMO_H,
++		[DI_DIT_DEMO_V]		= DI301_DIT_DEMO_V,
++	},
++	.dma_bits = 40,
++	.has_desys_reset = true,
++};
++
+ static const struct of_device_id deinterlace_dt_match[] = {
+-	{ .compatible = "allwinner,sun50i-h616-deinterlace" },
+-	{ .compatible = "allwinner,sun55i-a523-deinterlace" },
++	{
++		.compatible = "allwinner,sun50i-h616-deinterlace",
++		.data = &sun50i_h616_variant,
++	},
++	{
++		.compatible = "allwinner,sun55i-a523-deinterlace",
++		.data = &sun50i_h616_variant,
++	},
++	{
++		.compatible = "allwinner,sun60i-a733-deinterlace",
++		.data = &sun60i_a733_variant,
++	},
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, deinterlace_dt_match);
+diff --git a/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.h b/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.h
+index a4ea138..9585bd2 100644
+--- a/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.h
++++ b/drivers/media/platform/sunxi/sun50i-di300/sun50i-di300.h
+@@ -143,6 +143,31 @@
+ #define DEINTERLACE_DIT_DEMO_H			0x1c8
+ #define DEINTERLACE_DIT_DEMO_V			0x1cc
+ 
++/*
++ * DI301 (A733) keeps the DI300 TOP register layout, but moves the MD,
++ * DIT, FMD and TNR blocks out to separate 4 KiB pages. The MD block
++ * gains three confidence registers in front of the crop window and the
++ * DIT block loses the reserved words, so the offsets inside the blocks
++ * change too. Field definitions are unchanged.
++ */
++#define DI301_MD_PARA				0x1000
++#define DI301_MD_CROP_H				0x1024
++#define DI301_MD_CROP_V				0x1028
++
++#define DI301_DIT_SETTING			0x2000
++#define DI301_DIT_CHR_PARA0			0x2004
++#define DI301_DIT_CHR_PARA1			0x2008
++#define DI301_DIT_INTRA_PARA			0x200c
++#define DI301_DIT_INTER_PARA			0x2010
++#define DI301_DIT_CROP_H			0x2014
++#define DI301_DIT_CROP_V			0x2018
++#define DI301_DIT_DEMO_H			0x201c
++#define DI301_DIT_DEMO_V			0x2020
++
++/* upper address bits, 8 bits per plane / per flag buffer */
++#define DEINTERLACE_HADDR(p, addr)		\
++	((u32)(upper_32_bits(addr) & 0xff) << ((p) * 8))
++
+ #define DEINTERLACE_MIN_WIDTH	2U
+ #define DEINTERLACE_MIN_HEIGHT	2U
+ #define DEINTERLACE_MAX_WIDTH	2048U
+@@ -150,6 +175,31 @@
+ 
+ #define DEINTERLACE_FLAG_SIZE	(DEINTERLACE_MAX_WIDTH * DEINTERLACE_MAX_HEIGHT / 4)
+ 
++enum deinterlace_reg {
++	DI_MD_PARA,
++	DI_MD_CROP_H,
++	DI_MD_CROP_V,
++	DI_DIT_SETTING,
++	DI_DIT_CHR_PARA0,
++	DI_DIT_CHR_PARA1,
++	DI_DIT_INTRA_PARA,
++	DI_DIT_INTER_PARA,
++	DI_DIT_CROP_H,
++	DI_DIT_CROP_V,
++	DI_DIT_DEMO_H,
++	DI_DIT_DEMO_V,
++	DI_REG_NUM,
++};
++
++struct deinterlace_variant {
++	/* offsets of the MD and DIT block registers */
++	u32		regs[DI_REG_NUM];
++	/* DMA address width, 0 keeps the platform default (32 bits) */
++	unsigned int	dma_bits;
++	/* DE_SYS reset, shared with the display engine */
++	bool		has_desys_reset;
++};
++
+ struct deinterlace_ctx {
+ 	struct v4l2_fh		fh;
+ 	struct deinterlace_dev	*dev;
+@@ -187,10 +237,15 @@ struct deinterlace_dev {
+ 
+ 	void __iomem		*base;
+ 
++	const struct deinterlace_variant *variant;
++
+ 	struct clk		*bus_clk;
+ 	struct clk		*mod_clk;
++	struct clk		*ahb_clk;
++	struct clk		*mbus_clk;
+ 
+ 	struct reset_control	*rstc;
++	struct reset_control	*desys_rstc;
+ };
+ 
+ #endif
+-- 
+2.34.1
+
+--
+
+MiniMyth2
+
