@@ -44,6 +44,9 @@
 /bin/mkdir -p /dev/shm
 /bin/mount -n -t tmpfs  /dev/shm /dev/shm
 
+# Create cgroups2.
+/bin/mount -t cgroup2 none /sys/fs/cgroup
+
 # Stop kernel from calling hotplug.
 # /bin/echo "real init: kicking hotplug ..."
 /bin/echo -e '\000\000\000\000' > /proc/sys/kernel/hotplug
