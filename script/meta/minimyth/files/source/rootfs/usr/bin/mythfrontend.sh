@@ -67,6 +67,14 @@
 
 . /etc/rc.d/functions
 
+if path="$(command -v "move-to-playback-cgroup" 2>/dev/null)" && [ -x "$path" ]; then
+# if [ -e move-to-playback-cgroup ]; then
+    SETUP_CGROUPS="move-to-playback-cgroup"
+else
+    echo "WARNING: 'move-to-playback-cgroup' NOT FOUND. playback will concure for CPU with all other programs ..."
+    SETUP_CGROUPS=
+fi
+
 stop_current_player() {
     list_to_stop="mythfrontend kodi-gbm kodi-wayland kodi-x11 "
     for prog in ${list_to_stop} ; do
@@ -162,27 +170,29 @@ echo "Myth cmd.line:"${myth_cmdline}
 
 date
 
+${SETUP_CGROUPS} setup
+
 if [ x$1 = "xgdb" ] ; then
 
     echo "Starting under GDB"
-    su minimyth -c "gdb mythfrontend -x /etc/gdb.commands"
+    ${SETUP_CGROUPS} su minimyth -c "gdb mythfrontend -x /etc/gdb.commands"
 
 elif [ x$1 = "xapitrace" ] ; then
 
     echo "Starting under apitrace"
-    su minimyth -c "apitrace trace -a egl -o /usr/local/share/mythfrontend-apitrace.txt ${myth_cmdline}"
+    ${SETUP_CGROUPS} su minimyth -c "apitrace trace -a egl -o /usr/local/share/mythfrontend-apitrace.txt ${myth_cmdline}"
 
 elif [ x$1 = "xstrace" ] ; then
 
     echo "Starting under strace"
-    su minimyth -c "strace -o /usr/local/share/mythfrontend-strace.txt ${myth_cmdline}"
+    ${SETUP_CGROUPS} su minimyth -c "strace -o /usr/local/share/mythfrontend-strace.txt ${myth_cmdline}"
 
 elif [ x$1 = "xeglfs" ] ; then
     echo "Runing with drawing to EGLFS"
     /usr/bin/logger -t minimyth -p "local0.info" "[mythfrontend.sh] Starting mythfrontend in EGLFS EGL DMABUF ..."
     export QT_QPA_PLATFORM=eglfs
     export QT_QPA_EGLFS_INTEGRATION=eglfs_kms
-    su minimyth -c "${myth_cmdline}"
+    ${SETUP_CGROUPS} su minimyth -c "${myth_cmdline}"
 
 elif [ x$1 = "xeglfsdrm" ] ; then
     echo "Runing with drawing to EGLFS"
@@ -191,21 +201,21 @@ elif [ x$1 = "xeglfsdrm" ] ; then
     export QT_QPA_EGLFS_INTEGRATION=eglfs_kms
     echo "Using DRM_PRIME in DRM planes mode"
     export MYTHTV_DRM_VIDEO=1
-    su minimyth -c "${myth_cmdline}"
+    ${SETUP_CGROUPS} su minimyth -c "${myth_cmdline}"
 
 elif [ x$1 = "xwayland" ] ; then
     echo "Runing with drawing to Wayland-EGL"
     /usr/bin/logger -t minimyth -p "local0.info" "[mythfrontend.sh] Starting mythfrontend in Wayland ..."
     export WAYLAND_DISPLAY=wayland-1
     export QT_QPA_PLATFORM=wayland-egl
-    su minimyth -c "${myth_cmdline}"
+    ${SETUP_CGROUPS} su minimyth -c "${myth_cmdline}"
 
 elif [ x$1 != "x" ] ; then
 
-    su minimyth -c "${1}"
+    ${SETUP_CGROUPS} su minimyth -c "${1}"
 
 else
 
-    su minimyth -c "${myth_cmdline}"
+    ${SETUP_CGROUPS} su minimyth -c "${myth_cmdline}"
 
 fi
