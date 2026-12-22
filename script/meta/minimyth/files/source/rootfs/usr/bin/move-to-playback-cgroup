@@ -1,0 +1,183 @@
+#!/bin/sh
+#
+# move-to-playback-cgroup - isolate MythTV playback from the rest of the system
+#
+# Version: 1.1
+# Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+#
+# Purpose
+# -------
+# Playback is the most important job of a MiniMyth2 frontend. Anything else
+# running on the box (monitorix, cron jobs, commands typed in a telnet/ssh
+# session, log rotation, ...) must not be able to cause stutter. Instead of
+# tuning the priority of every single process, this script splits the system
+# into two cgroup v2 groups and gives the playback group a guaranteed share of
+# the machine:
+#
+#   playback - mythfrontend and all of its children
+#   system   - everything else; daemons started before "setup", and anything
+#              they spawn later (e.g. shells started by telnetd), end up here
+#
+# What it does
+# ------------
+#   CPU cores   The system group is confined to SYS_CPUS (e.g. core 0), so
+#               background work can never occupy the cores used for decoding
+#               and rendering. Playback may use all cores (or PLAY_CPUS).
+#               isolcpus= is deliberately not used: it disables load balancing,
+#               which hurts the multi-threaded mythfrontend.
+#   CPU weight  cpu.weight 10000 for playback vs 10 for system, so on a shared
+#               core playback practically always wins.
+#   CPU freq    cpu.uclamp.min for playback keeps schedutil from clocking the
+#               CPU down under playback threads, without forcing the global
+#               "performance" governor.
+#   Memory      memory.low protects playback pages from reclaim. This matters
+#               with an NFS root: an evicted code page has to be read back over
+#               the network in the middle of playback.
+#   Block I/O   io.weight / io.bfq.weight (effective with the BFQ scheduler);
+#               of little importance with an NFS root.
+#   RT threads  RLIMIT_RTPRIO is raised before mythfrontend is started, so the
+#               MythTV "realtime priority threads" option can give SCHED_FIFO to
+#               its critical threads only. Running the whole mythfrontend as
+#               SCHED_FIFO is a bad idea: it could starve the kernel threads
+#               that receive the stream from the network.
+#
+# Usage
+# -----
+#   move-to-playback-cgroup                    - show which processes are in which group
+#   move-to-playback-cgroup setup              - once at boot, before mythfrontend and the
+#                                                daemons are started
+#   move-to-playback-cgroup <program> [args]   - run <program> in the playback group
+#
+# Anything other than "setup" is treated as a command line: its first word must
+# be an executable program or script (found in PATH or given as a path),
+# otherwise an error is returned. Arguments are passed through unchanged, so
+# the typical MiniMyth2 call works as is:
+#
+#   move-to-playback-cgroup su minimyth -c "/usr/bin/mythfrontend -O IgnoreSchemaVerMismatch=1 -O IgnoreProtoVerMismatch=1"
+#
+# The cgroup and RLIMIT_RTPRIO are inherited across su, so mythfrontend started
+# by su as the minimyth user ends up in the playback group with the raised
+# limit. Every restart of the frontend must go through this script as well,
+# otherwise the new mythfrontend lands in the system group.
+#
+# Choosing cores
+# --------------
+#   4-core SoCs (RPi5, Amlogic S905/S4): SYS_CPUS="0", PLAY_CPUS="" (all cores)
+#   RK3588: SYS_CPUS="0-3" (A55 little cores), PLAY_CPUS="4-7" (A76 big cores)
+#
+# Kernel requirements
+# -------------------
+#   CONFIG_CGROUPS, CONFIG_CGROUP_SCHED, CONFIG_CPUSETS, CONFIG_MEMCG,
+#   CONFIG_UCLAMP_TASK, CONFIG_UCLAMP_TASK_GROUP, CONFIG_BLK_CGROUP,
+#   optionally CONFIG_IOSCHED_BFQ + CONFIG_BFQ_GROUP_IOSCHED.
+#   A missing controller only produces a warning; the remaining settings are
+#   still applied.
+#
+
+# --- parameters --------------------------------------------------------------
+CG=/sys/fs/cgroup
+SYS_CPUS="0"            # cores for the rest of the system
+PLAY_CPUS=""            # empty = all cores; e.g. "4-7" on RK3588 = big cores
+SYS_CPU_WEIGHT=10       # 1..10000
+PLAY_CPU_WEIGHT=10000
+SYS_IO_WEIGHT=10        # 1..10000 (effective with BFQ)
+PLAY_IO_WEIGHT=1000
+PLAY_UCLAMP_MIN=50      # % - minimum utilization hint for playback tasks (schedutil)
+PLAY_MEM_LOW=256M       # playback memory protected from reclaim
+PLAY_RTPRIO=50          # RLIMIT_RTPRIO for mythfrontend (MythTV realtime threads)
+# -----------------------------------------------------------------------------
+
+wr() {  # wr <file> <value> - write a value, warn on failure
+    echo "$2" > "$1" 2>/dev/null || echo "warning: cannot set $1=$2" >&2
+}
+
+is_root() {
+    [ "$(id -u)" -eq 0 ]
+}
+
+cg_mounted() {  # is a cgroup v2 file system mounted on $CG?
+    awk -v d="$CG" '$2 == d && $3 == "cgroup2" { f = 1 } END { exit !f }' /proc/mounts
+}
+
+in_playback() {  # is the current process already in the playback group?
+    grep -qx '0::/playback' /proc/self/cgroup 2>/dev/null
+}
+
+setup() {
+    is_root || { echo "error: setup must be run as root" >&2; exit 1; }
+    if ! cg_mounted; then
+        mount -t cgroup2 none "$CG" || { echo "error: cgroup v2 not available at $CG" >&2; exit 1; }
+    fi
+
+    for c in cpu cpuset io memory; do
+        grep -qw "$c" "$CG/cgroup.controllers" || echo "warning: kernel has no $c controller" >&2
+        echo "+$c" > "$CG/cgroup.subtree_control" 2>/dev/null
+    done
+
+    mkdir -p "$CG/system" "$CG/playback"
+
+    # system group
+    wr "$CG/system/cpuset.cpus"  "$SYS_CPUS"
+    wr "$CG/system/cpu.weight"   "$SYS_CPU_WEIGHT"
+    wr "$CG/system/io.weight"    "default $SYS_IO_WEIGHT"
+    [ -e "$CG/system/io.bfq.weight" ] && wr "$CG/system/io.bfq.weight" "$SYS_IO_WEIGHT"
+
+    # playback group
+    [ -n "$PLAY_CPUS" ] && wr "$CG/playback/cpuset.cpus" "$PLAY_CPUS"
+    wr "$CG/playback/cpu.weight"      "$PLAY_CPU_WEIGHT"
+    wr "$CG/playback/io.weight"       "default $PLAY_IO_WEIGHT"
+    [ -e "$CG/playback/io.bfq.weight" ] && wr "$CG/playback/io.bfq.weight" "$PLAY_IO_WEIGHT"
+    wr "$CG/playback/cpu.uclamp.min"  "$PLAY_UCLAMP_MIN"
+    wr "$CG/playback/memory.low"      "$PLAY_MEM_LOW"
+
+    # move all user processes from the root group to "system"
+    # (kernel threads cannot be moved and stay in the root group)
+    for pid in $(cat "$CG/cgroup.procs"); do
+        echo "$pid" > "$CG/system/cgroup.procs" 2>/dev/null
+    done
+}
+
+run() {
+    # first word must be an executable program or script
+    case "$1" in
+        */*) prog="$1" ;;
+        *)   prog=$(command -v -- "$1" 2>/dev/null) ;;
+    esac
+    case "$prog" in
+        /*|./*|../*) ;;
+        *) prog="" ;;
+    esac
+    if [ -z "$prog" ] || [ -d "$prog" ] || [ ! -x "$prog" ]; then
+        echo "error: '$1' is not an executable program or script" >&2
+        exit 127
+    fi
+
+    if in_playback; then
+        # already there (e.g. frontend restarted from within the playback group)
+        exec "$@"
+    fi
+    is_root || { echo "error: must be run as root to move into the playback cgroup" >&2; exit 1; }
+    [ -d "$CG/playback" ] || setup
+    echo $$ > "$CG/playback/cgroup.procs" || { echo "error: cannot join the playback cgroup" >&2; exit 1; }
+    ulimit -r "$PLAY_RTPRIO" 2>/dev/null
+    exec "$@"
+}
+
+status() {
+    if [ ! -d "$CG/playback" ]; then
+        echo "playback/system cgroups are not set up (run: $0 setup)"
+        return
+    fi
+    for g in playback system; do
+        echo "== $g (cpus: $(cat "$CG/$g/cpuset.cpus.effective" 2>/dev/null))"
+        for pid in $(cat "$CG/$g/cgroup.procs" 2>/dev/null); do
+            printf "  %6s %s\n" "$pid" "$(cat /proc/$pid/comm 2>/dev/null)"
+        done
+    done
+}
+
+case "$1" in
+    "")     status ;;
+    setup)  setup ;;
+    *)      run "$@" ;;
+esac
