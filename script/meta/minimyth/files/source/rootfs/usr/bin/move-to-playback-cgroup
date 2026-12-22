@@ -2,7 +2,7 @@
 #
 # move-to-playback-cgroup - isolate MythTV playback from the rest of the system
 #
-# Version: 1.1
+# Version: 1.8
 # Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
 # Purpose
@@ -15,38 +15,73 @@
 # the machine:
 #
 #   playback - mythfrontend and all of its children
-#   system   - everything else; daemons started before "setup", and anything
-#              they spawn later (e.g. shells started by telnetd), end up here
+#   system   - everything else; user processes present at "setup" and anything
+#              they start later (e.g. shells started by telnetd) end up here.
+#              Kernel threads (kswapd, rcu, kworkers, ...) stay in the root
+#              group and are never confined.
 #
-# What it does
-# ------------
-#   CPU cores   The system group is confined to SYS_CPUS (e.g. core 0), so
-#               background work can never occupy the cores used for decoding
-#               and rendering. Playback may use all cores (or PLAY_CPUS).
-#               isolcpus= is deliberately not used: it disables load balancing,
-#               which hurts the multi-threaded mythfrontend.
-#   CPU weight  cpu.weight 10000 for playback vs 10 for system, so on a shared
-#               core playback practically always wins.
-#   CPU freq    cpu.uclamp.min for playback keeps schedutil from clocking the
-#               CPU down under playback threads, without forcing the global
-#               "performance" governor.
-#   Memory      memory.low protects playback pages from reclaim. This matters
-#               with an NFS root: an evicted code page has to be read back over
-#               the network in the middle of playback.
-#   Block I/O   io.weight / io.bfq.weight (effective with the BFQ scheduler);
-#               of little importance with an NFS root.
-#   RT threads  RLIMIT_RTPRIO is raised before mythfrontend is started, so the
-#               MythTV "realtime priority threads" option can give SCHED_FIFO to
-#               its critical threads only. Running the whole mythfrontend as
-#               SCHED_FIFO is a bad idea: it could starve the kernel threads
-#               that receive the stream from the network.
+# Two board variants are detected automatically at "setup" (root file system
+# on NFS = booted from net):
+#
+#   booted from sd (with swap part)
+#     The board boots from an SD card that also holds a swap partition.
+#     zswap is used as a compressed RAM cache in front of the SD swap: pages
+#     are compressed in RAM first and only the coldest ones are written to the
+#     card. For the playback group zswap writeback is disabled, so mythfrontend
+#     pages are never written to (or read back from) the slow card; pages of
+#     the system group are written back as usual.
+#       zswap                     enabled, compressor zstd, max_pool_percent 25
+#       playback zswap writeback  0 (playback pages stay in RAM)
+#       vm.swappiness             100
+#       vm.page-cluster           3 (swap readahead helps on SD)
+#
+#   booted from net (no swap part)
+#     Network boot with an NFS root and swap on zram. zswap is disabled: in
+#     front of zram it would compress every page twice. A high swappiness
+#     moves anonymous pages to cheap zram instead of evicting file pages, which
+#     would have to be read again over NFS (often in the middle of playback).
+#       zswap                     disabled
+#       vm.swappiness             150
+#       vm.page-cluster           0 (no swap readahead on zram)
+#
+#   Both variants
+#       vm.watermark_scale_factor 125 (kswapd starts earlier, so playback
+#                                 threads rarely end up in direct reclaim)
+#       system group cores        one core away from core 0 (see "Choosing cores")
+#       system group cpu.weight   10, io.weight 10
+#       playback group cpus       all cores, cpu.weight 10000, io.weight 1000
+#       playback cpu.uclamp.min   50 (keeps the CPU clock up under playback)
+#       playback memory.low       650M (protects playback pages from reclaim)
+#       mythfrontend RLIMIT_RTPRIO 50 (for the MythTV realtime threads option)
+#
+#   The swap device itself (SD partition or zram) is created by the MiniMyth2
+#   boot scripts; setup only warns when the expected one is missing. zswap
+#   parameters are set at runtime (/sys/module/zswap/parameters), so no kernel
+#   command line change is needed. setup overrides the vm.* values above, so
+#   they do not need to be set in sysctl.conf.
+#
+# Why not something simpler
+# -------------------------
+#   isolcpus= disables load balancing, which hurts the multi-threaded
+#   mythfrontend. Running the whole mythfrontend as SCHED_FIFO could starve the
+#   kernel threads that receive the stream from the network; with the raised
+#   RLIMIT_RTPRIO the MythTV "realtime priority threads" option gives
+#   SCHED_FIFO to its critical threads only.
 #
 # Usage
 # -----
-#   move-to-playback-cgroup                    - show which processes are in which group
-#   move-to-playback-cgroup setup              - once at boot, before mythfrontend and the
-#                                                daemons are started
+#   move-to-playback-cgroup                    - version, author, detected variant,
+#                                                configured settings, a check of the
+#                                                live system against them and which
+#                                                processes are in which group;
+#                                                exit status 1 when a check fails
+#   move-to-playback-cgroup setup [sys_cpus]   - once at boot, before mythfrontend and
+#                                                the daemons are started
 #   move-to-playback-cgroup <program> [args]   - run <program> in the playback group
+#
+# sys_cpus (optional) sets the cores of the system group, in cpuset list
+# format, e.g. "setup 3", "setup 2-3", "setup 0,3". Without it the cores are
+# chosen automatically (see "Choosing cores").
 #
 # Anything other than "setup" is treated as a command line: its first word must
 # be an executable program or script (found in PATH or given as a path),
@@ -62,37 +97,79 @@
 #
 # Choosing cores
 # --------------
-#   4-core SoCs (RPi5, Amlogic S905/S4): SYS_CPUS="0", PLAY_CPUS="" (all cores)
-#   RK3588: SYS_CPUS="0-3" (A55 little cores), PLAY_CPUS="4-7" (A76 big cores)
+#   Default (no sys_cpus given): the system group gets one core, away from
+#   core 0, which on most ARM SoCs (e.g. Allwinner) handles all interrupts:
+#     4 or more cores -> 3
+#     3 cores         -> 2
+#     2 cores         -> 1 (the second core)
+#     1 core          -> 0 (shared; only the CPU weights separate the groups)
+#   Core numbers start at 0, as in /sys/devices/system/cpu.
+#   RK3588: "setup 0-3" (A55 little cores) together with PLAY_CPUS="4-7"
+#   (A76 big cores) is a good alternative.
 #
 # Kernel requirements
 # -------------------
 #   CONFIG_CGROUPS, CONFIG_CGROUP_SCHED, CONFIG_CPUSETS, CONFIG_MEMCG,
 #   CONFIG_UCLAMP_TASK, CONFIG_UCLAMP_TASK_GROUP, CONFIG_BLK_CGROUP,
+#   CONFIG_ZSWAP + CONFIG_CRYPTO_ZSTD (SD variant), CONFIG_ZRAM (net variant),
 #   optionally CONFIG_IOSCHED_BFQ + CONFIG_BFQ_GROUP_IOSCHED.
-#   A missing controller only produces a warning; the remaining settings are
+#   A missing feature only produces a warning; the remaining settings are
 #   still applied.
 #
 
+VERSION=1.8
+AUTHOR="Piotr Oniszczuk <piotr.oniszczuk@gmail.com>"
+
 # --- parameters --------------------------------------------------------------
 CG=/sys/fs/cgroup
-SYS_CPUS="0"            # cores for the rest of the system
+SYS_CPUS=""             # cores for the rest of the system; empty = automatic
 PLAY_CPUS=""            # empty = all cores; e.g. "4-7" on RK3588 = big cores
 SYS_CPU_WEIGHT=10       # 1..10000
 PLAY_CPU_WEIGHT=10000
 SYS_IO_WEIGHT=10        # 1..10000 (effective with BFQ)
 PLAY_IO_WEIGHT=1000
 PLAY_UCLAMP_MIN=50      # % - minimum utilization hint for playback tasks (schedutil)
-PLAY_MEM_LOW=256M       # playback memory protected from reclaim
+PLAY_MEM_LOW=650M       # playback memory protected from reclaim
 PLAY_RTPRIO=50          # RLIMIT_RTPRIO for mythfrontend (MythTV realtime threads)
+
+# booted from sd (with swap part)
+SD_ZSWAP_COMPRESSOR=zstd
+SD_ZSWAP_MAX_POOL=25    # % of RAM for the zswap pool
+SD_PLAY_ZSWAP_WRITEBACK=0   # 0 = playback pages stay in zswap (RAM), never written to SD
+SD_SWAPPINESS=100
+SD_PAGE_CLUSTER=3
+
+# booted from net (no swap part)
+NET_SWAPPINESS=150
+NET_PAGE_CLUSTER=0
+
+# both
+WATERMARK_SCALE=125
 # -----------------------------------------------------------------------------
 
 wr() {  # wr <file> <value> - write a value, warn on failure
     echo "$2" > "$1" 2>/dev/null || echo "warning: cannot set $1=$2" >&2
 }
 
+rd() {
+    cat "$1" 2>/dev/null
+}
+
+is_kthread() {  # PF_KTHREAD (0x00200000) in the flags field of /proc/<pid>/stat
+    f=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $7 }')
+    [ -n "$f" ] && [ $((f & 0x200000)) -ne 0 ]
+}
+
 is_root() {
     [ "$(id -u)" -eq 0 ]
+}
+
+is_netboot() {  # root file system on NFS?
+    awk '$2 == "/" && $3 ~ /^nfs/ { f = 1 } END { exit !f }' /proc/mounts
+}
+
+variant_name() {
+    if is_netboot; then echo "booted from net (no swap part)"; else echo "booted from sd (with swap part)"; fi
 }
 
 cg_mounted() {  # is a cgroup v2 file system mounted on $CG?
@@ -103,8 +180,46 @@ in_playback() {  # is the current process already in the playback group?
     grep -qx '0::/playback' /proc/self/cgroup 2>/dev/null
 }
 
+auto_sys_cpus() {
+    n=$(grep -c '^processor' /proc/cpuinfo)
+    [ "$n" -gt 0 ] 2>/dev/null || n=$(nproc 2>/dev/null || echo 1)
+    if [ "$n" -ge 4 ]; then echo 3; else echo $((n - 1)); fi
+}
+
+zswap_set() {  # zswap_set <param> <value>
+    wr "/sys/module/zswap/parameters/$1" "$2"
+}
+
+swap_profile() {
+    zram=$(sed -n '2,$p' /proc/swaps | awk '$1 ~ /zram/' | wc -l)
+    other=$(sed -n '2,$p' /proc/swaps | awk '$1 !~ /zram/' | wc -l)
+
+    echo "variant: $(variant_name)"
+    if is_netboot; then
+        [ -d /sys/module/zswap ] && zswap_set enabled N
+        wr /proc/sys/vm/swappiness   "$NET_SWAPPINESS"
+        wr /proc/sys/vm/page-cluster "$NET_PAGE_CLUSTER"
+        [ "$zram" -gt 0 ] || echo "note: zram swap not active yet (expected if zram-swap starts later)"
+    else
+        if [ -d /sys/module/zswap ]; then
+            zswap_set compressor       "$SD_ZSWAP_COMPRESSOR"
+            zswap_set max_pool_percent "$SD_ZSWAP_MAX_POOL"
+            zswap_set enabled          Y
+        else
+            echo "warning: kernel has no zswap (CONFIG_ZSWAP)" >&2
+        fi
+        wr /proc/sys/vm/swappiness   "$SD_SWAPPINESS"
+        wr /proc/sys/vm/page-cluster "$SD_PAGE_CLUSTER"
+        [ "$other" -gt 0 ] || echo "warning: no swap partition/file active - zswap has nothing to write back to" >&2
+        [ "$zram" -gt 0 ] && echo "warning: zram swap is active together with zswap (double compression)" >&2
+    fi
+    wr /proc/sys/vm/watermark_scale_factor "$WATERMARK_SCALE"
+}
+
 setup() {
     is_root || { echo "error: setup must be run as root" >&2; exit 1; }
+    [ -n "$1" ] && SYS_CPUS="$1"
+
     if ! cg_mounted; then
         mount -t cgroup2 none "$CG" || { echo "error: cgroup v2 not available at $CG" >&2; exit 1; }
     fi
@@ -116,7 +231,14 @@ setup() {
 
     mkdir -p "$CG/system" "$CG/playback"
 
+    swap_profile
+
     # system group
+    [ -z "$SYS_CPUS" ] && SYS_CPUS=$(auto_sys_cpus)
+    case "$SYS_CPUS" in
+        *[!0-9,-]*) echo "error: invalid sys_cpus '$SYS_CPUS' (use e.g. 3, 2-3, 0,3)" >&2; exit 1 ;;
+    esac
+    echo "system cgroup cores: $SYS_CPUS"
     wr "$CG/system/cpuset.cpus"  "$SYS_CPUS"
     wr "$CG/system/cpu.weight"   "$SYS_CPU_WEIGHT"
     wr "$CG/system/io.weight"    "default $SYS_IO_WEIGHT"
@@ -129,11 +251,26 @@ setup() {
     [ -e "$CG/playback/io.bfq.weight" ] && wr "$CG/playback/io.bfq.weight" "$PLAY_IO_WEIGHT"
     wr "$CG/playback/cpu.uclamp.min"  "$PLAY_UCLAMP_MIN"
     wr "$CG/playback/memory.low"      "$PLAY_MEM_LOW"
+    case "$(rd /sys/module/zswap/parameters/enabled)" in
+        Y|1) if [ -e "$CG/playback/memory.zswap.writeback" ]; then
+                 wr "$CG/playback/memory.zswap.writeback" "$SD_PLAY_ZSWAP_WRITEBACK"
+                 echo "zswap enabled: playback memory.zswap.writeback=$SD_PLAY_ZSWAP_WRITEBACK"
+             else
+                 echo "warning: zswap enabled, but the kernel has no memory.zswap.writeback" >&2
+             fi ;;
+    esac
 
-    # move all user processes from the root group to "system"
-    # (kernel threads cannot be moved and stay in the root group)
-    for pid in $(cat "$CG/cgroup.procs"); do
+    # move all user processes from the root group to "system"; kernel threads
+    # stay in the root group (many of them can be moved, but kswapd, rcu,
+    # kworkers etc. must not be confined to the system cores and weight)
+    for pid in $(rd "$CG/cgroup.procs"); do
+        is_kthread "$pid" && continue
         echo "$pid" > "$CG/system/cgroup.procs" 2>/dev/null
+    done
+
+    # repair: kernel threads moved to "system" by an older version go back to root
+    for pid in $(rd "$CG/system/cgroup.procs"); do
+        is_kthread "$pid" && echo "$pid" > "$CG/cgroup.procs" 2>/dev/null
     done
 }
 
@@ -163,21 +300,144 @@ run() {
     exec "$@"
 }
 
-status() {
-    if [ ! -d "$CG/playback" ]; then
-        echo "playback/system cgroups are not set up (run: $0 setup)"
+to_bytes() {  # to_bytes 650M -> 681574400
+    awk -v v="$1" 'BEGIN { n = v + 0; u = toupper(substr(v, length(v)))
+        if (u == "K") n *= 1024; else if (u == "M") n *= 1048576; else if (u == "G") n *= 1073741824
+        printf "%.0f", n }'
+}
+
+FAILS=0
+chk() {  # chk <description> <expected> <actual>
+    if [ "$2" = "$3" ]; then
+        printf "  OK    %-34s %s\n" "$1" "$3"
+    else
+        printf "  FAIL  %-34s %s (expected %s)\n" "$1" "${3:-<missing>}" "$2"
+        FAILS=$((FAILS + 1))
+    fi
+}
+cond() {  # cond <description> <0|1 ok> <text>
+    if [ "$2" = 1 ]; then printf "  OK    %-34s %s\n" "$1" "$3"
+    else printf "  FAIL  %-34s %s\n" "$1" "$3"; FAILS=$((FAILS + 1)); fi
+}
+
+check() {
+    zp=/sys/module/zswap/parameters
+    zram=$(sed -n '2,$p' /proc/swaps | awk '$1 ~ /zram/' | wc -l)
+    other=$(sed -n '2,$p' /proc/swaps | awk '$1 !~ /zram/' | wc -l)
+
+    echo "Checks:"
+    # memory / swap profile
+    if is_netboot; then
+        if [ -d /sys/module/zswap ]; then
+            case "$(rd $zp/enabled)" in N|0) ze=N ;; *) ze=Y ;; esac
+            chk "zswap enabled" N "$ze"
+        fi
+        cond "zram swap active" "$([ "$zram" -gt 0 ] && echo 1 || echo 0)" "$zram zram device(s)"
+        chk "vm.swappiness" "$NET_SWAPPINESS" "$(rd /proc/sys/vm/swappiness)"
+        chk "vm.page-cluster" "$NET_PAGE_CLUSTER" "$(rd /proc/sys/vm/page-cluster)"
+    else
+        cond "kernel zswap support" "$([ -d /sys/module/zswap ] && echo 1 || echo 0)" "$([ -d /sys/module/zswap ] && echo present || echo 'missing (CONFIG_ZSWAP)')"
+        if [ -d /sys/module/zswap ]; then
+            case "$(rd $zp/enabled)" in Y|1) ze=Y ;; *) ze=N ;; esac
+            chk "zswap enabled" Y "$ze"
+            chk "zswap compressor" "$SD_ZSWAP_COMPRESSOR" "$(rd $zp/compressor)"
+            chk "zswap max_pool_percent" "$SD_ZSWAP_MAX_POOL" "$(rd $zp/max_pool_percent)"
+        fi
+        cond "swap partition/file active" "$([ "$other" -gt 0 ] && echo 1 || echo 0)" "$other device(s)"
+        cond "no zram swap (with zswap)" "$([ "$zram" -eq 0 ] && echo 1 || echo 0)" "$zram zram device(s)"
+        chk "vm.swappiness" "$SD_SWAPPINESS" "$(rd /proc/sys/vm/swappiness)"
+        chk "vm.page-cluster" "$SD_PAGE_CLUSTER" "$(rd /proc/sys/vm/page-cluster)"
+    fi
+    chk "vm.watermark_scale_factor" "$WATERMARK_SCALE" "$(rd /proc/sys/vm/watermark_scale_factor)"
+
+    # cgroups
+    cond "cgroup v2 mounted" "$(cg_mounted && echo 1 || echo 0)" "$CG"
+    sc=$(rd "$CG/cgroup.subtree_control")
+    for c in cpu cpuset io memory; do
+        cond "controller $c enabled" "$(echo " $sc " | grep -qw "$c" && echo 1 || echo 0)" ""
+    done
+    if [ ! -d "$CG/playback" ] || [ ! -d "$CG/system" ]; then
+        cond "playback/system groups exist" 0 "not set up (run: $0 setup)"
         return
     fi
-    for g in playback system; do
-        echo "== $g (cpus: $(cat "$CG/$g/cpuset.cpus.effective" 2>/dev/null))"
-        for pid in $(cat "$CG/$g/cgroup.procs" 2>/dev/null); do
-            printf "  %6s %s\n" "$pid" "$(cat /proc/$pid/comm 2>/dev/null)"
-        done
+
+    chk "system cores" "${SYS_CPUS:-$(auto_sys_cpus)}" "$(rd $CG/system/cpuset.cpus)"
+    chk "system cpu.weight" "$SYS_CPU_WEIGHT" "$(rd $CG/system/cpu.weight)"
+    chk "playback cores" "${PLAY_CPUS:-$(rd $CG/cpuset.cpus.effective)}" "$(rd $CG/playback/cpuset.cpus.effective)"
+    chk "playback cpu.weight" "$PLAY_CPU_WEIGHT" "$(rd $CG/playback/cpu.weight)"
+    um=$(rd $CG/playback/cpu.uclamp.min)
+    chk "playback cpu.uclamp.min" "$PLAY_UCLAMP_MIN" "$([ -n "$um" ] && awk -v v="$um" 'BEGIN { printf "%g", v }')"
+    chk "playback memory.low" "$(to_bytes $PLAY_MEM_LOW)" "$(rd $CG/playback/memory.low)"
+    if ! is_netboot && [ "$ze" = Y ]; then
+        chk "playback memory.zswap.writeback" "$SD_PLAY_ZSWAP_WRITEBACK" "$(rd $CG/playback/memory.zswap.writeback)"
+    fi
+
+    kt=""; up=""
+    for pid in $(rd "$CG/system/cgroup.procs"); do
+        is_kthread "$pid" && kt="$kt $(rd /proc/$pid/comm)"
     done
+    cond "no kernel threads in system group" "$([ -z "$kt" ] && echo 1 || echo 0)" "${kt:-none}"
+    for pid in $(rd "$CG/cgroup.procs"); do
+        [ "$pid" = "$$" ] && continue
+        is_kthread "$pid" || up="$up $(rd /proc/$pid/comm)($pid)"
+    done
+    cond "no user processes left in root" "$([ -z "$up" ] && echo 1 || echo 0)" "${up:-none}"
+
+    mf=$(pidof mythfrontend 2>/dev/null | awk '{ print $1 }')
+    if [ -n "$mf" ]; then
+        cond "mythfrontend in playback group" "$(grep -qx '0::/playback' /proc/$mf/cgroup 2>/dev/null && echo 1 || echo 0)" "pid $mf: $(sed -n 's/^0:://p' /proc/$mf/cgroup)"
+        chk "mythfrontend RLIMIT_RTPRIO" "$PLAY_RTPRIO" "$(awk '/Max realtime priority/ { print $4 }' /proc/$mf/limits 2>/dev/null)"
+    else
+        echo "  INFO  mythfrontend is not running"
+    fi
+}
+
+show() {
+    echo "move-to-playback-cgroup $VERSION"
+    echo "Author: $AUTHOR"
+    echo
+    echo "Detected variant: $(variant_name)"
+    echo
+    echo "Settings (configured):"
+    echo "  booted from sd (with swap part):"
+    echo "    zswap                      enabled, $SD_ZSWAP_COMPRESSOR, max_pool_percent $SD_ZSWAP_MAX_POOL"
+    echo "    playback zswap writeback   $SD_PLAY_ZSWAP_WRITEBACK"
+    echo "    vm.swappiness              $SD_SWAPPINESS"
+    echo "    vm.page-cluster            $SD_PAGE_CLUSTER"
+    echo "  booted from net (no swap part):"
+    echo "    zswap                      disabled"
+    echo "    vm.swappiness              $NET_SWAPPINESS"
+    echo "    vm.page-cluster            $NET_PAGE_CLUSTER"
+    echo "  both:"
+    echo "    vm.watermark_scale_factor  $WATERMARK_SCALE"
+    echo "    system cores               ${SYS_CPUS:-auto ($(auto_sys_cpus))}"
+    echo "    system cpu/io weight       $SYS_CPU_WEIGHT / $SYS_IO_WEIGHT"
+    echo "    playback cores             ${PLAY_CPUS:-all}"
+    echo "    playback cpu/io weight     $PLAY_CPU_WEIGHT / $PLAY_IO_WEIGHT"
+    echo "    playback cpu.uclamp.min    $PLAY_UCLAMP_MIN"
+    echo "    playback memory.low        $PLAY_MEM_LOW"
+    echo "    mythfrontend RLIMIT_RTPRIO $PLAY_RTPRIO"
+    echo
+
+    check
+    echo
+    if [ "$FAILS" -eq 0 ]; then echo "All checks passed."
+    else echo "$FAILS check(s) failed."; fi
+
+    if [ -d "$CG/playback" ]; then
+        echo
+        for g in playback system; do
+            echo "== $g"
+            for pid in $(rd "$CG/$g/cgroup.procs"); do
+                printf "  %6s %s\n" "$pid" "$(rd /proc/$pid/comm)"
+            done
+        done
+    fi
+    [ "$FAILS" -eq 0 ]
 }
 
 case "$1" in
-    "")     status ;;
-    setup)  setup ;;
+    "")     show ;;
+    setup)  setup "$2" ;;
     *)      run "$@" ;;
 esac
