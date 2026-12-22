@@ -1,21 +1,34 @@
 
 Subject: [PATCH] Allwinner H616: enable emac1 support
 
+Enable EMAC1 and the EPHY co-packaged with the H616 family. Depending on the
+chip this is either an AC200 or an AC300, selected at runtime by bit 8 of the
+SID efuse word at 0x0300622c:
+
+ - AC200: set up over I2C (TWI3) in the SPL, the EPHY then answers on MDIO.
+ - AC300: the EPHY is not visible on MDIO until the AC300 is set up through
+   its control interface at MDIO address 0x10, so sun8i_emac does that before
+   connecting the EPHY. This is limited to EMAC1 with the AC300 efuse bit set,
+   as nothing answers at 0x10 on AC200 and probing would fail with -ENODEV.
+
+This replaces the separate "hack to make ac300 eth working" patch.
+
 Signed-off-by: James Hilliard <james.hilliard1@gmail.com>
 ---
- .../include/asm/arch-sunxi/clock_sun50i_h6.h  |  20 +++
- .../include/asm/arch-sunxi/cpu_sun50i_h6.h    |   1 +
- arch/arm/include/asm/arch-sunxi/i2c.h         |   3 +
- arch/arm/mach-sunxi/Kconfig                   |   9 ++
- arch/arm/mach-sunxi/board.c                   |   1 +
- arch/arm/mach-sunxi/clock_sun50i_h6.c         |   9 +-
- board/sunxi/board.c                           |  50 +++++-
- drivers/clk/sunxi/clk_h616.c                  |   2 +
- drivers/net/phy/phy.c                         | 150 ++++++++++++++++++
- drivers/net/sun8i_emac.c                      |  82 +++++++---
- drivers/pinctrl/sunxi/pinctrl-sunxi.c         |   2 +
- 11 files changed, 305 insertions(+), 24 deletions(-)
- 
+ arch/arm/include/asm/arch-sunxi/clock_sun50i_h6.h |   20 ++
+ arch/arm/include/asm/arch-sunxi/cpu_sun50i_h6.h   |    1 
+ arch/arm/include/asm/arch-sunxi/cpu_sunxi_ncat2.h |    1 
+ arch/arm/include/asm/arch-sunxi/i2c.h             |    3 
+ arch/arm/mach-sunxi/Kconfig                       |    9 +
+ arch/arm/mach-sunxi/board.c                       |    1 
+ arch/arm/mach-sunxi/clock_sun50i_h6.c             |    7 +
+ board/sunxi/board.c                               |   50 +++++++
+ drivers/clk/sunxi/clk_h616.c                      |    2 
+ drivers/net/phy/phy.c                             |  150 ++++++++++++++++++++++
+ drivers/net/sun8i_emac.c                          |   72 ++++++++++
+ drivers/pinctrl/sunxi/pinctrl-sunxi.c             |    2 
+ 12 files changed, 316 insertions(+), 2 deletions(-)
+
 
 diff --speed-large-files --no-dereference --minimal -Naur u-boot-2026.07/arch/arm/include/asm/arch-sunxi/clock_sun50i_h6.h u-boot-2026.07/arch/arm/include/asm/arch-sunxi/clock_sun50i_h6.h
 --- u-boot-2026.07/arch/arm/include/asm/arch-sunxi/clock_sun50i_h6.h	2026-07-07 01:50:43.000000000 +0200
@@ -416,124 +429,69 @@ diff --speed-large-files --no-dereference --minimal -Naur u-boot-2026.07/drivers
 diff --speed-large-files --no-dereference --minimal -Naur u-boot-2026.07/drivers/net/sun8i_emac.c u-boot-2026.07/drivers/net/sun8i_emac.c
 --- u-boot-2026.07/drivers/net/sun8i_emac.c	2026-07-07 01:50:43.000000000 +0200
 +++ u-boot-2026.07/drivers/net/sun8i_emac.c	2026-07-30 17:03:31.797212636 +0200
-@@ -9,7 +9,7 @@
-  * LABBE Corentin & Chen-Yu Tsai for Linux, THANKS!
-  *
- */
--
-+#define DEBUG
- #include <cpu_func.h>
- #include <log.h>
- #include <asm/cache.h>
-@@ -155,6 +155,7 @@
- 	u32 rx_currdescnum;
- 	u32 addr;
- 	u32 tx_slot;
-+	u32 reset_delays[3];
- 	bool use_internal_phy;
+@@ -130,6 +130,7 @@
+ 	uint			syscon_offset;
+ 	bool			soc_has_internal_phy;
+ 	bool			support_rmii;
++	bool			has_ac200_ac300_phy;
+ };
  
- 	const struct emac_variant *variant;
-@@ -180,8 +181,7 @@
- 
- static int sun8i_mdio_read(struct mii_dev *bus, int addr, int devad, int reg)
- {
--	struct udevice *dev = bus->priv;
--	struct emac_eth_dev *priv = dev_get_priv(dev);
-+	struct emac_eth_dev *priv = bus->priv;
- 	u32 mii_cmd;
- 	int ret;
- 
-@@ -214,8 +214,7 @@
- static int sun8i_mdio_write(struct mii_dev *bus, int addr, int devad, int reg,
- 			    u16 val)
- {
--	struct udevice *dev = bus->priv;
--	struct emac_eth_dev *priv = dev_get_priv(dev);
-+	struct emac_eth_dev *priv = bus->priv;
- 	u32 mii_cmd;
- 
- 	mii_cmd = (reg << MDIO_CMD_MII_PHY_REG_ADDR_SHIFT) &
-@@ -605,9 +604,7 @@
- 
- static int sun8i_mdio_reset(struct mii_dev *bus)
- {
--	struct udevice *dev = bus->priv;
--	struct emac_eth_dev *priv = dev_get_priv(dev);
--	struct sun8i_eth_pdata *pdata = dev_get_plat(dev);
-+	struct emac_eth_dev *priv = bus->priv;
- 	int ret;
- 
- 	if (!dm_gpio_is_valid(&priv->reset_gpio))
-@@ -618,39 +615,39 @@
- 	if (ret)
- 		return ret;
- 
--	udelay(pdata->reset_delays[0]);
-+	udelay(priv->reset_delays[0]);
- 
- 	ret = dm_gpio_set_value(&priv->reset_gpio, 1);
- 	if (ret)
- 		return ret;
- 
--	udelay(pdata->reset_delays[1]);
-+	udelay(priv->reset_delays[1]);
- 
- 	ret = dm_gpio_set_value(&priv->reset_gpio, 0);
- 	if (ret)
- 		return ret;
- 
--	udelay(pdata->reset_delays[2]);
-+	udelay(priv->reset_delays[2]);
- 
+ struct emac_dma_desc {
+@@ -344,10 +345,42 @@
  	return 0;
  }
  
--static int sun8i_mdio_init(const char *name, struct udevice *priv)
-+static int sun8i_mdio_init(const char *name, struct emac_eth_dev *priv)
++/*
++ * The H616 family is co-packaged with either an AC200 or an AC300 die which
++ * provides the EPHY wired to EMAC1. An efuse bit tells which one is present.
++ */
++#define H616_SID_EPHY_REG	0x0300622c
++#define H616_SID_EPHY_AC300	BIT(8)
++
++/* MDIO address of the AC300 control interface (not of the EPHY itself) */
++#define AC300_MDIO_ADDR		0x10
++
++static bool sun8i_emac_has_ac300(struct emac_eth_dev *priv)
++{
++	return priv->variant->has_ac200_ac300_phy &&
++	       (readl(H616_SID_EPHY_REG) & H616_SID_EPHY_AC300);
++}
++
+ static int sun8i_phy_init(struct emac_eth_dev *priv, void *dev)
  {
--	struct mii_dev *bus = mdio_alloc();
-+	priv->bus = mdio_alloc();
+ 	struct phy_device *phydev;
  
--	if (!bus) {
-+	if (!priv->bus) {
- 		debug("Failed to allocate MDIO bus\n");
- 		return -ENOMEM;
- 	}
++	/*
++	 * The AC300 EPHY only shows up on the MDIO bus after the AC300 has been
++	 * set up through its control interface, so this has to come first.
++	 * The AC200 was already set up over I2C in the SPL and has nothing at
++	 * this address.
++	 */
++	if (sun8i_emac_has_ac300(priv)) {
++		phydev = phy_connect(priv->bus, AC300_MDIO_ADDR, dev,
++				     priv->interface);
++		if (!phydev)
++			return -ENODEV;
++
++		phy_config(phydev);
++	}
++
++	/* Connect the EPHY (AC200/AC300) or the external PHY */
+ 	phydev = phy_connect(priv->bus, priv->phyaddr, dev, priv->interface);
+ 	if (!phydev)
+ 		return -ENODEV;
+@@ -709,6 +742,10 @@
  
--	bus->read = sun8i_mdio_read;
--	bus->write = sun8i_mdio_write;
--	snprintf(bus->name, sizeof(bus->name), name);
--	bus->priv = (void *)priv;
--	bus->reset = sun8i_mdio_reset;
-+	priv->bus->read = sun8i_mdio_read;
-+	priv->bus->write = sun8i_mdio_write;
-+	snprintf(priv->bus->name, sizeof(priv->bus->name), name);
-+	priv->bus->priv = (void *)priv;
-+	priv->bus->reset = sun8i_mdio_reset;
- 
--	return  mdio_register(bus);
-+	return  mdio_register(priv->bus);
- }
- 
- static int sun8i_eth_free_pkt(struct udevice *dev, uchar *packet,
-@@ -707,8 +704,15 @@
- 	if (priv->phy_reg)
- 		regulator_set_enable(priv->phy_reg, true);
- 
--	sun8i_mdio_init(dev->name, dev);
+ 	sun8i_mdio_init(dev->name, dev);
  	priv->bus = miiphy_get_dev_by_name(dev->name);
 +	if (!priv->bus) {
-+		ret = sun8i_mdio_init(dev->name, priv);
-+		if (ret)
-+			return ret;
-+		priv->bus = miiphy_get_dev_by_name(dev->name);
-+		if (!priv->bus)
-+			return -ENODEV;
++		printf("%s: failed to get MDIO bus\n", dev->name);
++		return -ENODEV;
 +	}
  
  	return sun8i_phy_init(priv, dev);
  }
-@@ -756,6 +760,29 @@
+@@ -756,6 +793,29 @@
  	return 0;
  }
  
@@ -563,7 +521,7 @@ diff --speed-large-files --no-dereference --minimal -Naur u-boot-2026.07/drivers
  static int sun8i_emac_eth_of_to_plat(struct udevice *dev)
  {
  	struct sun8i_eth_pdata *sun8i_pdata = dev_get_plat(dev);
-@@ -833,6 +860,10 @@
+@@ -833,6 +893,10 @@
  		ret = sun8i_handle_internal_phy(dev, priv);
  		if (ret)
  			return ret;
@@ -574,28 +532,20 @@ diff --speed-large-files --no-dereference --minimal -Naur u-boot-2026.07/drivers
  	}
  
  	priv->interface = pdata->phy_interface;
-@@ -864,6 +895,8 @@
- 		ret = fdtdec_get_int_array(gd->fdt_blob, dev_of_offset(dev),
- 					   "snps,reset-delays-us",
- 					   sun8i_pdata->reset_delays, 3);
-+		memcpy(priv->reset_delays, sun8i_pdata->reset_delays,
-+		       sizeof(priv->reset_delays));
- 	} else if (ret == -ENOENT) {
- 		ret = 0;
- 	}
-@@ -900,6 +933,11 @@
+@@ -900,6 +964,12 @@
  	.support_rmii		= true,
  };
  
 +static const struct emac_variant emac_variant_h616_1 = {
 +	.syscon_offset		= 0x34,
 +	.support_rmii		= true,
++	.has_ac200_ac300_phy	= true,
 +};
 +
  static const struct udevice_id sun8i_emac_eth_ids[] = {
  	{ .compatible = "allwinner,sun8i-a83t-emac",
  	  .data = (ulong)&emac_variant_a83t },
-@@ -913,6 +951,8 @@
+@@ -913,6 +983,8 @@
  	  .data = (ulong)&emac_variant_a64 },
  	{ .compatible = "allwinner,sun50i-h6-emac",
  	  .data = (ulong)&emac_variant_h6 },

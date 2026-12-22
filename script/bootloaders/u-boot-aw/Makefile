@@ -75,14 +75,6 @@ CATEGORIES   = bootloaders
 MASTER_SITES = https://github.com/u-boot/u-boot/archive/
 DISTFILES    = v$(GARVERSION).tar.gz
 
-# boards with ac300 emac1 requiring special ac300 eth code to
-# get working netbooting
-AC300_BOARDS = \
- x96_q_ddr3_defconfig \
- orangepi_zero2w_defconfig \
- vontar_h618_defconfig \
- transpeed-8k618-t_defconfig \
-
 PATCHFILES  += 0001-fix-compiling-clock_sun50i_h6.c.patch
 PATCHFILES  += 0002-my-boards-defconfigs-enable-overlays.patch
 # h6 boards related patches
@@ -94,12 +86,8 @@ PATCHFILES  += 0006-enable-beelink-gs1-netbooting.patch
 PATCHFILES  += 0007-unreliable-dram.patch
 PATCHFILES  += 0008-sunxi-add-led-on-at-poweron.patch
 PATCHFILES  += 0009-mtd-spi-nor-add-zbit-zb25vq128.patch
-# h616 emac1 support
-PATCHFILES  += 0010-sunsi-add-h616-internal-eth-phy-support-jameshilliard-ac300v4.patch
-ifneq ($(filter $(AC300_BOARDS),$(mm_U-BOOT_BOARD_DEFCONFIG)),)
-# hack to get eth working on ac300 boards
-PATCHFILES  += 0011-hack-to-make-ac300-eth-working.patch
-endif
+# h616 ac200/ac300 support
+PATCHFILES  += 0010-sunsi-add-h616-internal-eth-phy-support-v5.patch
 PATCHFILES  += 0012-pxe-add-support-http-https.patch
 # dtsi additions
 PATCHFILES  += 0140-sun50i-h616.dtsi-add-emac1-nodes.patch
