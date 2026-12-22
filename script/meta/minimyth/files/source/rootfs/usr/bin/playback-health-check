@@ -1,0 +1,374 @@
+#!/bin/sh
+#
+# playback-health-check - check a MiniMyth2 frontend for things that hurt playback smoothness
+#
+# Version: 1.5
+# Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+#
+# Purpose
+# -------
+# Run it while a video is playing. It reports in three parts:
+#
+#   1. Configuration  - cgroup isolation of mythfrontend (move-to-playback-cgroup),
+#                       realtime threads, cpufreq governor, swap/zram/zswap and VM
+#                       settings, PSI availability.
+#   2. Live sampling  - for N seconds (default 60) samples once a second:
+#                       pressure stall information (PSI) globally and for the
+#                       playback cgroup, per-core CPU load, CPU frequency, SoC
+#                       temperature, major page faults of mythfrontend, file
+#                       refaults (re-reads of evicted pages, i.e. NFS reads with
+#                       an NFS root), direct reclaim, swap traffic and network
+#                       drops.
+#                       Pressure is also logged per second for the playback
+#                       cgroup. Some stall is normal (mythfrontend threads also
+#                       wait for each other), so the typical (median) value is
+#                       shown as a baseline and only spikes are listed, with a
+#                       timestamp, so a visible stutter can be matched with its
+#                       cause (CPU, memory or I/O), page faults and NFS
+#                       retransmits. Per-core IRQ load and the busiest
+#                       processes of the system cgroup are shown as well.
+#   3. Kernel log     - messages that usually go together with stutter (NFS
+#                       server not responding, timeouts, throttling, underruns,
+#                       RCU stalls).
+#
+# Every finding is marked OK / WARN / INFO; a short summary is printed at the end.
+#
+# Usage
+# -----
+#   playback-health-check [seconds]
+#
+# Note: page faults and refaults are reported per cgroup (playback / system),
+# because a system-wide refault counter cannot tell whether playback was hit.
+#
+# Run as root (some files are readable by root only). Needs CONFIG_PSI for the
+# pressure figures; without it these checks are skipped.
+#
+
+DUR="${1:-60}"
+STALL_MS=50             # minimum playback stall (ms per second) reported as a spike
+SPIKE_X=3               # ... and at least SPIKE_X times the typical (median) value
+CG=/sys/fs/cgroup
+PCG="$CG/playback"
+TMP=$(mktemp -d /tmp/phc.XXXXXX) || exit 1
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+WARNS=0
+ok()   { echo "  OK    $*"; }
+warn() { echo "  WARN  $*"; WARNS=$((WARNS + 1)); }
+info() { echo "  INFO  $*"; }
+rd()   { cat "$1" 2>/dev/null; }
+
+case "$DUR" in ''|*[!0-9]*) echo "usage: $0 [seconds]" >&2; exit 1 ;; esac
+[ "$(id -u)" -eq 0 ] || echo "note: not running as root, some checks may be incomplete" >&2
+
+# Run the checker itself from the root cgroup: in the "system" group it would
+# be confined to the (often saturated) system cores and sample far too slowly.
+[ "$(id -u)" -eq 0 ] && [ -w "$CG/cgroup.procs" ] && echo $$ > "$CG/cgroup.procs" 2>/dev/null
+SELFCG=$(sed -n 's/^0:://p' /proc/$$/cgroup 2>/dev/null)
+
+MF=$(pidof mythfrontend 2>/dev/null | awk '{print $1}')
+[ -z "$MF" ] && MF=$(pgrep -o mythfrontend 2>/dev/null)
+
+# ---------------------------------------------------------------------------
+echo "== 1. Configuration"
+
+case "$SELFCG" in
+    /|"") ;;
+    *) warn "this checker runs in cgroup $SELFCG (not the root cgroup) - sampling may be slow and loads $SELFCG" ;;
+esac
+
+info "kernel: $(uname -r) $(uname -v | grep -o 'PREEMPT[_A-Z]*' | head -1)"
+uname -v | grep -q PREEMPT || warn "kernel is not preemptible (PREEMPT recommended)"
+
+if [ -z "$MF" ]; then
+    warn "mythfrontend is not running - start playback first for meaningful results"
+else
+    info "mythfrontend pid $MF"
+    if [ -d "$PCG" ]; then
+        if grep -qx '0::/playback' "/proc/$MF/cgroup" 2>/dev/null; then
+            ok "mythfrontend is in the playback cgroup"
+        else
+            warn "mythfrontend is NOT in the playback cgroup ($(rd /proc/$MF/cgroup))"
+        fi
+        info "playback: cpus=$(rd $PCG/cpuset.cpus.effective) cpu.weight=$(rd $PCG/cpu.weight) uclamp.min=$(rd $PCG/cpu.uclamp.min) memory.low=$(rd $PCG/memory.low) memory.current=$(rd $PCG/memory.current)"
+        info "system:   cpus=$(rd $CG/system/cpuset.cpus.effective) cpu.weight=$(rd $CG/system/cpu.weight)"
+        kt=""
+        for pid in $(rd "$CG/system/cgroup.procs"); do
+            f=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{ print $7 }')
+            [ -n "$f" ] && [ $((f & 0x200000)) -ne 0 ] && kt="$kt $(rd /proc/$pid/comm)"
+        done
+        if [ -n "$kt" ]; then
+            warn "kernel threads in the system cgroup (confined to its cores and weight):$kt"
+        else
+            ok "no kernel threads in the system cgroup"
+        fi
+        n=$(rd "$CG/cgroup.procs" | wc -l)
+        info "processes left in the root cgroup: $n (kernel threads are expected there)"
+    else
+        warn "playback cgroup not set up (move-to-playback-cgroup setup)"
+    fi
+
+    rt=$(rd "/proc/$MF/limits" | awk '/Max realtime priority/ {print $4}')
+    info "mythfrontend RLIMIT_RTPRIO: ${rt:-?}"
+    nrt=0
+    for t in /proc/$MF/task/*; do
+        # field 41 of stat = scheduling policy (1 = FIFO, 2 = RR); comm may contain spaces
+        pol=$(sed 's/.*) //' "$t/stat" 2>/dev/null | awk '{print $39}')
+        case "$pol" in 1|2) nrt=$((nrt + 1)) ;; esac
+    done
+    info "mythfrontend realtime threads: $nrt of $(ls -d /proc/$MF/task/* 2>/dev/null | wc -l)"
+fi
+
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$p" ] || continue
+    info "$(basename $p) (cpus $(rd $p/related_cpus)): governor=$(rd $p/scaling_governor) min=$(rd $p/scaling_min_freq) max=$(rd $p/scaling_max_freq) kHz"
+done
+
+sw=$(rd /proc/sys/vm/swappiness)
+swaps=$(sed -n '2,$p' /proc/swaps | awk '{ printf "%s(%s/%s kB) ", $1, $4, $3 }')
+info "swap: ${swaps:-none}"
+info "vm.swappiness=$sw vm.page-cluster=$(rd /proc/sys/vm/page-cluster) vm.watermark_scale_factor=$(rd /proc/sys/vm/watermark_scale_factor)"
+if echo "$swaps" | grep -q zram; then
+    [ "${sw:-60}" -ge 100 ] || warn "swap is on zram but vm.swappiness=$sw (100-150 recommended with zram)"
+    [ "$(rd /proc/sys/vm/page-cluster)" = 0 ] || warn "vm.page-cluster should be 0 with zram"
+    case "$(rd /sys/module/zswap/parameters/enabled)" in
+        Y|1) warn "zswap is enabled in front of zram (double compression)" ;;
+    esac
+fi
+
+if [ -r /proc/pressure/cpu ]; then ok "PSI available"; PSI=1
+else warn "PSI not available (CONFIG_PSI / psi=1) - pressure checks skipped"; PSI=0; fi
+
+grep -q ' / nfs' /proc/mounts && info "root file system is on NFS - page cache misses mean network reads"
+
+# ---------------------------------------------------------------------------
+echo
+echo "== 2. Live sampling ($DUR s) - keep the video playing"
+
+psitot() {  # psitot <file> - "some total" value (us)
+    awk '/^some/ { for (i = 1; i <= NF; i++) if ($i ~ /^total=/) { sub("total=", "", $i); print $i } }' "$1" 2>/dev/null
+}
+
+psi() {  # psi <file> - "some avg10" value
+    awk '/^some/ { for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) { sub("avg10=", "", $i); print $i } }' "$1" 2>/dev/null
+}
+
+snap() {
+    awk '{ print "uptime", $1 }' /proc/uptime
+    awk '/^cpu[0-9]/ { b = $2 + $3 + $4 + $7 + $8 + $9; t = b + $5 + $6; print $1 "_busy", b; print $1 "_total", t; print $1 "_irq", $7 + $8 }' /proc/stat
+    awk '$1 == "pgmajfault" || $1 == "workingset_refault_file" || $1 == "pswpin" || $1 == "pswpout" { print $1, $2 }
+         $1 ~ /^allocstall/ { a += $2 } END { print "allocstall", a + 0 }' /proc/vmstat
+    if [ "$PSI" = 1 ]; then
+        for r in cpu memory io; do
+            echo "g_psi_$r $(psi /proc/pressure/$r)"
+            if [ -r "$PCG/$r.pressure" ]; then
+                echo "p_psi_$r $(psi $PCG/$r.pressure)"
+                echo "ptot_$r $(psitot $PCG/$r.pressure)"
+            fi
+        done
+    fi
+    for g in playback system; do
+        awk -v g="$g" '$1 == "pgmajfault" || $1 == "workingset_refault_file" { print g "_" $1, $2 }' \
+            "$CG/$g/memory.stat" 2>/dev/null
+    done
+    awk '$1 == "low" || $1 == "high" || $1 == "max" || $1 == "oom_kill" { print "pev_" $1, $2 }' \
+        "$PCG/memory.events" 2>/dev/null
+    awk '$1 == "rpc" { print "nfs_rpc_calls", $2; print "nfs_rpc_retrans", $3 }' /proc/net/rpc/nfs 2>/dev/null
+    if [ -n "$MF" ] && [ -r "/proc/$MF/stat" ]; then
+        sed 's/.*) //' "/proc/$MF/stat" | awk '{ print "mf_majflt", $10; print "mf_ticks", $12 + $13 }'
+    fi
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -r "$p/scaling_cur_freq" ] && echo "freq_$(basename $p) $(rd $p/scaling_cur_freq)"
+    done
+    t=0
+    for z in /sys/class/thermal/thermal_zone*/temp; do
+        v=$(rd "$z"); [ -n "$v" ] && [ "$v" -gt "$t" ] && t=$v
+    done
+    echo "temp_max $t"
+    awk -F'[: ]+' 'NR > 2 && $2 != "lo" { d += $6; e += $5 } END { print "net_rxdrop", d + 0; print "net_rxerr", e + 0 }' /proc/net/dev
+    awk '{ s += ("0x" $2) + 0 } END { print "softnet_drop", s + 0 }' /proc/net/softnet_stat 2>/dev/null
+}
+
+sysprocs() {  # pid ticks comm for processes of the system cgroup
+    for pid in $(cat "$CG/system/cgroup.procs" 2>/dev/null); do
+        t=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{ print $12 + $13 }')
+        [ -n "$t" ] && echo "$pid $t $(tr ' ' '_' < /proc/$pid/comm 2>/dev/null)"
+    done
+}
+
+sysprocs > "$TMP/sys_first"
+snap > "$TMP/first"
+cp "$TMP/first" "$TMP/prev"
+: > "$TMP/acc"
+: > "$TMP/stalls"
+i=0
+while [ "$i" -lt "$DUR" ]; do
+    sleep 1
+    snap > "$TMP/cur"
+    # per interval: core load, max of gauges, min of frequencies
+    awk 'FNR == NR { p[$1] = $2; next }
+         { c[$1] = $2 }
+         END {
+           for (k in c) {
+             if (k ~ /_busy$/) { n = k; sub("_busy", "", n)
+               dt = c[n "_total"] - p[n "_total"]
+               if (dt > 0) { printf "load_%s %.0f\n", n, 100 * (c[k] - p[k]) / dt
+                             printf "irq_%s %.0f\n", n, 100 * (c[n "_irq"] - p[n "_irq"]) / dt } }
+             else if (k ~ /psi_|^temp_max/) print k, c[k]
+             else if (k ~ /^freq_/) print k, c[k]
+           }
+         }' "$TMP/prev" "$TMP/cur" >> "$TMP/acc"
+    # per-sample stall record for the playback cgroup:
+    # time interval cpu_ms mem_ms io_ms playback_majflt system_majflt nfs_retrans
+    awk -v ts="$(date +%T)" 'FNR == NR { p[$1] = $2; next } { c[$1] = $2 }
+         END {
+           if (!("ptot_cpu" in c)) exit
+           dt = c["uptime"] - p["uptime"]; if (dt <= 0) dt = 1
+           printf "%s %.1f %d %d %d %d %d %d\n", ts, dt,
+             (c["ptot_cpu"] - p["ptot_cpu"]) / 1000, (c["ptot_memory"] - p["ptot_memory"]) / 1000,
+             (c["ptot_io"] - p["ptot_io"]) / 1000,
+             c["playback_pgmajfault"] - p["playback_pgmajfault"], c["system_pgmajfault"] - p["system_pgmajfault"],
+             c["nfs_rpc_retrans"] - p["nfs_rpc_retrans"]
+         }' "$TMP/prev" "$TMP/cur" >> "$TMP/stalls"
+    cp "$TMP/cur" "$TMP/prev"
+    i=$((i + 1))
+    printf "\r  %d/%d s" "$i" "$DUR"
+done
+echo
+sysprocs > "$TMP/sys_last"
+
+# counters: totals over the whole run
+delta() { awk -v k="$1" 'FNR == NR { if ($1 == k) a = $2; next } $1 == k { print $2 - a }' "$TMP/first" "$TMP/cur"; }
+
+# gauges: max (min for frequencies), and number of seconds a core was saturated
+awk '{ k = $1; v = $2 + 0
+       if (!(k in mx) || v > mx[k]) mx[k] = v
+       if (!(k in mn) || v < mn[k]) mn[k] = v
+       if (k ~ /^load_/ && v >= 95) sat[k]++ }
+     END { for (k in mx) print k, mx[k], mn[k], sat[k] + 0 }' "$TMP/acc" | sort > "$TMP/gauges"
+
+g() { awk -v k="$1" -v f="$2" '$1 == k { print $f }' "$TMP/gauges"; }
+
+# PSI: share of time tasks were stalled on a resource
+if [ "$PSI" = 1 ]; then
+    for r in cpu memory io; do
+        gv=$(g g_psi_$r 2); pv=$(g p_psi_$r 2)
+        lim=5; [ "$r" = memory ] && lim=1
+        msg="PSI $r some avg10 max: global=${gv:-?}%"
+        [ -n "$pv" ] && msg="$msg playback=${pv}%"
+        chk=${pv:-$gv}
+        if awk -v v="${chk:-0}" -v l="$lim" 'BEGIN { exit !(v > l) }'; then
+            warn "$msg (above ${lim}% - tasks waited for $r)"
+        else
+            ok "$msg"
+        fi
+    done
+fi
+
+# CPU load per core
+awk '$1 ~ /^load_/ { sub("load_", "", $1); printf "%s max %s%%, saturated %ss; ", $1, $2, $4 }' "$TMP/gauges" > "$TMP/loads"
+info "core load: $(cat "$TMP/loads")"
+satmax=$(awk '$1 ~ /^load_/ && $4 > m { m = $4 } END { print m + 0 }' "$TMP/gauges")
+[ "$satmax" -gt 2 ] && warn "a core was at >=95% for $satmax s - possible CPU bottleneck"
+
+if [ -n "$MF" ]; then
+    # mythfrontend CPU time relative to elapsed time per core, both from the
+    # same clock (USER_HZ ticks), so CLK_TCK is not needed
+    mt=$(delta mf_ticks)
+    el=$(awk 'FNR == NR { if ($1 ~ /^cpu[0-9]+_total$/) a[$1] = $2; next }
+              $1 ~ /^cpu[0-9]+_total$/ { s += $2 - a[$1]; n++ } END { if (n) print s / n }' "$TMP/first" "$TMP/cur")
+    info "mythfrontend average CPU: $(awk -v t="${mt:-0}" -v e="${el:-0}" 'BEGIN { if (e > 0) printf "%.0f", 100 * t / e; else printf "?" }')% (100% = one core)"
+    mf=$(delta mf_majflt)
+    if [ "${mf:-0}" -gt 0 ]; then warn "mythfrontend major page faults: $mf (blocking reads from storage/NFS, first-time or re-read)"
+    else ok "mythfrontend major page faults: 0"; fi
+fi
+
+if [ -r "$PCG/memory.stat" ]; then
+    pm=$(delta playback_pgmajfault); pr=$(delta playback_workingset_refault_file)
+    sm=$(delta system_pgmajfault);   sr=$(delta system_workingset_refault_file)
+    if [ "${pr:-0}" -gt 0 ]; then warn "playback cgroup: file refaults=$pr major faults=$pm (playback pages were evicted and read again)"
+    else ok "playback cgroup: file refaults=0 major faults=${pm:-0}"; fi
+    info "system cgroup:   file refaults=${sr:-0} major faults=${sm:-0}"
+    pl=$(delta pev_low)
+    [ "${pl:-0}" -gt 0 ] && warn "playback memory.low was breached $pl time(s) - protection too low for this RAM size"
+else
+    rf=$(delta workingset_refault_file)
+    [ "${rf:-0}" -gt 0 ] && warn "file refaults: $rf (evicted file pages read again)" || ok "file refaults: 0"
+fi
+rt=$(delta nfs_rpc_retrans)
+[ -n "$rt" ] && { [ "$rt" -gt 0 ] && warn "NFS RPC retransmissions: $rt" || ok "NFS RPC retransmissions: 0 (calls: $(delta nfs_rpc_calls))"; }
+as=$(delta allocstall)
+[ "${as:-0}" -gt 0 ] && warn "direct reclaim stalls: $as (raise vm.watermark_scale_factor / memory.low)" || ok "direct reclaim stalls: 0"
+info "swap during run: in=$(delta pswpin) out=$(delta pswpout) pages, system major faults=$(delta pgmajfault)"
+
+for f in $(awk '$1 ~ /^freq_/ { print $1 }' "$TMP/gauges"); do
+    info "$(echo $f | sed 's/freq_//') frequency during run: min $(g $f 3) max $(g $f 2) kHz"
+done
+
+tm=$(g temp_max 2)
+if [ -n "$tm" ] && [ "$tm" -gt 0 ]; then
+    fdrop=$(awk '$1 ~ /^freq_/ && $3 < $2 { d = 1 } END { print d + 0 }' "$TMP/gauges")
+    if [ "$tm" -ge 80000 ] && [ "$fdrop" = 1 ]; then warn "max SoC temperature $((tm / 1000)) C and CPU frequency dropped - thermal throttling"
+    elif [ "$tm" -ge 80000 ]; then info "max SoC temperature $((tm / 1000)) C - close to throttling (frequency did not drop)"
+    else ok "max SoC temperature $((tm / 1000)) C"; fi
+fi
+
+nd=$(delta net_rxdrop); ne=$(delta net_rxerr); sd=$(delta softnet_drop)
+if [ "${nd:-0}" -gt 0 ] || [ "${ne:-0}" -gt 0 ] || [ "${sd:-0}" -gt 0 ]; then
+    warn "network: rx drops=$nd rx errors=$ne softnet drops=$sd"
+else
+    ok "network: no rx drops/errors"
+fi
+
+awk '$1 ~ /^irq_/ { sub("irq_", "", $1); printf "%s max %s%%; ", $1, $2 }' "$TMP/gauges" > "$TMP/irqs"
+info "irq+softirq load per core: $(cat "$TMP/irqs")"
+
+# busiest processes of the system cgroup (CPU share of one core)
+if [ -s "$TMP/sys_last" ]; then
+    el=$(awk 'FNR == NR { if ($1 ~ /^cpu[0-9]+_total$/) a[$1] = $2; next }
+              $1 ~ /^cpu[0-9]+_total$/ { s += $2 - a[$1]; n++ } END { if (n) print s / n }' "$TMP/first" "$TMP/cur")
+    awk -v e="${el:-0}" 'FNR == NR { a[$1] = $2; next }
+         ($1 in a) && e > 0 { d = $2 - a[$1]; if (d > 0) printf "%.0f %s(%s)\n", 100 * d / e, $3, $1 }' \
+        "$TMP/sys_first" "$TMP/sys_last" | sort -rn | head -5 |
+        awk '{ printf "%s %s%%; ", $2, $1 }' > "$TMP/top"
+    [ -s "$TMP/top" ] && info "busiest in system cgroup: $(cat "$TMP/top")"
+fi
+
+if [ -s "$TMP/stalls" ]; then
+    el=$(awk 'FNR == NR { if ($1 == "uptime") a = $2; next } $1 == "uptime" { printf "%.0f", $2 - a }' "$TMP/first" "$TMP/cur")
+    # stall rate per sample (ms per second), its median as the baseline
+    awk '{ printf "%.1f\n", ($3 + $4 + $5) / $2 }' "$TMP/stalls" | sort -n > "$TMP/rates"
+    med=$(awk '{ v[NR] = $1 } END { if (NR) print v[int((NR + 1) / 2)]; else print 0 }' "$TMP/rates")
+    thr=$(awk -v m="$med" -v x="$SPIKE_X" -v l="$STALL_MS" 'BEGIN { t = m * x; if (t < l) t = l; print t }')
+    info "typical playback stall: ${med} ms/s (normal contention between mythfrontend threads); spike threshold ${thr} ms/s"
+    info "$DUR samples took ${el}s"
+    awk -v t="$thr" '($3 + $4 + $5) / $2 > t' "$TMP/stalls" > "$TMP/spikes"
+    if [ -s "$TMP/spikes" ]; then
+        warn "playback stall spikes in $(wc -l < "$TMP/spikes") sample(s):"
+        echo "        time      interval  stall time within the interval"
+        awk '{ printf "        %s %5.1fs  cpu=%dms mem=%dms io=%dms  playback majflt=%d  system majflt=%d  nfs retrans=%d\n",
+               $1, $2, $3, $4, $5, $6, $7, $8 }' "$TMP/spikes"
+    else
+        ok "no playback stall spikes"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "== 3. Kernel log"
+dmesg 2>/dev/null | grep -iE 'not responding|timed out|timeout|throttl|underrun|xrun|rcu.*stall|hung task|soft lockup|oom' \
+    | grep -iv -e 'command line' -e 'watchdog enabled' | tail -15 > "$TMP/dmesg"
+if [ -s "$TMP/dmesg" ]; then
+    warn "suspicious kernel messages (last 15):"
+    sed 's/^/        /' "$TMP/dmesg"
+else
+    ok "no suspicious kernel messages"
+fi
+
+# ---------------------------------------------------------------------------
+echo
+if [ "$WARNS" -eq 0 ]; then
+    echo "== Summary: no problems found"
+else
+    echo "== Summary: $WARNS warning(s) - see WARN lines above"
+fi
