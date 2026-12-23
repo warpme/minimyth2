@@ -198,7 +198,27 @@ $(top_build)/image/rootfs: $(build_DESTDIR)$(build_rootdir) $(DESTDIR)$(rootdir)
 		cp -pdR $(DESTDIR)$(qt4prefix)/plugins/iconengines       $@~$(qt4prefix)/plugins ; \
 		cp -pdR $(DESTDIR)$(qt4prefix)/plugins/imageformats      $@~$(qt4prefix)/plugins ; \
 		cp -pdR $(DESTDIR)$(qt4prefix)/plugins/sqldrivers        $@~$(qt4prefix)/plugins ; \
-	 elif [ $(mm_QT_VERSION) = "qt6" ] ; then                                                  \
+	 elif [ $(mm_QT_VERSION) = "qt5" ] ; then                                                  \
+		echo "copy qt5 plugins"                                                          ; \
+		rm -rf   $@~$(qt5prefix)/plugins                                                 ; \
+		mkdir -p $@~$(qt5prefix)/plugins                                                 ; \
+		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/platforms        $@~$(qt5prefix)/plugins ; \
+		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/iconengines      $@~$(qt5prefix)/plugins ; \
+		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/imageformats     $@~$(qt5prefix)/plugins ; \
+		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/sqldrivers       $@~$(qt5prefix)/plugins ; \
+		if [ -e $(DESTDIR)$(qt5prefix)/plugins/xcbglintegrations ] ; then                  \
+			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/xcbglintegrations $@~$(qt5prefix)/plugins         ; \
+		fi                                                                                               ; \
+		if [ -e $(DESTDIR)$(qt5prefix)/plugins/egldeviceintegrations ] ; then                              \
+			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/egldeviceintegrations $@~$(qt5prefix)/plugins     ; \
+		fi                                                                                               ; \
+		if [ -e $(DESTDIR)$(qt5prefix)/plugins/platforminputcontexts ] ; then                              \
+			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/platforminputcontexts $@~$(qt5prefix)/plugins     ; \
+		fi                                                                                               ; \
+		if [ -e $(DESTDIR)$(qt5prefix)/plugins/wayland-shell-integration ] ; then                          \
+			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/wayland-shell-integration $@~$(qt5prefix)/plugins ; \
+		fi                                                                                               ; \
+	 else                                                                                      \
 		echo "copy qt6 plugins"                                                          ; \
 		rm -rf   $@~$(qt6prefix)/plugins                                                 ; \
 		mkdir -p $@~$(qt6prefix)/plugins                                                 ; \
@@ -226,26 +246,6 @@ $(top_build)/image/rootfs: $(build_DESTDIR)$(build_rootdir) $(DESTDIR)$(rootdir)
 		if [ -e $(DESTDIR)$(qt6prefix)/plugins/tls ] ; then                                \
 			cp -pdR $(DESTDIR)$(qt6prefix)/plugins/tls $@~$(qt6prefix)/plugins       ; \
 		fi                                                                               ; \
-	 else                                                                                      \
-		echo "copy qt5 plugins"                                                          ; \
-		rm -rf   $@~$(qt5prefix)/plugins                                                 ; \
-		mkdir -p $@~$(qt5prefix)/plugins                                                 ; \
-		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/platforms        $@~$(qt5prefix)/plugins ; \
-		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/iconengines      $@~$(qt5prefix)/plugins ; \
-		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/imageformats     $@~$(qt5prefix)/plugins ; \
-		cp -pdR  $(DESTDIR)$(qt5prefix)/plugins/sqldrivers       $@~$(qt5prefix)/plugins ; \
-		if [ -e $(DESTDIR)$(qt5prefix)/plugins/xcbglintegrations ] ; then                  \
-			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/xcbglintegrations $@~$(qt5prefix)/plugins         ; \
-		fi                                                                                               ; \
-		if [ -e $(DESTDIR)$(qt5prefix)/plugins/egldeviceintegrations ] ; then                              \
-			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/egldeviceintegrations $@~$(qt5prefix)/plugins     ; \
-		fi                                                                                               ; \
-		if [ -e $(DESTDIR)$(qt5prefix)/plugins/platforminputcontexts ] ; then                              \
-			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/platforminputcontexts $@~$(qt5prefix)/plugins     ; \
-		fi                                                                                               ; \
-		if [ -e $(DESTDIR)$(qt5prefix)/plugins/wayland-shell-integration ] ; then                          \
-			cp -pdR $(DESTDIR)$(qt5prefix)/plugins/wayland-shell-integration $@~$(qt5prefix)/plugins ; \
-		fi                                                                                               ; \
 	 fi
 	@if [ $(mm_SHELL) = "bash" ] ; then                           \
 		echo "setting bash as shell"                        ; \

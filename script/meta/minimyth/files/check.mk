@@ -141,8 +141,9 @@ mm-all:
 	done
 	@echo "    mm_QT_VERSION"
 	@for qt in $(mm_QT_VERSION) ; do \
-		if [ ! "$${qt}" = "qt5" ] && \
-		   [ ! "$${qt}" = "qt6" ] ; then \
+		if [ ! "$${qt}" = "qt5"    ] && \
+		   [ ! "$${qt}" = "qt6.11" ] && \
+		   [ ! "$${qt}" = "qt6.12" ] ; then \
 			echo " " ; \
 			echo "error: mm_QT_VERSION=\"$${qt}\" is an invalid value." ; \
 			echo " " ; \
