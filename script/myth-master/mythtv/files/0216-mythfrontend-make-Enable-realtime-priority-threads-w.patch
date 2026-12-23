@@ -1,0 +1,265 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 06a63849f0ac0851889512afb9390e1993db2db6 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 23 Dec 2026 11:33:49 +0100
+Subject: [PATCH] mythfrontend: make 'Enable realtime priority threads' work
+ again
+
+The RealtimePriority setting was still shown in the playback settings, but
+nothing read it any more, so playback never used realtime scheduling. The
+only remaining priority change, QThread::setPriority(TimeCriticalPriority)
+on the player thread, has no effect on Linux: Qt keeps SCHED_OTHER, whose
+priority range is 0..0.
+
+Add MThread::SetCurrentThreadRealtime(), which switches the calling thread
+to SCHED_RR with a given priority (or back to SCHED_OTHER with 0), and use
+it when RealtimePriority is enabled:
+
+ - audio output thread: SCHED_RR 10 for its whole life, as an audio
+   underrun is more noticeable than a late video frame,
+ - player thread: SCHED_RR 5 from StartPlaying() to StopPlaying(); it is
+   the UI thread, so it goes back to SCHED_OTHER for the menus.
+
+The decoder thread keeps normal scheduling: a long decode at realtime
+priority could starve other tasks on its core.
+
+A new thread inherits the scheduling policy of the thread that creates
+it, so threads started by the player thread during playback (e.g. the
+PosSaverPool worker) would become realtime too and stay so after playback.
+MThread::ThreadSetup() now switches such threads back to SCHED_OTHER;
+only threads that call SetCurrentThreadRealtime() run realtime.
+
+A non-root user needs RLIMIT_RTPRIO >= 10 (ulimit -r, limits.conf,
+prlimit). When the change fails, one warning per process is logged with
+the reason; playback continues with normal scheduling. Update the help
+text of the setting accordingly.
+---
+ mythtv/libs/libmythbase/mthread.cpp           | 67 +++++++++++++++++++
+ mythtv/libs/libmythbase/mthread.h             |  9 +++
+ .../libs/libmythtv/audio/audiooutputbase.cpp  |  6 ++
+ mythtv/libs/libmythtv/mythplayer.cpp          |  3 +
+ mythtv/libs/libmythtv/mythplayer.h            |  3 +
+ mythtv/libs/libmythtv/mythplayerui.cpp        |  8 +++
+ .../programs/mythfrontend/globalsettings.cpp  | 15 +++--
+ 7 files changed, 106 insertions(+), 5 deletions(-)
+
+diff --git a/mythtv/libs/libmythbase/mthread.cpp b/mythtv/libs/libmythbase/mthread.cpp
+index a0231aa..aebe69f 100644
+--- a/mythtv/libs/libmythbase/mthread.cpp
++++ b/mythtv/libs/libmythbase/mthread.cpp
+@@ -19,7 +19,15 @@
+  *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301 USA
+  */
+ 
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstring>
+ #include <iostream>
++#ifndef _WIN32
++#include <pthread.h>
++#include <sched.h>
++#endif
+ 
+ // Qt headers
+ #include <QStringList>
+@@ -205,6 +213,20 @@ void MThread::RunEpilog(void)
+ void MThread::ThreadSetup(const QString &name)
+ {
+     loggingRegisterThread(name);
++#if !defined(_WIN32) && !defined(Q_OS_ANDROID)
++    // A new thread inherits the scheduling policy of the thread that created
++    // it. Threads started from a realtime thread (e.g. a pool thread started
++    // by the player thread during playback) must not stay realtime: only
++    // threads that ask for it with SetCurrentThreadRealtime() should be.
++    int policy = SCHED_OTHER;
++    sched_param param {};
++    if (pthread_getschedparam(pthread_self(), &policy, &param) == 0 &&
++        (policy == SCHED_RR || policy == SCHED_FIFO))
++    {
++        param = sched_param {};
++        pthread_setschedparam(pthread_self(), SCHED_OTHER, &param);
++    }
++#endif
+ }
+ 
+ void MThread::ThreadCleanup(void)
+@@ -316,4 +338,49 @@ void MThread::setTerminationEnabled(bool enabled)
+     MThreadInternal::SetTerminationEnabled(enabled);
+ }
+ 
++bool MThread::SetCurrentThreadRealtime(int priority, const QString &name)
++{
++#if defined(_WIN32) || defined(Q_OS_ANDROID)
++    Q_UNUSED(priority);
++    Q_UNUSED(name);
++    return false;
++#else
++    int policy = SCHED_OTHER;
++    sched_param param {};
++    if (priority > 0)
++    {
++        policy = SCHED_RR;
++        param.sched_priority = std::clamp(priority,
++                                          sched_get_priority_min(SCHED_RR),
++                                          sched_get_priority_max(SCHED_RR));
++    }
++
++    int err = pthread_setschedparam(pthread_self(), policy, &param);
++    if (err != 0)
++    {
++        // Warn only once per process, not on every playback start
++        static std::atomic<bool> s_warned {false};
++        if (!s_warned.exchange(true))
++        {
++            LOG(VB_GENERAL, LOG_WARNING,
++                QString("%1 thread: cannot set %2 scheduling: %3%4")
++                .arg(name,
++                     priority > 0 ? QString("realtime (SCHED_RR %1)").arg(param.sched_priority)
++                                  : QString("normal (SCHED_OTHER)"),
++                     strerror(err),
++                     err == EPERM ? " - raise RLIMIT_RTPRIO (ulimit -r) for this user"
++                                  : ""));
++        }
++        return false;
++    }
++
++    LOG(VB_GENERAL, LOG_INFO,
++        QString("%1 thread: %2 scheduling")
++        .arg(name,
++             priority > 0 ? QString("realtime (SCHED_RR %1)").arg(param.sched_priority)
++                          : QString("normal (SCHED_OTHER)")));
++    return true;
++#endif
++}
++
+ /* vim: set expandtab tabstop=4 shiftwidth=4: */
+diff --git a/mythtv/libs/libmythbase/mthread.h b/mythtv/libs/libmythbase/mthread.h
+index 9f8141c..637378b 100644
+--- a/mythtv/libs/libmythbase/mthread.h
++++ b/mythtv/libs/libmythbase/mthread.h
+@@ -116,6 +116,15 @@ class MBASE_PUBLIC MThread
+     static void GetAllThreadNames(QStringList &list);
+     static void GetAllRunningThreadNames(QStringList &list);
+ 
++    /// \brief Change the scheduling policy of the calling thread.
++    /// \param priority > 0 switches to SCHED_RR with this priority,
++    ///        0 switches back to SCHED_OTHER.
++    /// \param name Thread description used in log messages.
++    /// \return true on success
++    /// \note A non-root process needs RLIMIT_RTPRIO >= priority
++    ///       (ulimit -r, limits.conf, prlimit) to use SCHED_RR.
++    static bool SetCurrentThreadRealtime(int priority, const QString &name);
++
+   protected:
+     /// \brief Runs the Qt event loop unless we have a QRunnable,
+     ///        in which case we run the runnable run instead.
+diff --git a/mythtv/libs/libmythtv/audio/audiooutputbase.cpp b/mythtv/libs/libmythtv/audio/audiooutputbase.cpp
+index 71a2e1e..2b4fcdf 100644
+--- a/mythtv/libs/libmythtv/audio/audiooutputbase.cpp
++++ b/mythtv/libs/libmythtv/audio/audiooutputbase.cpp
+@@ -2167,12 +2167,18 @@ void AudioOutputBase::Drain()
+     }
+ }
+ 
++// Realtime priority of the audio output thread: above the player thread,
++// as an audio underrun is more noticeable than a late video frame.
++static constexpr int kAudioRealtimePriority { 10 };
++
+ /**
+  * Main routine for the output thread
+  */
+ void AudioOutputBase::run(void)
+ {
+     RunProlog();
++    if (gCoreContext->GetBoolSetting("RealtimePriority", true))
++        MThread::SetCurrentThreadRealtime(kAudioRealtimePriority, "Audio output");
+     LOG(VB_AUDIO, LOG_INFO, LOC + QString("kickoffOutputAudioLoop: pid = %1").arg(getpid()));
+     OutputAudioLoop();
+     LOG(VB_AUDIO, LOG_INFO, LOC + "kickoffOutputAudioLoop exiting");
+diff --git a/mythtv/libs/libmythtv/mythplayer.cpp b/mythtv/libs/libmythtv/mythplayer.cpp
+index ecfe9b0..9b55720 100644
+--- a/mythtv/libs/libmythtv/mythplayer.cpp
++++ b/mythtv/libs/libmythtv/mythplayer.cpp
+@@ -946,6 +946,9 @@ void MythPlayer::StopPlaying()
+ {
+     LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("StopPlaying - begin"));
+     m_playerThread->setPriority(QThread::NormalPriority);
++    // the player thread is the UI thread: back to normal scheduling for menus
++    if (m_playerThreadRealtime && is_current_thread(m_playerThread))
++        m_playerThreadRealtime = !MThread::SetCurrentThreadRealtime(0, "Player");
+ #ifdef Q_OS_ANDROID
+     setpriority(PRIO_PROCESS, m_playerThreadId, 0);
+ #endif
+diff --git a/mythtv/libs/libmythtv/mythplayer.h b/mythtv/libs/libmythtv/mythplayer.h
+index c5563e2..3f79a05 100644
+--- a/mythtv/libs/libmythtv/mythplayer.h
++++ b/mythtv/libs/libmythtv/mythplayer.h
+@@ -375,6 +375,9 @@ class MTV_PUBLIC MythPlayer : public QObject
+     PlayerContext   *m_playerCtx          {nullptr};
+     MythDecoderThread* m_decoderThread    {nullptr};
+     QThread         *m_playerThread       {nullptr};
++    bool             m_playerThreadRealtime {false};
++    // Realtime (SCHED_RR) priority of the player thread during playback
++    static constexpr int kPlayerRealtimePriority { 5 };
+ #ifdef Q_OS_ANDROID
+     int            m_playerThreadId       {0};
+ #endif
+diff --git a/mythtv/libs/libmythtv/mythplayerui.cpp b/mythtv/libs/libmythtv/mythplayerui.cpp
+index eef9e15..ce559b3 100644
+--- a/mythtv/libs/libmythtv/mythplayerui.cpp
++++ b/mythtv/libs/libmythtv/mythplayerui.cpp
+@@ -99,6 +99,14 @@ bool MythPlayerUI::StartPlaying()
+     VideoStart();
+ 
+     m_playerThread->setPriority(QThread::TimeCriticalPriority);
++    // QThread priorities have no effect with SCHED_OTHER on Linux, so use
++    // realtime scheduling when enabled (needs RLIMIT_RTPRIO for non-root)
++    if (gCoreContext->GetBoolSetting("RealtimePriority", true) &&
++        is_current_thread(m_playerThread))
++    {
++        m_playerThreadRealtime =
++            MThread::SetCurrentThreadRealtime(kPlayerRealtimePriority, "Player");
++    }
+ #ifdef Q_OS_ANDROID
+     setpriority(PRIO_PROCESS, m_playerThreadId, -20);
+ #endif
+diff --git a/mythtv/programs/mythfrontend/globalsettings.cpp b/mythtv/programs/mythfrontend/globalsettings.cpp
+index 91e6e1e..b547455 100644
+--- a/mythtv/programs/mythfrontend/globalsettings.cpp
++++ b/mythtv/programs/mythfrontend/globalsettings.cpp
+@@ -3603,11 +3603,16 @@ static HostCheckBoxSetting *RealtimePriority()
+ 
+     gc->setLabel(PlaybackSettings::tr("Enable realtime priority threads"));
+ 
+-    gc->setHelpText(PlaybackSettings::tr("When running mythfrontend with root "
+-                                         "privileges, some threads can be "
+-                                         "given enhanced priority. Disable "
+-                                         "this if MythFrontend freezes during "
+-                                         "video playback."));
++    gc->setHelpText(PlaybackSettings::tr("Run the audio output thread and "
++                                         "the player thread with realtime "
++                                         "(SCHED_RR) priority during playback. "
++                                         "Needs root privileges or a "
++                                         "realtime priority limit "
++                                         "(RLIMIT_RTPRIO, ulimit -r) of at "
++                                         "least 10 for the user running "
++                                         "mythfrontend. Disable this if "
++                                         "MythFrontend freezes during video "
++                                         "playback."));
+     gc->setValue(true);
+ 
+     return gc;
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
