@@ -1,0 +1,247 @@
+#!/bin/sh
+#
+# judder-analyze - find the source of judder in a mythfrontend playback log
+#
+# Version: 1.3
+# Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+#
+# Judder (uneven motion without a stall) means frames are not shown at an
+# even pace: a frame is shown twice, one is skipped, or A/V sync moves the
+# video clock. MythTV logs every displayed frame with the verbose mask
+# "playback,timestamp" (mythfrontend -v playback,timestamp, or at runtime via
+# the network control port: "set verbose general,playback,timestamp"). This
+# script reads such a log and reports:
+#   - the frame interval of the video and the pace at which frames were due
+#   - frames due late or early by more than half an interval, frames handled
+#     late, dropped frames, A/V sync corrections, resets and discontinuities
+#   - bursts: runs of seconds with dropped frames (the chain could not keep
+#     up for a while - GPU/deinterlacer/decoder speed, clock ramp-up)
+#   - the worst seconds, by dropped and late frames
+#   - periodic events: isolated late frames that repeat at a fixed interval
+#     (a timer in mythfrontend or a periodic job elsewhere)
+#   - the first events, with time stamps to match what you saw
+#
+# Usage: judder-analyze [-a] [log]
+#   log  mythfrontend log, default /var/log/mythfrontend.log
+#   -a   list all events, not only the first 40
+#
+# When the log has no per-frame lines, the script offers to enable the
+# logging in the running mythfrontend (network control port 6546, must be
+# enabled in mythfrontend settings). After the analysis it offers to empty
+# the log, so the next run analyses only new playback.
+#
+# Lines from the MythTV log are matched by their text; written for the AVSync
+# messages of MythTV master (v37-Pre).
+#
+
+VERSION=1.3
+AUTHOR="Piotr Oniszczuk <piotr.oniszczuk@gmail.com>"
+DEFLOG=/var/log/mythfrontend.log
+NCPORT=6546
+VERBOSE_MASK=general,playback,timestamp
+
+ask() {  # ask <question> - true only for "y"
+    printf "%s [y/N] " "$1"
+    { read -r ans < /dev/tty; } 2>/dev/null || { echo; return 1; }
+    [ "$ans" = y ] || [ "$ans" = Y ]
+}
+
+enable_logging() {  # set the verbose mask of the running mythfrontend
+    if ! pidof mythfrontend > /dev/null 2>&1; then
+        echo "mythfrontend is not running - start it with -v $VERBOSE_MASK"
+        return 1
+    fi
+    if ! command -v nc > /dev/null 2>&1; then
+        echo "nc not found - start mythfrontend with -v $VERBOSE_MASK"
+        return 1
+    fi
+    r=$( { printf 'set verbose %s\r\n' "$VERBOSE_MASK"; sleep 1; printf 'exit\r\n'; } |
+         nc -w 3 127.0.0.1 "$NCPORT" 2>/dev/null | tr -d '\r' | grep -E 'OK|Failed|ERROR|Filter')
+    if echo "$r" | grep -q '^OK'; then
+        echo "logging enabled:"
+        echo "$r" | sed 's/^/  /'
+        echo "now play the video showing the judder, then run $0 again"
+    else
+        echo "could not change logging via network control port $NCPORT${r:+: $r}"
+        echo "enable \"Network Remote Control interface\" in mythfrontend settings,"
+        echo "or start mythfrontend with -v $VERBOSE_MASK"
+        return 1
+    fi
+}
+
+echo "judder-analyze $VERSION"
+echo "Author: $AUTHOR"
+echo
+
+ALL=0
+[ "$1" = "-a" ] && { ALL=1; shift; }
+case "$1" in -h|--help) sed -n '/^# Usage/,/^# Lines from/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+if [ -n "$1" ]; then
+    LOG="$1"
+    [ -r "$LOG" ] || { echo "error: cannot read log file $LOG" >&2; exit 1; }
+elif [ -r "$DEFLOG" ]; then
+    LOG="$DEFLOG"
+else
+    echo "log file $DEFLOG is missing"
+    echo "give the mythfrontend log to analyse as a parameter: $0 [-a] <log>"
+    exit 1
+fi
+echo "log: $LOG ($(wc -l < "$LOG") lines)"
+echo
+
+if ! grep -q 'AVSync: A/V timecodes' "$LOG"; then
+    echo "the log has no per-frame AVSync lines: mythfrontend does not log with"
+    echo "\"playback,timestamp\" (or nothing was played since the log was emptied)"
+    if ask "enable this logging in the running mythfrontend now?"; then
+        enable_logging
+    fi
+    exit 1
+fi
+
+# no user-defined awk functions and no "name (" sequences: older busybox awk
+# fails on both
+awk -v all="$ALL" '
+{
+    # seconds of the day from "HH:MM:SS.ffffff" in field 2
+    t = -1
+    if (split($2, hms, ":") == 3) t = hms[1] * 3600 + hms[2] * 60 + hms[3]
+    sec = substr($2, 1, 8)
+}
+/AVSync: A\/V timecodes/ {
+    fi = 0; un = 0; ud = 0; aa = 0
+    for (i = 1; i <= NF; i++) {
+        if ($i ~ /^frameinterval=/) { v = $i; sub(/frameinterval=/, "", v); fi = v + 0 }
+        if ($i ~ /^unow=/)          { v = $i; sub(/unow=/, "", v); un = v + 0 }
+        if ($i ~ /^udue=/)          { v = $i; sub(/udue=/, "", v); ud = v + 0 }
+        if ($i ~ /^audioadj=/)      { v = $i; sub(/audioadj=/, "", v); aa = v + 0 }
+    }
+    n++
+    if (fi > 0) fis[fi]++
+    if (!(sec in seen)) { seen[sec] = 1; secs[++nsec] = sec }
+    frames[sec]++
+    if (n > 1 && ud > 0 && pud > 0 && fi > 0) {
+        d = ud - pud
+        r = d / fi
+        if (r < 0.5) {
+            early++
+            ev[++ne] = $2 " due spacing " int(d / 1000) " ms (interval " int(fi / 1000) " ms) - frame due too early"
+        } else if (r > 1.5) {
+            late++; gaps[sec]++
+            ev[++ne] = $2 " due spacing " int(d / 1000) " ms (interval " int(fi / 1000) " ms) - gap of " sprintf("%.1f", r) " intervals"
+        } else ok++
+    }
+    if (ud > 0 && un > 0 && fi > 0) {
+        lt = un - ud
+        if (lt > fi / 2) {
+            lates++; lsec[sec]++
+            lt_t[++nlt] = t
+            ev[++ne] = $2 " frame handled " int(lt / 1000) " ms after it was due"
+        }
+    }
+    if (aa > maxaa) maxaa = aa
+    if (aa < minaa) minaa = aa
+    pud = ud
+    next
+}
+/AVSync: Dropping frame/ {
+    drop++; dsec[sec]++
+    if (!(sec in seen)) { seen[sec] = 1; secs[++nsec] = sec }
+    ev[++ne] = $2 " " substr($0, index($0, "AVSync:"))
+    next
+}
+/AVSync: Dropping short frame/      { sdrop++; next }
+/AVSync: Audio (ahead|behind) by/   { corr++;  ev[++ne] = $2 " " substr($0, index($0, "AVSync:")); next }
+/AVSync: Resetting/                 { reset++; ev[++ne] = $2 " " substr($0, index($0, "AVSync:")); next }
+/AVSync: (Video timecode discontinuity|Audio timecode jump)/ { disc++; ev[++ne] = $2 " " substr($0, index($0, "AVSync:")); next }
+/ALSA:.*(underrun|xrun)/            { xrun++;  ev[++ne] = $2 " " substr($0, index($0, "ALSA:")); next }
+END {
+    if (n == 0) exit 1
+    dur = nsec
+    printf "frames analysed: %d in %d s\n", n, dur
+    printf "frame interval(s) in log: "
+    for (f in fis) printf "%d ms (%d frames, %.2f fps) ", f / 1000, fis[f], 1000000 / f
+    print ""
+    printf "even pace: %d   gaps (>1.5 intervals): %d   too early (<0.5): %d   handled late (>0.5 interval): %d\n", ok, late + 0, early + 0, lates + 0
+    printf "dropped frames: %d (short: %d)   A/V corrections: %d   resets: %d   discontinuities: %d   ALSA xruns: %d\n", drop + 0, sdrop + 0, corr + 0, reset + 0, disc + 0, xrun + 0
+    printf "audio adjustment range: %d .. %d ms\n", minaa, maxaa
+
+    # bursts: consecutive seconds with dropped frames
+    print ""
+    print "bursts of dropped frames (consecutive seconds with drops):"
+    nb = 0; bs = ""; bd = 0; bl = 0; bn = 0; inb = 0
+    for (i = 1; i <= nsec + 1; i++) {
+        s = ""
+        if (i <= nsec) s = secs[i]
+        if (s != "" && dsec[s] > 0) {
+            if (!inb) { inb = 1; bs = s; bd = 0; bl = 0; bn = 0 }
+            bd += dsec[s]; bl += lsec[s]; bn++; be = s
+        } else if (inb) {
+            inb = 0; nb++
+            if (bn > 1 || bd > 2) printf "  %s - %s  %2d s  dropped %3d  late %4d\n", bs, be, bn, bd, bl
+            else single++
+        }
+    }
+    if (nb == 0) print "  none"
+    else if (single > 0) printf "  (+ %d single seconds with 1-2 dropped frames)\n", single
+
+    # worst seconds
+    print ""
+    print "worst seconds (dropped / late / gaps / frames):"
+    nw = 0
+    for (k = 1; k <= 10; k++) {
+        best = ""; bscore = 0
+        for (i = 1; i <= nsec; i++) {
+            s = secs[i]
+            if (s in used) continue
+            score = dsec[s] * 10 + lsec[s]
+            if (score > bscore) { bscore = score; best = s }
+        }
+        if (best == "") break
+        used[best] = 1; nw++
+        printf "  %s  dropped %3d  late %3d  gaps %3d  frames %3d\n", best, dsec[best], lsec[best], gaps[best], frames[best]
+    }
+    if (nw == 0) print "  none"
+
+    # periodic isolated late frames: no other late frame within 0.5 s
+    niso = 0
+    for (i = 1; i <= nlt; i++) {
+        iso = 1
+        if (i > 1 && lt_t[i] - lt_t[i - 1] < 0.5) iso = 0
+        if (i < nlt && lt_t[i + 1] - lt_t[i] < 0.5) iso = 0
+        if (iso && lt_t[i] >= 0) iso_t[++niso] = lt_t[i]
+    }
+    print ""
+    printf "isolated late frames: %d", niso
+    if (niso >= 4) {
+        for (i = 2; i <= niso; i++) {
+            d = iso_t[i] - iso_t[i - 1]
+            if (d < 0) d += 86400
+            b = int(d * 2 + 0.5) / 2          # 0.5 s buckets
+            if (b >= 1) hist[b]++
+        }
+        pb = 0; pc = 0
+        for (b in hist) if (hist[b] > pc) { pc = hist[b]; pb = b }
+        if (pc >= 3 && pc * 100 / (niso - 1) >= 30)
+            printf " - periodic: every %.1f s (%d of %d intervals)", pb, pc, niso - 1
+        else
+            printf " - no clear period"
+    }
+    print ""
+
+    if (ne > 0) {
+        print ""
+        lim = 40; if (all) lim = ne
+        printf "events (time stamps match the log)%s:\n", all ? "" : ", first 40"
+        for (i = 1; i <= ne && i <= lim; i++) print "  " ev[i]
+        if (ne > lim) printf "  ... %d more (use -a to list all)\n", ne - lim
+    }
+}' "$LOG"
+
+echo
+if ask "empty $LOG now (next run analyses only new playback)?"; then
+    if command -v truncate > /dev/null 2>&1; then truncate -s 0 "$LOG"; else : > "$LOG"; fi &&
+        echo "$LOG emptied"
+else
+    echo "$LOG left unchanged"
+fi
