@@ -2,7 +2,7 @@
 #
 # playback-health-check - check a MiniMyth2 frontend for things that hurt playback smoothness
 #
-# Version: 1.5
+# Version: 2.0
 # Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
 # Purpose
@@ -91,6 +91,7 @@ else
             warn "mythfrontend is NOT in the playback cgroup ($(rd /proc/$MF/cgroup))"
         fi
         info "playback: cpus=$(rd $PCG/cpuset.cpus.effective) cpu.weight=$(rd $PCG/cpu.weight) uclamp.min=$(rd $PCG/cpu.uclamp.min) memory.low=$(rd $PCG/memory.low) memory.current=$(rd $PCG/memory.current)"
+        [ -r "$PCG/memory.zswap.writeback" ] && info "playback: memory.zswap.writeback=$(rd $PCG/memory.zswap.writeback) memory.zswap.current=$(rd $PCG/memory.zswap.current)"
         info "system:   cpus=$(rd $CG/system/cpuset.cpus.effective) cpu.weight=$(rd $CG/system/cpu.weight)"
         kt=""
         for pid in $(rd "$CG/system/cgroup.procs"); do
@@ -153,40 +154,64 @@ psi() {  # psi <file> - "some avg10" value
     awk '/^some/ { for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) { sub("avg10=", "", $i); print $i } }' "$1" 2>/dev/null
 }
 
+# static list of files read by every sample (built once, no forks per sample)
+FREQS=""
+for p in /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq; do [ -r "$p" ] && FREQS="$FREQS $p"; done
+TEMPS=""
+for z in /sys/class/thermal/thermal_zone*/temp; do [ -r "$z" ] && TEMPS="$TEMPS $z"; done
+
 snap() {
-    awk '{ print "uptime", $1 }' /proc/uptime
-    awk '/^cpu[0-9]/ { b = $2 + $3 + $4 + $7 + $8 + $9; t = b + $5 + $6; print $1 "_busy", b; print $1 "_total", t; print $1 "_irq", $7 + $8 }' /proc/stat
-    awk '$1 == "pgmajfault" || $1 == "workingset_refault_file" || $1 == "pswpin" || $1 == "pswpout" { print $1, $2 }
-         $1 ~ /^allocstall/ { a += $2 } END { print "allocstall", a + 0 }' /proc/vmstat
+    # one awk for all sources: forking dozens of processes per second would
+    # itself load the CPU and distort the core load figures
+    f="/proc/uptime /proc/stat /proc/vmstat /proc/net/dev"
+    [ -r /proc/net/softnet_stat ] && f="$f /proc/net/softnet_stat"
+    [ -r /proc/net/rpc/nfs ] && f="$f /proc/net/rpc/nfs"
     if [ "$PSI" = 1 ]; then
-        for r in cpu memory io; do
-            echo "g_psi_$r $(psi /proc/pressure/$r)"
-            if [ -r "$PCG/$r.pressure" ]; then
-                echo "p_psi_$r $(psi $PCG/$r.pressure)"
-                echo "ptot_$r $(psitot $PCG/$r.pressure)"
-            fi
-        done
+        f="$f /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io"
+        for r in cpu memory io; do [ -r "$PCG/$r.pressure" ] && f="$f $PCG/$r.pressure"; done
     fi
-    for g in playback system; do
-        awk -v g="$g" '$1 == "pgmajfault" || $1 == "workingset_refault_file" { print g "_" $1, $2 }' \
-            "$CG/$g/memory.stat" 2>/dev/null
-    done
-    awk '$1 == "low" || $1 == "high" || $1 == "max" || $1 == "oom_kill" { print "pev_" $1, $2 }' \
-        "$PCG/memory.events" 2>/dev/null
-    awk '$1 == "rpc" { print "nfs_rpc_calls", $2; print "nfs_rpc_retrans", $3 }' /proc/net/rpc/nfs 2>/dev/null
-    if [ -n "$MF" ] && [ -r "/proc/$MF/stat" ]; then
-        sed 's/.*) //' "/proc/$MF/stat" | awk '{ print "mf_majflt", $10; print "mf_ticks", $12 + $13 }'
-    fi
-    for p in /sys/devices/system/cpu/cpufreq/policy*; do
-        [ -r "$p/scaling_cur_freq" ] && echo "freq_$(basename $p) $(rd $p/scaling_cur_freq)"
-    done
-    t=0
-    for z in /sys/class/thermal/thermal_zone*/temp; do
-        v=$(rd "$z"); [ -n "$v" ] && [ "$v" -gt "$t" ] && t=$v
-    done
-    echo "temp_max $t"
-    awk -F'[: ]+' 'NR > 2 && $2 != "lo" { d += $6; e += $5 } END { print "net_rxdrop", d + 0; print "net_rxerr", e + 0 }' /proc/net/dev
-    awk '{ s += ("0x" $2) + 0 } END { print "softnet_drop", s + 0 }' /proc/net/softnet_stat 2>/dev/null
+    for g in playback system; do [ -r "$CG/$g/memory.stat" ] && f="$f $CG/$g/memory.stat"; done
+    [ -r "$PCG/memory.events" ] && f="$f $PCG/memory.events"
+    [ -n "$MF" ] && [ -r "/proc/$MF/stat" ] && f="$f /proc/$MF/stat"
+    [ -r "/proc/$$/stat" ] && f="$f /proc/$$/stat"
+    awk -v pcg="$PCG" -v cg="$CG" -v mfstat="/proc/$MF/stat" -v selfstat="/proc/$$/stat" '
+        # no user-defined awk functions: older busybox awk fails on them
+        FILENAME == "/proc/uptime"        { print "uptime", $1 }
+        FILENAME == "/proc/stat" && $1 ~ /^cpu[0-9]/ {
+            b = $2 + $3 + $4 + $7 + $8 + $9; t = b + $5 + $6
+            print $1 "_busy", b; print $1 "_total", t; print $1 "_irq", $7 + $8 }
+        FILENAME == "/proc/vmstat" {
+            if ($1 == "pgmajfault" || $1 == "workingset_refault_file" || $1 == "pswpin" || $1 == "pswpout") print $1, $2
+            if ($1 ~ /^allocstall/) as += $2 }
+        FILENAME == "/proc/net/dev" && FNR > 2 {
+            l = $0; sub(/^ */, "", l); split(l, a, /[: ]+/)
+            if (a[1] != "lo") { rxe += a[4]; rxd += a[5] } }
+        FILENAME == "/proc/net/softnet_stat" { sd += ("0x" $2) + 0 }
+        FILENAME == "/proc/net/rpc/nfs" && $1 == "rpc" { print "nfs_rpc_calls", $2; print "nfs_rpc_retrans", $3 }
+        FILENAME ~ /^\/proc\/pressure\// && /^some/ {
+            r = FILENAME; sub(/.*\//, "", r); v = ""
+            for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) { v = $i; sub(/avg10=/, "", v) }
+            print "g_psi_" r, v }
+        FILENAME ~ /\.pressure$/ && FILENAME ~ "^" pcg "/" && /^some/ {
+            r = FILENAME; sub(/.*\//, "", r); sub(/\.pressure$/, "", r)
+            v = ""; t = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^avg10=/) { v = $i; sub(/avg10=/, "", v) }
+                if ($i ~ /^total=/) { t = $i; sub(/total=/, "", t) } }
+            print "p_psi_" r, v; print "ptot_" r, t }
+        FILENAME ~ /\/memory\.stat$/ && ($1 == "pgmajfault" || $1 == "workingset_refault_file") {
+            g = FILENAME; sub("^" cg "/", "", g); sub(/\/memory\.stat$/, "", g); print g "_" $1, $2 }
+        FILENAME == pcg "/memory.events" && ($1 == "low" || $1 == "high" || $1 == "max" || $1 == "oom_kill") { print "pev_" $1, $2 }
+        FILENAME == mfstat || FILENAME == selfstat {
+            l = $0; sub(/.*\) /, "", l); split(l, s, " ")
+            if (FILENAME == mfstat) { print "mf_majflt", s[10]; print "mf_ticks", s[12] + s[13] }
+            if (FILENAME == selfstat) print "self_ticks", s[12] + s[13] + s[14] + s[15] }
+        FILENAME ~ /scaling_cur_freq$/ { n = FILENAME; sub(/\/scaling_cur_freq$/, "", n); sub(/.*\//, "", n); print "freq_" n, $1 }
+        FILENAME ~ /thermal_zone[0-9]*\/temp$/ { if ($1 + 0 > tmax) tmax = $1 + 0 }
+        END {
+            print "allocstall", as + 0; print "temp_max", tmax + 0
+            print "net_rxdrop", rxd + 0; print "net_rxerr", rxe + 0; print "softnet_drop", sd + 0 }
+    ' $f $FREQS $TEMPS 2>/dev/null
 }
 
 sysprocs() {  # pid ticks comm for processes of the system cgroup
@@ -269,7 +294,17 @@ fi
 awk '$1 ~ /^load_/ { sub("load_", "", $1); printf "%s max %s%%, saturated %ss; ", $1, $2, $4 }' "$TMP/gauges" > "$TMP/loads"
 info "core load: $(cat "$TMP/loads")"
 satmax=$(awk '$1 ~ /^load_/ && $4 > m { m = $4 } END { print m + 0 }' "$TMP/gauges")
-[ "$satmax" -gt 2 ] && warn "a core was at >=95% for $satmax s - possible CPU bottleneck"
+# CPU used by this checker itself (incl. its children), share of one core
+selfpct=$(awk -v t="$(delta self_ticks)" 'FNR == NR { if ($1 ~ /^cpu[0-9]+_total$/) a[$1] = $2; next }
+              $1 ~ /^cpu[0-9]+_total$/ { s += $2 - a[$1]; n++ } END { if (n && s > 0) printf "%.0f", 100 * t / (s / n); else print 0 }' "$TMP/first" "$TMP/cur")
+info "this checker used ${selfpct}% of one core (included in the loads above)"
+if [ "$satmax" -gt 2 ]; then
+    if [ "${selfpct:-0}" -ge 50 ]; then
+        info "a core was at >=95% for $satmax s - probably this checker itself (${selfpct}% of a core)"
+    else
+        warn "a core was at >=95% for $satmax s - possible CPU bottleneck"
+    fi
+fi
 
 if [ -n "$MF" ]; then
     # mythfrontend CPU time relative to elapsed time per core, both from the
@@ -290,7 +325,13 @@ if [ -r "$PCG/memory.stat" ]; then
     else ok "playback cgroup: file refaults=0 major faults=${pm:-0}"; fi
     info "system cgroup:   file refaults=${sr:-0} major faults=${sm:-0}"
     pl=$(delta pev_low)
-    [ "${pl:-0}" -gt 0 ] && warn "playback memory.low was breached $pl time(s) - protection too low for this RAM size"
+    if [ "${pl:-0}" -gt 0 ]; then
+        if [ "${pr:-0}" -gt 0 ] || [ "${pm:-0}" -gt 0 ]; then
+            warn "playback memory.low was breached $pl time(s) and playback pages were read again - memory.low is over-committed: the rest of the system has too little RAM left (lower PLAY_MEM_LOW or free RAM elsewhere)"
+        else
+            info "playback memory.low was reached $pl time(s), without playback page re-reads (harmless)"
+        fi
+    fi
 else
     rf=$(delta workingset_refault_file)
     [ "${rf:-0}" -gt 0 ] && warn "file refaults: $rf (evicted file pages read again)" || ok "file refaults: 0"
