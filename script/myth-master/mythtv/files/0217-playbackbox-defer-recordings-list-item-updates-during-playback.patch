@@ -1,0 +1,89 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From ee76a10133d30ab47b02575decad71e727b7f034 Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 23 Dec 2026 16:52:45 +0100
+Subject: [PATCH] playbackbox: defer recordings list item updates during
+ playback
+
+During playback of a recording TV saves the last play position every
+kSaveLastPlayPosTimeout (5 s) in a PosSaverPool thread. Each save sends
+an update event, so the backend broadcasts RECORDING_LIST_CHANGE UPDATE
+and PlaybackBox, still alive below the player, updates the list item of
+the playing recording: for the selected item this includes a database
+query (QueryLastPlayPos) and possibly a preview reload. PlaybackBox runs
+in the UI thread, which during playback is the player thread, so the
+video frame due at that moment was shown late or dropped: a short judder
+every 5 s, visible at 1080i doublerate deinterlacing (50 fps on a 50 Hz
+display) on slower SoCs. Playing the same recording from Videos (no
+update events) did not show it.
+
+Keep the periodic save and its update event (other frontends still see
+the position), but while PlaybackBox is playing something, collect the
+list item updates per recording and apply them when playback ends. The
+program info cache is still updated when the event arrives.
+---
+ mythtv/programs/mythfrontend/playbackbox.cpp | 17 +++++++++++++++++
+ mythtv/programs/mythfrontend/playbackbox.h   |  2 ++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/mythtv/programs/mythfrontend/playbackbox.cpp b/mythtv/programs/mythfrontend/playbackbox.cpp
+index 8270e78..9f82302 100644
+--- a/mythtv/programs/mythfrontend/playbackbox.cpp
++++ b/mythtv/programs/mythfrontend/playbackbox.cpp
+@@ -2570,6 +2570,12 @@ bool PlaybackBox::Play(
+     m_playingSomething = false;
+     m_recordingList->LoadInBackground(initIndex);
+ 
++    // apply the list item updates deferred during playback
++    QMap<uint, uint> deferred;
++    deferred.swap(m_deferredItemUpdates);
++    for (auto it = deferred.cbegin(); it != deferred.cend(); ++it)
++        HandleUpdateItemEvent(it.key(), it.value());
++
+     if (inPlaylist && !m_playListPlay.empty())
+     {
+         QCoreApplication::postEvent(
+@@ -4504,6 +4510,17 @@ void PlaybackBox::HandleRecordingAddEvent(const ProgramInfo &evinfo)
+ 
+ void PlaybackBox::HandleUpdateItemEvent(uint recordingID, uint flags)
+ {
++    // During playback the UI thread is the player thread. Updating a list
++    // item can query the database and reload its preview, which delays the
++    // next video frame; the periodic position save of the playing recording
++    // causes such an update every few seconds. Defer the updates until
++    // playback ends, the program info cache is still updated at once.
++    if (m_playingSomething)
++    {
++        m_deferredItemUpdates[recordingID] |= flags;
++        return;
++    }
++
+     // Changing recording group full reload
+     if (flags & ProgramInfoCache::PIC_RECGROUP_CHANGED)
+     {
+diff --git a/mythtv/programs/mythfrontend/playbackbox.h b/mythtv/programs/mythfrontend/playbackbox.h
+index c136fb8..b4532bc 100644
+--- a/mythtv/programs/mythfrontend/playbackbox.h
++++ b/mythtv/programs/mythfrontend/playbackbox.h
+@@ -450,6 +450,8 @@ class PlaybackBox : public ScheduleCommon
+ 
+     /// Does the recording list need to be refilled
+     bool                m_needUpdate          {false};
++    /// list item updates received during playback: recording ID -> flags
++    QMap<uint, uint>    m_deferredItemUpdates;
+ 
+     // Selection state variables
+     bool                m_haveGroupInfoSet    {false};
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+

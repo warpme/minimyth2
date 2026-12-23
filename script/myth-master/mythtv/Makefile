@@ -135,6 +135,8 @@ PATCHFILES += 0215-libmythtv-mythvideooutgpu-fix-tearing.patch
 
 # bring back fronend reral time threads support
 PATCHFILES += 0216-mythfrontend-make-Enable-realtime-priority-threads-w.patch
+#
+PATCHFILES += 0217-playbackbox-defer-recordings-list-item-updates-during-playback.patch
 
 # Patches related to OSD
 PATCHFILES += 0222-OSD-ticket9633-progressbar-on-osd.patch
