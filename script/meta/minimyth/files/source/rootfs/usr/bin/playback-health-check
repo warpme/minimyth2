@@ -2,7 +2,7 @@
 #
 # playback-health-check - check a MiniMyth2 frontend for things that hurt playback smoothness
 #
-# Version: 2.0
+# Version: 2.1
 # Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
 # Purpose
@@ -293,16 +293,29 @@ fi
 # CPU load per core
 awk '$1 ~ /^load_/ { sub("load_", "", $1); printf "%s max %s%%, saturated %ss; ", $1, $2, $4 }' "$TMP/gauges" > "$TMP/loads"
 info "core load: $(cat "$TMP/loads")"
-satmax=$(awk '$1 ~ /^load_/ && $4 > m { m = $4 } END { print m + 0 }' "$TMP/gauges")
+# cores of the playback group, expanded ("0-2,4" -> " 0 1 2 4 ")
+pcores=$(awk -v l="$(rd $PCG/cpuset.cpus.effective)" 'BEGIN {
+    n = split(l, r, ","); out = " "
+    for (i = 1; i <= n; i++) {
+        if (split(r[i], a, "-") == 2) { lo = a[1] + 0; hi = a[2] + 0 } else { lo = r[i] + 0; hi = lo }
+        for (c = lo; c <= hi; c++) out = out c " "
+    }
+    print out }')
+[ -n "$(rd $PCG/cpuset.cpus.effective)" ] || pcores=""
+# saturation of playback cores only; busy system-only cores mean background
+# work is confined there, which is the point of the setup
+satmax=$(awk -v pc="$pcores" '$1 ~ /^load_cpu/ && $4 > m { c = $1; sub("load_cpu", "", c); if (pc == "" || index(pc, " " c " ")) m = $4 } END { print m + 0 }' "$TMP/gauges")
+sysbusy=$(awk -v pc="$pcores" '$1 ~ /^load_cpu/ && $4 > 2 { c = $1; sub("load_cpu", "", c); if (pc != "" && !index(pc, " " c " ")) printf "cpu%s %ss; ", c, $4 }' "$TMP/gauges")
+[ -n "$sysbusy" ] && info "system-only cores at >=95%: $sysbusy(background work kept away from playback)"
 # CPU used by this checker itself (incl. its children), share of one core
 selfpct=$(awk -v t="$(delta self_ticks)" 'FNR == NR { if ($1 ~ /^cpu[0-9]+_total$/) a[$1] = $2; next }
               $1 ~ /^cpu[0-9]+_total$/ { s += $2 - a[$1]; n++ } END { if (n && s > 0) printf "%.0f", 100 * t / (s / n); else print 0 }' "$TMP/first" "$TMP/cur")
 info "this checker used ${selfpct}% of one core (included in the loads above)"
 if [ "$satmax" -gt 2 ]; then
     if [ "${selfpct:-0}" -ge 50 ]; then
-        info "a core was at >=95% for $satmax s - probably this checker itself (${selfpct}% of a core)"
+        info "a playback core was at >=95% for $satmax s - probably this checker itself (${selfpct}% of a core)"
     else
-        warn "a core was at >=95% for $satmax s - possible CPU bottleneck"
+        warn "a playback core was at >=95% for $satmax s - possible CPU bottleneck"
     fi
 fi
 
@@ -398,7 +411,7 @@ fi
 echo
 echo "== 3. Kernel log"
 dmesg 2>/dev/null | grep -iE 'not responding|timed out|timeout|throttl|underrun|xrun|rcu.*stall|hung task|soft lockup|oom' \
-    | grep -iv -e 'command line' -e 'watchdog enabled' | tail -15 > "$TMP/dmesg"
+    | grep -iv -e 'command line' -e 'watchdog enabled' -e 'sync_state' | tail -15 > "$TMP/dmesg"
 if [ -s "$TMP/dmesg" ]; then
     warn "suspicious kernel messages (last 15):"
     sed 's/^/        /' "$TMP/dmesg"
