@@ -1,21 +1,14 @@
 
-# Uncomment to replace Qt's webengine code with sources downloaded from
-# line 12
-# REPLACE_QTWEBENGINE=yes
+# QtWebEngine isn't part of qt sources since 6.12. See qt/qt6.12-webengine
 
 GARNAME      = qt-everywhere-src
 GARVERSION   = 6.12.1
-# v18.12.2026 branch: '152-based'
-WEBENGINE_GITHASH = 754ecd3c2f40827877b32c56d1dab2432059397b
 CATEGORIES   = qt
-MASTER_SITES = http://download.qt.io/official_releases/qt/6.12/$(GARVERSION)/single/ \
-               https://github.com/qt/qtwebengine-chromium/archive/
-DISTFILES    = $(DISTNAME).tar.xz $(WEBENGINE_GITHASH).zip
+MASTER_SITES = http://download.qt.io/official_releases/qt/6.12/$(GARVERSION)/single/
+DISTFILES    = $(DISTNAME).tar.xz
 PATCHFILES   = $(DISTNAME)-eglfskmsgbmscreen-add-dynamic-refresh-switching.patch
 PATCHFILES  += $(DISTNAME)-eglfskmsintegration-add-dynamic-refresh-switching.patch
 PATCHFILES  += $(DISTNAME)-qtdoc-uncoditionally-stop-building.patch
-#PATCHFILES  += $(DISTNAME)-qtwebengine-fix-compiling-with-external-ffmpeg81.patch
-#PATCHFILES  += $(DISTNAME)-qtwebengine-fix-compiling-media-filters.patch
 
 DESCRIPTION = 
 define BLURB
@@ -29,7 +22,6 @@ endef
 # qttools
 # qtwayland
 # qtwebchannel
-# qtwebengine
 # qtwebsockets
 # qtwebview
 
@@ -122,8 +114,6 @@ BUILDDEPS = \
 
 ifneq ($(DESTIMG),build)
 BUILDDEPS += qt/qt6.12
-else
-BUILDDEPS += python3/python-html5lib lib/nodejs utils/gperf lib/nss
 endif
 
 PWD := $(shell pwd)
@@ -163,13 +153,7 @@ CONFIGURE_ARGS = \
 	-DCMAKE_RANLIB="$(build_DESTDIR)$(build_bindir)/$(RANLIB)" \
 	-DCMAKE_STRIP="$(build_DESTDIR)$(build_bindir)/$(STRIP)" \
 	-DCMAKE_BUILD_PARALLEL_LEVEL=$(CPUS) \
-	-DBUILD_ONLY_GN=ON \
 	-DQT_GENERATE_SBOM=OFF \
-
-# if webengine silently fails to be enabled for building,
-# add this to force building webengine and see configure output fwat is missing
-#	-DQT_BUILD_MODULE_qtwebengine=ON \
-#	-DQT_FEATURE_webengine_core=ON \
 
 else
 # target
@@ -197,19 +181,11 @@ CONFIGURE_ARGS = \
 	$(if $(filter arm64, $(GARCH_FAMILY)),-DCMAKE_SYSTEM_PROCESSOR="aarch64") \
 	-DCMAKE_SYSROOT="$(DESTDIR)" \
 	-DQT_HOST_PATH_CMAKE_DIR=$(shell pwd)/work/build.d/$(GARNAME)-$(GARVERSION)_build/qtbase/lib/cmake/ \
-	-DQT_BUILD_MODULE_qtwebengine=ON \
-	-DQT_FEATURE_webengine_core=ON \
-	-DQT_FEATURE_webengine_system_icu=ON \
 	-DQT_GENERATE_SBOM=OFF \
-	-DGn_EXECUTABLE=$(shell pwd)/work/build.d/$(GARNAME)-$(GARVERSION)_build/qtwebengine/install/bin/gn \
 	-DQT_FEATURE_system_re2=ON \
-	-DQT_FEATURE_webengine_system_re2=ON \
 	-DQT_FEATURE_openssl=ON \
 	-DQT_FEATURE_openssl_linked=ON \
 	-DINPUT_openssl=linked \
-	-DQT_FEATURE_webengine_system_ffmpeg=OFF \
-	-DQT_FEATURE_webengine_proprietary_codecs=ON \
-	-DQT_FEATURE_webengine_spellchecker=OFF \
 
 endif
 
@@ -226,9 +202,6 @@ build-custom:
 ifeq ($(DESTIMG),build)
 	@cd $(WORKBLD) && $(CMAKE) --build . --parallel $(PARALLELMFLAGS) --target host_tools
 else
-#	@#hack to force to use exact qt build-in gn binary
-#	@sed -e "s|\$${Gn_EXECUTABLE}|$(shell pwd)\/work/build.d\/$(GARNAME)-$(GARVERSION)_build\/qtwebengine\/install\/bin\/gn|g" \
-#	  -i $(shell pwd)/work/main.d/$(GARNAME)-$(GARVERSION)/qtwebengine/cmake/QtGnGen.cmake
 	@cd $(WORKBLD) && $(CMAKE) --build . --parallel $(PARALLELMFLAGS)
 endif
 	@#$(MAKECOOKIE)
@@ -312,18 +285,6 @@ CREATE_PLATFORM   = \
 	$(call UPDATE_PLATFORM, $(2), QMAKE_LIBDIR_OPENGL_ES2 , , $($(strip $(3))DESTDIR)$($(strip $(3))libdir)) ; \
 	$(call UPDATE_PLATFORM, $(2), QMAKE_INCDIR_EGL        , , $($(strip $(3))DESTDIR)$($(strip $(3))includedir)) ; \
 	$(call UPDATE_PLATFORM, $(2), QMAKE_LIBDIR_EGL        , , $($(strip $(3))DESTDIR)$($(strip $(3))libdir))
-
-ifeq ($(REPLACE_QTWEBENGINE),yes)
-extract-$(WEBENGINE_GITHASH).zip:
-ifneq ($(DESTIMG),build)
-	@echo "replacing qtwebengine with external one ..."
-	@rm -rf $(WORKSRC)/qtwebengine/src/3rdparty/*
-	@mkdir -p $(WORKSRC)/qtwebengine/src/3rdparty
-	@unzip $(DOWNLOADDIR)/$(WEBENGINE_GITHASH).zip -d $(WORKSRC)/qtwebengine/src >/dev/null
-	@mv $(WORKSRC)/qtwebengine/src/qtwebengine-chromium-$(WEBENGINE_GITHASH)/* $(WORKSRC)/qtwebengine/src/3rdparty/
-endif
-	@$(MAKECOOKIE)
-endif
 
 pre-configure:
 ifneq ($(DESTIMG),build)
