@@ -251,7 +251,7 @@ CONFIGURE_ARGS = \
 	--host-ldflags="$(build_LDFLAGS)" \
 	--extra-cflags="$(CFLAGS)" \
 	--extra-cxxflags="$(CXXFLAGS)" \
-	$(if $(filter qt6,$(mm_QT_VERSION)), \
+	$(if $(findstring qt6,$(mm_QT_VERSION)), \
 		--extra-ldflags="$(LDFLAGS) -Wl$(comma)-rpath-link$(comma)$(DESTDIR)$(qt6libdir)", \
 		--extra-ldflags="$(LDFLAGS)") \
 	--enable-symbol-visibility \

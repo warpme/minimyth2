@@ -138,7 +138,7 @@ qt6qmake = $($(DESTIMG)_qt6qmake)
 
 DESTDIR = $($(DESTIMG)_DESTDIR)
 
-ifeq ($(mm_QT_VERSION),qt6)
+ifneq (,$(findstring qt6,$(mm_QT_VERSION)))
 qtprefix = $(qt6prefix)
 qtbindir = $(qt6bindir)
 qtincludedir = $(qt6includedir)

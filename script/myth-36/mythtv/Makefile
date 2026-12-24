@@ -276,7 +276,7 @@ CONFIGURE_ARGS = \
 	--host-ldflags="$(build_LDFLAGS)" \
 	--extra-cflags="$(CFLAGS)" \
 	--extra-cxxflags="$(CXXFLAGS)" \
-	$(if $(filter qt6,$(mm_QT_VERSION)), \
+	$(if $(findstring qt6,$(mm_QT_VERSION)), \
 		--extra-ldflags="$(LDFLAGS) -Wl$(comma)-rpath-link$(comma)$(DESTDIR)$(qt6libdir)", \
 		--extra-ldflags="$(LDFLAGS)") \
 	--enable-symbol-visibility \
@@ -333,7 +333,7 @@ CONFIGURE_ARGS = \
 # cmake config para
 CMAKE_CONFIGURE_ARGS = \
 	-DCMAKE_VERBOSE_MAKEFILE="OFF" \
-	$(if $(filter qt6,$(mm_QT_VERSION)),--preset qt6,--preset qt5) \
+	$(if $(findstring qt6,$(mm_QT_VERSION)),--preset qt6,--preset qt5) \
 	-DCMAKE_INSTALL_PREFIX=$(DESTDIR)$(prefix) \
 	-DCMAKE_INSTALL_LIBDIR='lib' \
 	-DCMAKE_BUILD_TYPE=$(if $(filter yes,$(mm_DEBUG)),Debug,Release) \
@@ -422,14 +422,14 @@ CMAKE_CONFIGURE_ARGS = \
 	-DPATCH_EXECUTABLE=$(build_DESTDIR)$(build_bindir)/patch \
 	-DMESON_EXECUTABLE=$(build_DESTDIR)$(build_bindir)/meson \
 	-DNINJA_EXECUTABLE=$(build_DESTDIR)$(build_bindir)/ninja \
-	$(if $(filter qt6,$(mm_QT_VERSION)), \
+	$(if $(findstring qt6,$(mm_QT_VERSION)), \
 		-D_QTGUI_CONFIG=$(DESTDIR)$(qt6prefix)/include/QtGui/qtgui-config.h, \
 		-D_QTGUI_CONFIG=$(DESTDIR)$(qt5prefix)/include/QtGui/qtgui-config.h) \
 	-DENABLE_QTWEBENGINE="ON" \
 	-DPLATFORM_ARGS='--debug-find' \
 
 build-custom:
-	@cd $(WORKSRC); CMAKE_BUILD_PARALLEL_LEVEL=$(CPUS) $(CMAKE) --build $(if $(filter qt6,$(mm_QT_VERSION)),build-qt6,build-qt5)
+	@cd $(WORKSRC); CMAKE_BUILD_PARALLEL_LEVEL=$(CPUS) $(CMAKE) --build $(if $(findstring qt6,$(mm_QT_VERSION)),build-qt6,build-qt5)
 
 GAR_EXTRA_CONF += python3/python/package-api.mk
 include ../../gar.mk

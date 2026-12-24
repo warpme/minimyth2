@@ -365,7 +365,7 @@ CONFIGURE_ARGS = \
 # cmake config para
 CMAKE_CONFIGURE_ARGS = \
 	-DCMAKE_VERBOSE_MAKEFILE="OFF" \
-	$(if $(filter qt6,$(mm_QT_VERSION)), \
+	$(if $(findstring qt6,$(mm_QT_VERSION)), \
 		--preset qt6 \
 		-DQt6_DIR=$(DESTDIR)$(qt6prefix)/lib/cmake/Qt6 \
 	, \
@@ -463,7 +463,7 @@ CMAKE_CONFIGURE_ARGS = \
 	-DPLATFORM_ARGS='--debug-find' \
 
 build-custom:
-	@cd $(WORKSRC); CMAKE_BUILD_PARALLEL_LEVEL=$(CPUS) $(CMAKE) --build $(if $(filter qt6,$(mm_QT_VERSION)),build-qt6,build-qt5)
+	@cd $(WORKSRC); CMAKE_BUILD_PARALLEL_LEVEL=$(CPUS) $(CMAKE) --build $(if $(findstring qt6,$(mm_QT_VERSION)),build-qt6,build-qt5)
 
 GAR_EXTRA_CONF += python3/python/package-api.mk
 include ../../gar.mk
