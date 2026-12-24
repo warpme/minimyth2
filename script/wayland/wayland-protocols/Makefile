@@ -17,6 +17,7 @@ MESON_CONFIGURE_ARGS_BUILD =
 
 MESON_CONFIGURE_ARGS = \
 	--buildtype=release \
+	-Dtests=false \
 
 include ../../gar.mk
 
