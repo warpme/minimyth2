@@ -1,0 +1,42 @@
+Patch from MiniMyth2 project
+
+gn: fix build failing with "Unable to create file. File name too long"
+
+gn names response file of action after the rule name. It has full toolchain
+label, which in cross build has absolute path of the build dir. When build is
+done in dir with long path, such name exceeds 255 chars limit and ninja fails.
+
+Shorten only the names which don't fit. All others are left unchanged so patch
+doesn't cause recompilation in already partially built tree.
+
+--- a/src/3rdparty/gn/src/gn/ninja_action_target_writer.cc
++++ b/src/3rdparty/gn/src/gn/ninja_action_target_writer.cc
+@@ -6,6 +6,10 @@
+ 
+ #include <stddef.h>
+ 
++#include <string>
++
++#include "base/sha1.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "gn/deps_iterator.h"
+ #include "gn/err.h"
+@@ -155,6 +159,17 @@
+     // strictly necessary for regular one-shot actions, but it's easier to
+     // just always define unique_name.
+     std::string rspfile = custom_rule_name;
++    // The rule name includes the full toolchain label, so with a long build
++    // path the response file name may exceed NAME_MAX (255). Replace the tail
++    // with a hash then. Names which fit are left unchanged.
++    size_t max_len = 255 - 4;  // ".rsp"
++    if (!target_->sources().empty())
++      max_len -= 1 + std::to_string(target_->sources().size() - 1).size();
++    if (rspfile.size() > max_len) {
++      std::string hash = base::SHA1HashString(custom_rule_name);
++      hash = base::HexEncode(hash.data(), hash.size());
++      rspfile = rspfile.substr(0, max_len - hash.size() - 1) + "_" + hash;
++    }
+     if (!target_->sources().empty())
+       rspfile += ".$unique_name";
+     rspfile += ".rsp";

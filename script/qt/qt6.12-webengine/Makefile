@@ -4,6 +4,7 @@ GARVERSION   = 6.140.1
 CATEGORIES   = qt
 MASTER_SITES = https://download.qt.io/official_releases/qtwebengine/6.140/$(GARVERSION)/src/
 DISTFILES    = $(DISTNAME).tar.xz
+PATCHFILES   = $(DISTNAME)-gn-fix-too-long-rsp-file-name.patch
 LICENSE      = GPL2
 
 DESCRIPTION =
@@ -87,6 +88,17 @@ QT6_TARGET_PATH = $(DESTDIR)$(qt6prefix)
 # cmake accepts only exactly the same version as webengine (so no devel/gn)
 HOST_GN = $(CURDIR)/$(WORKROOTDIR)/build.d/$(DISTNAME)_build/install/bin/gn
 
+# webengine runs gn from host Qt libexec (it ignores -DGn_EXECUTABLE at build
+# time). If gn was rebuilt: refresh it there & touch args.gn to re-run gn gen
+INSTALL_HOST_GN = \
+	if ! cmp -s $(HOST_GN) $(QT6_HOST_PATH)/libexec/gn ; then \
+	   echo " ==> Installing gn to $(QT6_HOST_PATH)/libexec" ; \
+	   install -m 755 $(HOST_GN) $(QT6_HOST_PATH)/libexec/gn || exit 1 ; \
+	   for f in $(WORKBLD)/src/core/Release/*/args.gn ; do \
+	      if [ -e $$f ] ; then touch $$f ; fi ; \
+	   done ; \
+	 fi
+
 CMAKE_COMMON_ARGS = \
 	-G Ninja \
 	-DCMAKE_MAKE_PROGRAM="$(NINJA)" \
@@ -152,8 +164,7 @@ ifneq ($(DESTIMG),build)
 	   echo "error: rebuild it by: make DESTIMG=build install" ; \
 	   exit 1 ; \
 	 fi
-	@# webengine runs gn from host Qt libexec. It ignores -DGn_EXECUTABLE at build time
-	@install -m 755 $(HOST_GN) $(QT6_HOST_PATH)/libexec/gn
+	@$(INSTALL_HOST_GN)
 endif
 	@$(MAKECOOKIE)
 
@@ -170,6 +181,9 @@ configure-custom:
 # NINJAFLAGS is for ninja called by webengine to build chromium
 build-custom:
 	@echo " ==> Running build in $(WORKBLD)"
+ifneq ($(DESTIMG),build)
+	@$(INSTALL_HOST_GN)
+endif
 	@cd $(WORKBLD) && NINJAFLAGS="$(PARALLELMFLAGS)" $(CMAKE) --build . --parallel $(CPUS)
 	@$(MAKECOOKIE)
 
