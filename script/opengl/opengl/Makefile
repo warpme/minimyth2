@@ -14,10 +14,10 @@ DEPENDS = \
 	$(if $(filter kmscube,$(mm_SOFTWARE)),opengl/kmscube) \
 	$(if $(filter mesa-demos,$(mm_SOFTWARE)),opengl/mesa-demos) \
 	opengl/glslang \
-	opengl/glu) \
+	opengl/glu \
 
 include ../../gar.mk
 
 clean-all:
-	@$(foreach dir, $(wildcard ../mesa ../mesa-* ../mesa-demos ../glu ../freeglut ../glew ../virtualgl ../glmark2 ../kmscube ../gslang), $(MAKE) clean clean-all -C $(dir) ; )
+	@$(foreach dir, $(wildcard ../mesa ../mesa-* ../mesa-demos ../glu ../freeglut ../glew ../virtualgl ../glmark2 ../kmscube ../glslang), $(MAKE) clean clean-all -C $(dir) ; )
 	@$(MAKE) clean
