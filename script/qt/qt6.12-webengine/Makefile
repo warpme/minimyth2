@@ -53,6 +53,8 @@ BUILDDEPS = \
 	devel/pkg-config \
 	lib/fontconfig \
 	lib/freetype \
+	lib/libjpeg-turbo \
+	lib/libpng  \
 	lib/nodejs  \
 	lib/nspr    \
 	lib/nss     \
