@@ -1,6 +1,6 @@
 
 GARNAME      = libplacebo
-GARVERSION   = v6.338.2
+GARVERSION   = v7.387.0
 CATEGORIES   = lib
 MASTER_SITES = https://code.videolan.org/videolan/libplacebo/-/archive/$(GARVERSION)/
 DISTFILES    = $(DISTNAME).tar.gz
