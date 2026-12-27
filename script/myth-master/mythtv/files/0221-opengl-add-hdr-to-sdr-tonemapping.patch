@@ -1,0 +1,486 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+This patch adds HDR (PQ/HLG) to SDR tone mapping to the OpenGL video
+renderer.
+
+On an SDR display HDR10/HLG content was shown without any tone mapping:
+the picture looked grey and washed out, with clipped highlights. The YUV
+shaders only converted BT.2020 primaries with a simple gamma, and composed
+(RGB) DRM-PRIME frames had no colour handling at all.
+
+The patch adds a shared GLSL tone mapping function used by the YUV shaders
+(GLSL ES 1.00 and 3.00, incl. shader deinterlacers) and by a new RGB shader
+for composed DRM-PRIME frames. It applies the PQ EOTF (or HLG inverse OETF
+and OOTF), maps SDR reference white to 203 nits (BT.2408), compresses
+highlights on max(R,G,B) to preserve hue, converts BT.2020 to BT.709
+primaries and encodes for a gamma 2.4 (BT.1886) display. The source peak is
+taken from MaxCLL or the mastering display metadata (default 1000 nits).
+
+Tone mapping is selected by the 'Primary colourspace conversion' setting:
+ - Exact:         exact ITU-R BT.2390 EETF (constants precomputed in C++)
+ - Auto (relaxed): fast variant for low end GPUs - rational highlight knee
+                  and polynomial output gamma (about half the shader cost,
+                  max deviation from exact ~2%)
+ - Disabled:      no tone mapping (previous behaviour)
+Tone mapping is not used when the display is in an HDR mode, or when the GPU
+has no highp float precision in fragment shaders (e.g. Mali-400/450).
+
+diff --speed-large-files --no-dereference --minimal -Naur mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.cpp mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.cpp
+--- mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.cpp	2026-12-27 10:05:12.569180073 +0100
++++ mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.cpp	2026-12-27 12:21:47.559171460 +0100
+@@ -1,5 +1,6 @@
+ // std
+ #include <algorithm>
++#include <cmath>
+ #include <utility>
+ 
+ // Qt
+@@ -9,8 +10,11 @@
+ #include "libmythbase/mythconfig.h"
+ #include "libmythbase/mythcorecontext.h"
+ #include "libmythbase/mythlogging.h"
++#include "libmythui/mythdisplay.h"
++#include "libmythui/mythmainwindow.h"
+ #include "libmythui/opengl/mythrenderopengl.h"
+ #include "mythavutil.h"
++#include "mythhdrvideometadata.h"
+ #include "opengl/mythopengltonemap.h"
+ #include "opengl/mythopenglvideo.h"
+ #include "opengl/mythopenglvideoshaders.h"
+@@ -18,6 +22,7 @@
+ 
+ // FFmpeg
+ extern "C" {
++#include "libavutil/pixfmt.h"
+ #include "libavutil/stereo3d.h"
+ }
+ 
+@@ -375,10 +380,21 @@
+         QString glsldefines;
+         for (const QString& define : std::as_const(defines))
+             glsldefines += QString("#define MYTHTV_%1\n").arg(define);
++        // HDR to SDR tone mapping for RGB frames is only applied in the
++        // Progressive shader, which is used for the first pass from the
++        // input texture. The Default shader (second pass/blit) stays plain.
++        bool tonemap = (Progressive == Type) && (m_hdrTonemap != 0) &&
++                       !MythVideoFrame::YUVFormat(m_outputType);
++        if (tonemap)
++        {
++            for (const QString& define : GetHDRTonemapDefines())
++                glsldefines += QString("#define MYTHTV_%1\n").arg(define);
++        }
+         fragment = glsldefines + YUVFragmentExtensions +
+                    ((BicubicUpsize == Type)
+                     ? BicubicShader
+-                    : RGBFragmentShader);
++                    : (tonemap ? (HDRTonemapFunctions + RGBTonemapFragmentShader)
++                               : RGBFragmentShader));
+ 
+ #if CONFIG_MEDIACODEC
+         if (FMT_MEDIACODEC == m_inputType)
+@@ -519,6 +535,15 @@
+         // Retrieve colour mappping defines
+         defines << m_videoColourSpace->GetColourMappingDefines();
+ 
++        // HDR to SDR tone mapping (replaces the simple gamma based
++        // primaries conversion)
++        QString tonemapfuncs;
++        if (m_hdrTonemap != 0)
++        {
++            defines << GetHDRTonemapDefines();
++            tonemapfuncs = HDRTonemapFunctions;
++        }
++
+         // Add defines
+         for (const QString& define : std::as_const(defines))
+             glsldefines += QString("#define MYTHTV_%1\n").arg(define);
+@@ -539,7 +564,7 @@
+             glslsamplers += QString("uniform sampler2D s_texture%1;\n").arg(i);
+ 
+         // construct the final shader string
+-        fragment = glsldefines + extensions + glslsamplers + fragment;
++        fragment = glsldefines + extensions + glslsamplers + tonemapfuncs + fragment;
+     }
+ 
+     m_shaderCost.at(Type) = cost;
+@@ -696,6 +721,9 @@
+     // Setup deinterlacing if required
+     AddDeinterlacer(Frame, Scan);
+ 
++    // HDR to SDR tone mapping for software frames
++    UpdateHDRTonemap(Frame);
++
+     if (VERBOSE_LEVEL_CHECK(VB_GPU, LOG_INFO))
+         m_openglRender->logDebugMarker(LOC + "UPDATE_FRAME_START");
+ 
+@@ -873,6 +901,9 @@
+             // post-processing (VPP) components.
+             if (inputtextures[0]->m_allowGLSLDeint)
+                 AddDeinterlacer(Frame, Scan, DEINT_SHADER | DEINT_CPU, false);
++
++            // HDR to SDR tone mapping for hardware frames
++            UpdateHDRTonemap(Frame);
+         }
+         else
+         {
+@@ -906,7 +937,9 @@
+     bool deinterlacing = false;
+     bool basicdeinterlacing = false;
+     bool yuvoutput = MythVideoFrame::YUVFormat(m_outputType);
+-    VideoShaderType program = yuvoutput ? Progressive : Default;
++    // RGB frames that need HDR to SDR tone mapping use the Progressive
++    // shader (see CreateVideoShader)
++    VideoShaderType program = (yuvoutput || m_hdrTonemap) ? Progressive : Default;
+     if (m_deinterlacer != DEINT_NONE)
+     {
+         if (Scan == kScan_Interlaced)
+@@ -1015,8 +1048,10 @@
+     // scaling operations are no longer required, purge active
+     // offscreen texture references and restore standard linear
+     // filters.
++    // N.B. With RGB tone mapping a bicubic upsize needs an intermediate pass,
++    // as the bicubic shader does not tone map.
+     bool needresize = resize && (!MythVideoFrame::FormatIsRGB(m_outputType) ||
+-                                 (resize != Bicubic));
++                                 (resize != Bicubic) || m_hdrTonemap);
+ 
+     if (!needresize && m_resizing)
+     {
+@@ -1370,4 +1405,167 @@
+     }
+ }
+ 
++/// \brief SMPTE ST 2084 (PQ) inverse EOTF, normalised to 10000 nits.
++static double PQOETF(double Linear)
++{
++    static constexpr double kM1 = 0.1593017578125;
++    static constexpr double kM2 = 78.84375;
++    static constexpr double kC1 = 0.8359375;
++    static constexpr double kC2 = 18.8515625;
++    static constexpr double kC3 = 18.6875;
++    double y = std::pow(std::clamp(Linear, 0.0, 1.0), kM1);
++    return std::pow((kC1 + (kC2 * y)) / (1.0 + (kC3 * y)), kM2);
++}
++
++/// \brief Shader defines for the current HDR tone mapping state.
++QStringList MythOpenGLVideo::GetHDRTonemapDefines() const
++{
++    static constexpr double kSDRWhite = 203.0;
++    QStringList result;
++    if (m_hdrTonemap == 0)
++        return result;
++
++    result << ((m_hdrTonemap == 2) ? "HLG" : "PQ");
++    result << QString("PEAK %1.0").arg(m_hdrTonemapPeak);
++    if (m_hdrTonemapFast)
++    {
++        // Rational knee: y = k + d / (1 + b * d), d = x - k, with x relative
++        // to SDR white. b is chosen so that the source peak maps to 1.0.
++        static constexpr double kKnee = 0.5;
++        double w = m_hdrTonemapPeak / kSDRWhite;
++        double b = (((w - kKnee) / (1.0 - kKnee)) - 1.0) / (w - kKnee);
++        result << "TMFAST";
++        result << QString("KNEE %1").arg(kKnee, 0, 'f', 6);
++        result << QString("KNEEB %1").arg(b, 0, 'f', 6);
++    }
++    else
++    {
++        // BT.2390 EETF constants
++        double srcpq  = PQOETF(m_hdrTonemapPeak / 10000.0);
++        double maxlum = PQOETF(kSDRWhite / 10000.0) / srcpq;
++        double ks     = (1.5 * maxlum) - 0.5;
++        result << QString("SRCPQ %1").arg(srcpq, 0, 'f', 6);
++        result << QString("MAXLUM %1").arg(maxlum, 0, 'f', 6);
++        result << QString("KS %1").arg(ks, 0, 'f', 6);
++    }
++    return result;
++}
++
++/*! \brief Enable/disable HDR to SDR tone mapping in the video shaders.
++ *
++ * PQ (HDR10) and HLG content needs tone mapping when shown on an SDR display,
++ * otherwise it looks washed out with clipped highlights. This covers both
++ * YUV frames (separate textures, software frames) and RGB frames (composed
++ * DRM-PRIME frames, e.g. 10bit NV15 from rkvdec, converted to non-linear RGB
++ * by the EGL implementation).
++*/
++void MythOpenGLVideo::UpdateHDRTonemap(const MythVideoFrame* Frame)
++{
++    if (!Frame)
++        return;
++
++    int type = 0;
++    int peak = 1000;
++    if (Frame->m_colortransfer == AVCOL_TRC_SMPTE2084)
++        type = 1;
++    else if (Frame->m_colortransfer == AVCOL_TRC_ARIB_STD_B67)
++        type = 2;
++
++    // Respect the 'Primary colourspace conversion' setting:
++    //  - Disabled: the user is not interested in colour accuracy, so keep
++    //    the plain (non tone mapped) rendering
++    //  - Auto (relaxed): fast tone mapping (cheaper, for low end GPUs)
++    //  - Exact: exact BT.2390 tone mapping
++    bool fast = true;
++    if (type && m_videoColourSpace)
++    {
++        PrimariesMode mode = m_videoColourSpace->GetPrimariesMode();
++        if (mode == PrimariesDisabled)
++            type = 0;
++        fast = (mode != PrimariesExact);
++    }
++
++    // The tone mapping shader needs full (fp32) precision in the fragment
++    // shader (PQ math). Older GPUs (e.g. Mali-400/450 Utgard) have no highp
++    // in fragment shaders - do not tone map there.
++    if (type && (m_fragmentHighp < 0))
++    {
++        OpenGLLocker locker(m_openglRender);
++        std::array<GLint,2> range { 0, 0 };
++        GLint precision = 0;
++        m_openglRender->glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT,
++                                                   range.data(), &precision);
++        m_fragmentHighp = (precision >= 16) ? 1 : 0;
++        LOG(VB_GENERAL, LOG_INFO, LOC + QString("Fragment shader highp float: precision %1 range %2/%3 - %4")
++            .arg(precision).arg(range[0]).arg(range[1])
++            .arg(m_fragmentHighp ? "HDR tone mapping available" : "HDR tone mapping disabled"));
++    }
++    if (type && !m_fragmentHighp)
++        type = 0;
++
++    // No tone mapping if the display is in an HDR mode
++    if (type && HasMythMainWindow())
++    {
++        if (MythDisplay* display = GetMythMainWindow()->GetDisplay())
++        {
++            if (auto hdr = display->GetHDRState();
++                hdr && hdr->m_currentType != MythHDR::SDR)
++            {
++                type = 0;
++            }
++        }
++    }
++
++    // Source peak: MaxCLL, then mastering display max luminance. HLG uses
++    // a nominal 1000 nits.
++    if ((type == 1) && Frame->m_hdrMetadata)
++    {
++        int maxcll = Frame->m_hdrMetadata->m_maxContentLightLevel;
++        int mastering = Frame->m_hdrMetadata->m_maxMasteringLuminance;
++        if (maxcll > 0)
++            peak = maxcll;
++        else if (mastering > 0)
++            peak = mastering;
++    }
++    // Keep the peak above SDR reference white, round to limit shader rebuilds
++    peak = std::clamp(((peak + 50) / 100) * 100, 400, 10000);
++
++    if ((type == m_hdrTonemap) &&
++        (!type || ((peak == m_hdrTonemapPeak) && (fast == m_hdrTonemapFast))))
++    {
++        return;
++    }
++
++    m_hdrTonemap = type;
++    m_hdrTonemapPeak = peak;
++    m_hdrTonemapFast = fast;
++    if (type)
++    {
++        LOG(VB_GENERAL, LOG_INFO, LOC + QString("Enabled %1 %2 to SDR tone mapping for %3 frames (peak %4 nits)")
++            .arg(fast ? "fast" : "exact", type == 2 ? "HLG" : "PQ",
++                 MythVideoFrame::YUVFormat(m_outputType) ? "YUV" : "RGB")
++            .arg(peak));
++    }
++    else
++    {
++        LOG(VB_GENERAL, LOG_INFO, LOC + "Disabled HDR tone mapping");
++    }
++
++    // Recreate the shaders that sample the video frame. Textures (and the
++    // deinterlacer reference frames) are left untouched.
++    if (m_outputType == FMT_NONE)
++        return;
++    OpenGLLocker locker(m_openglRender);
++    bool ok = CreateVideoShader(Progressive);
++    if (m_shaders[InterlacedTop] || m_shaders[InterlacedBot])
++    {
++        ok &= CreateVideoShader(InterlacedTop, m_deinterlacer);
++        ok &= CreateVideoShader(InterlacedBot, m_deinterlacer);
++    }
++    if (!ok)
++        LOG(VB_GENERAL, LOG_ERR, LOC + "Failed to create tone mapping shaders");
++    UpdateColourSpace(false);
++    UpdateShaderParameters();
++}
++
+ #include "moc_mythopenglvideo.cpp"
+diff --speed-large-files --no-dereference --minimal -Naur mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.h mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.h
+--- mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.h	2026-12-27 10:05:12.569210911 +0100
++++ mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideo.h	2026-12-27 12:21:35.168313487 +0100
+@@ -74,6 +74,8 @@
+                               bool CreateReferences = true);
+     void    CleanupDeinterlacers();
+     void    SetupBicubic(VideoResizing& Resize);
++    void    UpdateHDRTonemap (const MythVideoFrame* Frame);
++    QStringList GetHDRTonemapDefines() const;
+ 
+     MythRenderOpenGL* m_openglRender               { nullptr };
+     int            m_gles                          { 0 };
+@@ -90,5 +92,10 @@
+     GLenum         m_textureTarget                 { QOpenGLTexture::Target2D };
+     bool           m_chromaUpsamplingFilter        { false };
+     MythOpenGLTonemap* m_toneMap                   { nullptr };
++    // HDR (PQ/HLG) to SDR tone mapping in the video shaders
++    int            m_hdrTonemap                    { 0 };    // 0 none, 1 PQ, 2 HLG
++    int            m_hdrTonemapPeak                { 1000 }; // source peak in nits
++    bool           m_hdrTonemapFast                { false };
++    int            m_fragmentHighp                 { -1 };   // -1 unknown, 0 no, 1 yes
+ };
+ #endif
+diff --speed-large-files --no-dereference --minimal -Naur mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideoshaders.h mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideoshaders.h
+--- mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideoshaders.h	2026-12-27 10:05:12.569224410 +0100
++++ mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglvideoshaders.h	2026-12-27 12:21:35.169917906 +0100
+@@ -25,6 +25,113 @@
+ "    gl_FragColor = vec4(color.rgb, 1.0);\n"
+ "}\n";
+ 
++// HDR to SDR tone mapping, shared by the RGB and YUV video shaders.
++// Input:  BT.2020 primaries, PQ (MYTHTV_PQ) or HLG (MYTHTV_HLG) non-linear RGB.
++// Output: BT.709 primaries, BT.1886 (gamma 2.4) for an SDR display.
++// MYTHTV_PEAK is the source peak luminance in nits. SDR reference white is
++// mapped to 203 nits (ITU-R BT.2408) and highlights are compressed on
++// max(R,G,B) so that hue is preserved, either with the ITU-R BT.2390 EETF
++// (exact, MYTHTV_SRCPQ/MAXLUM/KS precomputed) or with a cheap rational knee
++// and a polynomial output gamma (MYTHTV_TMFAST, for low end GPUs).
++// N.B. needs highp (fp32) in fragment shaders.
++static const QString HDRTonemapFunctions =
++"#define PQ_M1 0.1593017578125\n"
++"#define PQ_M2 78.84375\n"
++"#define PQ_C1 0.8359375\n"
++"#define PQ_C2 18.8515625\n"
++"#define PQ_C3 18.6875\n"
++"#define SDR_WHITE 203.0\n"
++"highp vec3 pq_eotf(highp vec3 e)\n"
++"{\n"
++"    highp vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / PQ_M2));\n"
++"    highp vec3 n = max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p);\n"
++"    return pow(n, vec3(1.0 / PQ_M1));\n"
++"}\n"
++"highp float pq_eotf1(highp float e)\n"
++"{\n"
++"    highp float p = pow(clamp(e, 0.0, 1.0), 1.0 / PQ_M2);\n"
++"    return pow(max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);\n"
++"}\n"
++"highp float pq_oetf1(highp float l)\n"
++"{\n"
++"    highp float y = pow(clamp(l, 0.0, 1.0), PQ_M1);\n"
++"    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);\n"
++"}\n"
++"#ifdef MYTHTV_HLG\n"
++"highp float hlg_inv1(highp float e)\n"
++"{\n"
++"    if (e <= 0.5)\n"
++"        return e * e / 3.0;\n"
++"    return (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;\n"
++"}\n"
++"#endif\n"
++"highp vec3 HDRToSDR(highp vec3 rgb)\n"
++"{\n"
++"#ifdef MYTHTV_HLG\n"
++"    // HLG inverse OETF and OOTF (system gamma 1.2) for a 1000 nit display\n"
++"    rgb = clamp(rgb, 0.0, 1.0);\n"
++"    rgb = vec3(hlg_inv1(rgb.r), hlg_inv1(rgb.g), hlg_inv1(rgb.b));\n"
++"    highp float ys = dot(rgb, vec3(0.2627, 0.6780, 0.0593));\n"
++"    rgb = rgb * MYTHTV_PEAK * pow(max(ys, 1e-6), 0.2);\n"
++"#else\n"
++"    rgb = pq_eotf(rgb) * 10000.0;\n"
++"#endif\n"
++"    rgb = rgb / SDR_WHITE;\n"
++"    highp float sig = max(max(rgb.r, rgb.g), rgb.b);\n"
++"#ifdef MYTHTV_TMFAST\n"
++"    // Fast: rational highlight knee on max(R,G,B) in the linear domain.\n"
++"    // Identity below MYTHTV_KNEE, maps the source peak to 1.0 (C1 smooth).\n"
++"    if (sig > MYTHTV_KNEE)\n"
++"    {\n"
++"        highp float d = sig - MYTHTV_KNEE;\n"
++"        highp float newsig = min(MYTHTV_KNEE + d / (1.0 + MYTHTV_KNEEB * d), 1.0);\n"
++"        rgb *= newsig / sig;\n"
++"    }\n"
++"#else\n"
++"    // Exact: ITU-R BT.2390 EETF on max(R,G,B), in the PQ domain\n"
++"    if (sig > 0.0)\n"
++"    {\n"
++"        highp float e = pq_oetf1(sig * (SDR_WHITE / 10000.0)) / MYTHTV_SRCPQ;\n"
++"        if (e > MYTHTV_KS)\n"
++"        {\n"
++"            highp float t  = (e - MYTHTV_KS) / (1.0 - MYTHTV_KS);\n"
++"            highp float t2 = t * t;\n"
++"            highp float t3 = t2 * t;\n"
++"            e = (2.0 * t3 - 3.0 * t2 + 1.0) * MYTHTV_KS +\n"
++"                (t3 - 2.0 * t2 + t) * (1.0 - MYTHTV_KS) +\n"
++"                (-2.0 * t3 + 3.0 * t2) * MYTHTV_MAXLUM;\n"
++"        }\n"
++"        highp float newsig = pq_eotf1(min(e, 1.0) * MYTHTV_SRCPQ) * (10000.0 / SDR_WHITE);\n"
++"        rgb *= newsig / sig;\n"
++"    }\n"
++"#endif\n"
++"    // BT.2020 -> BT.709 primaries\n"
++"    rgb = mat3( 1.6605, -0.1246, -0.0182,\n"
++"               -0.5876,  1.1329, -0.1006,\n"
++"               -0.0728, -0.0083,  1.1187) * rgb;\n"
++"    rgb = clamp(rgb, 0.0, 1.0);\n"
++"#ifdef MYTHTV_TMFAST\n"
++"    // BT.1886 inverse EOTF (gamma 2.4) approximated by a polynomial in\n"
++"    // sqrt(x) - max error ~1% - avoiding pow()\n"
++"    highp vec3 s = sqrt(rgb);\n"
++"    return s * (1.51736 + s * (-1.30047 + s * (1.26035 + s * -0.47904)));\n"
++"#else\n"
++"    // BT.1886 inverse EOTF (gamma 2.4)\n"
++"    return pow(rgb, vec3(1.0 / 2.4));\n"
++"#endif\n"
++"}\n";
++
++// Tone mapping for RGB frames (e.g. composed DRM-PRIME frames where the EGL
++// implementation has already converted YUV to non-linear RGB).
++static const QString RGBTonemapFragmentShader =
++"uniform sampler2D s_texture0;\n"
++"varying highp vec2 v_texcoord0;\n"
++"void main(void)\n"
++"{\n"
++"    highp vec3 rgb = texture2D(s_texture0, v_texcoord0).rgb;\n"
++"    gl_FragColor = vec4(HDRToSDR(rgb), 1.0);\n"
++"}\n";
++
+ #if CONFIG_MEDIACODEC
+ static const QString MediaCodecVertexShader =
+ "attribute highp vec2 a_position;\n"
+@@ -183,7 +290,9 @@
+ "    gl_FragColor = vec4(mix(yuv.arb, yuv.grb, step(fract(v_texcoord0.x * COLUMN), 0.5)), 1.0) * m_colourMatrix;\n"
+ "#else\n"
+ "    gl_FragColor = yuv * m_colourMatrix;\n"
+-"#ifdef MYTHTV_COLOURMAPPING\n"
++"#if defined(MYTHTV_PQ) || defined(MYTHTV_HLG)\n"
++"    gl_FragColor = vec4(HDRToSDR(gl_FragColor.rgb), gl_FragColor.a);\n"
++"#elif defined(MYTHTV_COLOURMAPPING)\n"
+ "    gl_FragColor = ColourMap(gl_FragColor);\n"
+ "#endif\n"
+ "#endif\n"
+@@ -431,7 +540,9 @@
+ "#endif\n"
+ 
+ "    fragmentColor = (vec4(yuv) / vec4(65535.0, 65535.0, 65535.0, 1.0)) * m_colourMatrix;\n"
+-"#ifdef MYTHTV_COLOURMAPPING\n"
++"#if defined(MYTHTV_PQ) || defined(MYTHTV_HLG)\n"
++"    fragmentColor = vec4(HDRToSDR(fragmentColor.rgb), fragmentColor.a);\n"
++"#elif defined(MYTHTV_COLOURMAPPING)\n"
+ "    fragmentColor = ColourMap(fragmentColor);\n"
+ "#endif\n"
+ "}\n";
+--
+
+MiniMyth2

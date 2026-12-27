@@ -1,0 +1,46 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+This patch fixes building the libplacebo renderer with OpenGL ES.
+
+GL_R16 and GL_RG16 are not defined by the GLES headers (they exist only as
+GL_R16_EXT/GL_RG16_EXT from GL_EXT_texture_norm16), so with a GLES Qt build
+mythopenglplacebovideo.cpp fails to compile.
+The patch uses QOpenGLTexture::R16_UNorm/RG16_UNorm instead, which have the
+same values (0x822A/0x822C), as other MythTV OpenGL code already does.
+There is no functional change for desktop OpenGL.
+
+diff --speed-large-files --no-dereference --minimal -Naur mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglplacebovideo.cpp mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglplacebovideo.cpp
+--- mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglplacebovideo.cpp	2026-12-26 15:51:42.082223587 +0100
++++ mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythopenglplacebovideo.cpp	2026-12-26 15:51:42.125983642 +0100
+@@ -5,6 +5,7 @@
+ #include <cstring>
+ 
+ // Qt
++#include <QOpenGLTexture>
+ #include <QPen>
+ 
+ // MythTV
+@@ -598,7 +599,14 @@
+             if (glesNoNorm16 && MythVideoFrame::HardwareFormat(m_inputType))
+                 iformat = isTwoChannelPlane ? GL_RG16UI : GL_R16UI;
+             else
+-                iformat = isTwoChannelPlane ? GL_RG16   : GL_R16;
++            {
++                // GL_R16/GL_RG16 are not defined by the GLES headers
++                // (only as GL_EXT_texture_norm16 _EXT variants), so use
++                // the Qt enums which carry the same values.
++                iformat = isTwoChannelPlane
++                    ? static_cast<GLenum>(QOpenGLTexture::RG16_UNorm)
++                    : static_cast<GLenum>(QOpenGLTexture::R16_UNorm);
++            }
+         }
+         else
+         {
+--
+
+MiniMyth2

@@ -132,11 +132,16 @@ PATCHFILES += 0212-external-udfread-fix-arm5te-compilation.patch
 PATCHFILES += 0213-make-dvd-images-autoplay-at-media-insert.patch
 PATCHFILES += 0214-themes-recordings-ui-all-episode-listing.patch
 PATCHFILES += 0215-libmythtv-mythvideooutgpu-fix-tearing.patch
-
 # bring back fronend reral time threads support
 PATCHFILES += 0216-mythfrontend-make-Enable-realtime-priority-threads-w.patch
-#
+# move 5sec periodic DB list item updates to background from playback loop.
 PATCHFILES += 0217-playbackbox-defer-recordings-list-item-updates-during-playback.patch
+# fix compiling with GLES
+PATCHFILES += 0218-mythopenglplacebovideo-fix-gles-build-GL_R16-GL_RG16.patch
+#
+PATCHFILES += 0219-mythdrmprimeinterop-keep-composed-path-for-nv15.patch
+PATCHFILES += 0220-mythdrmprimeinterop-fix-p010-depth-scaling.patch
+PATCHFILES += 0221-opengl-add-hdr-to-sdr-tonemapping.patch
 
 # Patches related to OSD
 PATCHFILES += 0222-OSD-ticket9633-progressbar-on-osd.patch
@@ -202,6 +207,7 @@ DEPENDS = \
 	lib/libiec61883 \
 	lib/libmusicbrainz5 \
 	lib/libogg \
+	lib/libplacebo \
 	lib/libtiff \
 	lib/libsamplerate \
 	lib/libsoundtouch \

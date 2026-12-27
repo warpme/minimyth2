@@ -1,0 +1,40 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+This patch fixes a white/pink picture with 10bit P010 DRM-PRIME frames
+(e.g. cedrus on Allwinner H313/H616/H6).
+
+DRM-PRIME decoder contexts never set MythVideoFrame::m_colorshifted, so the
+colourspace code treats P010 like yuv420p10le (10bit LSB aligned) and
+multiplies the samples by 64. P010 is MSB aligned, so the R16 texture
+samples are already normalised and the result is heavily overexposed.
+The patch sets m_colorshifted from the real texture format (P010/P016) on
+the separate textures path, so the correct depth scaling is used.
+
+diff --speed-large-files --no-dereference --minimal -Naur mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
+--- mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp	2026-12-27 10:45:39.294746295 +0100
++++ mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp	2026-12-27 10:45:39.333522601 +0100
+@@ -207,6 +207,16 @@
+             textures = m_openglTextures[id];
+         }
+ 
++        // DRM-PRIME frames never get m_colorshifted set by the decoder
++        // context. P010/P016 planes are MSB-aligned in R16 textures, so
++        // they must not get the LSB (yuv420p10le) depth scaling - which
++        // multiplies the samples by 64 and gives a white/pink picture.
++        if (!textures.empty())
++        {
++            VideoFrameType format = textures[0]->m_frameFormat;
++            Frame->m_colorshifted = (format == FMT_P010) || (format == FMT_P016);
++        }
++
+         if (textures.empty() ? false :
+             MythVideoFrame::YUVFormat(textures[0]->m_frameFormat))
+         {
+--
+
+MiniMyth2

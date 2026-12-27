@@ -1,0 +1,45 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+This patch fixes a black screen with 10bit content from decoders that
+output NV15 DRM-PRIME frames (e.g. rkvdec on RK3588/RK3576).
+
+Upstream commit 1cbe562ccb forces the 'separate textures' path for all
+DRM-PRIME frames with more than 8bit colour depth. For a single layer frame
+this path ends in CreateSeparate2(), which only knows NV12/NV21/P010. NV15
+(10bit packed, 2 planes) falls back to FMT_YV12 (3 planes), texture creation
+fails with "Inconsistent plane count" and nothing is displayed.
+The patch forces the separate path only when it can handle the frame layout
+(multiple layers, or a single P010 layer). Other single layer high depth
+formats like NV15 stay on the EGL composed path, as before 1cbe562ccb.
+
+diff --speed-large-files --no-dereference --minimal -Naur mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp
+--- mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp	2026-12-27 09:51:04.959797348 +0100
++++ mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythtv/opengl/mythdrmprimeinterop.cpp	2026-12-27 09:51:04.994125949 +0100
+@@ -190,8 +190,18 @@
+         MythAVUtil::PixelFormatToFrameType(static_cast<AVPixelFormat>(Frame->m_swPixFmt));
+     bool high_depth = (MythVideoFrame::ColorDepth(swType) > 8) ||
+                       (ColourSpace->GetColourSpaceDepth() > 8);
++    // Only force the separate path when it can actually handle the layout:
++    // either multiple layers, or a single layer that CreateSeparate2() knows
++    // how to split (P010). Other single-layer high depth formats (e.g. NV15
++    // from rkvdec) are not supported there and would fail with "Inconsistent
++    // plane count", so keep them on the EGL composed path.
++    static constexpr uint32_t kDRMFormatP010 =
++        static_cast<uint32_t>('P') | (static_cast<uint32_t>('0') << 8) |
++        (static_cast<uint32_t>('1') << 16) | (static_cast<uint32_t>('0') << 24);
++    bool separate_ok = (drmdesc->nb_layers > 1) ||
++                       (drmdesc->layers[0].format == kDRMFormatP010);
+     bool composed   = static_cast<uint>(drmdesc->nb_layers) == 1 &&
+-                      m_composable && !high_depth;
++                      m_composable && !(high_depth && separate_ok);
+     auto id         = reinterpret_cast<unsigned long long>(drmdesc);
+ 
+     auto Separate = [this, id, drmdesc, Frame, firstpass, ColourSpace]
+--
+
+MiniMyth2
