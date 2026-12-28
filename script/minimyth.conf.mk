@@ -31,7 +31,7 @@ mm_SOFTWARE               ?= \
                             voip \
                             makemkv \
                             connman \
-                            weston \
+                            sway \
                             vulkan \
                             iwd \
                             bootloader \
