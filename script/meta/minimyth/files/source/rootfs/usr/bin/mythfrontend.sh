@@ -145,6 +145,12 @@ case "${MM_MYTHTV_DRAW_ON}" in
         /usr/bin/logger -t minimyth -p "local0.info" "[mythfrontend.sh] Starting mythfrontend in Wayland ..."
         export WAYLAND_DISPLAY=wayland-1
         export QT_QPA_PLATFORM=wayland-egl
+        if [ -n "`/bin/pidof sway`" ] ; then
+            # sway IPC socket - needed by mythfrontend for video mode switching
+            export SWAYSOCK="/var/run/xdg/minimyth/sway-ipc.`/usr/bin/id -u minimyth`.`/bin/pidof sway`.sock"
+            export I3SOCK="${SWAYSOCK}"
+            unset DISPLAY
+        fi
         ;;
 
     x11|*)
@@ -208,6 +214,12 @@ elif [ x$1 = "xwayland" ] ; then
     /usr/bin/logger -t minimyth -p "local0.info" "[mythfrontend.sh] Starting mythfrontend in Wayland ..."
     export WAYLAND_DISPLAY=wayland-1
     export QT_QPA_PLATFORM=wayland-egl
+    if [ -n "`/bin/pidof sway`" ] ; then
+        # sway IPC socket - needed by mythfrontend for video mode switching
+        export SWAYSOCK="/var/run/xdg/minimyth/sway-ipc.`/usr/bin/id -u minimyth`.`/bin/pidof sway`.sock"
+        export I3SOCK="${SWAYSOCK}"
+        unset DISPLAY
+    fi
     ${SETUP_CGROUPS} su minimyth -c "${myth_cmdline}"
 
 elif [ x$1 != "x" ] ; then

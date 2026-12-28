@@ -5,7 +5,7 @@
 . /etc/rc.d/functions
 
 # steep is 0.5 sec
-weston_start_timeout=20
+compositor_start_timeout=20
 
 start() {
 
@@ -35,31 +35,41 @@ start() {
         /bin/chmod 777 -R /dev/input*
         /bin/chmod 777 -R /dev/vchiq
 
-        /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Starting Weston ..."
-        if [ -z "`/bin/pidof weston`" ] ; then
+        # Wayland compositor: weston (default) or sway (sway supports video
+        # mode/refresh rate switching in mythfrontend)
+        if [ "x${MM_WAYLAND_COMPOSITOR}" = "xsway" ] ; then
+            comp=sway
+            comp_cmd="/usr/bin/sway.sh /etc/sway-minimal.conf"
+        else
+            comp=weston
+            comp_cmd="/usr/bin/weston.sh --config=/etc/weston-minimal.ini"
+        fi
 
-            mm_message_output info "starting Weston ..."
+        /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Starting ${comp} ..."
+        if [ -z "`/bin/pidof ${comp}`" ] ; then
+
+            mm_message_output info "starting ${comp} ..."
 
             if [ -z "`/bin/pidof seatd`" ] ; then
                 /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Starting seatd ..."
                 /usr/bin/seatd -uminimyth -gminimyth -l debug > /var/log/seatd.log 2>&1 &
             fi
 
-            openvt -v -w -s -- su minimyth -c "/usr/bin/weston.sh --config=/etc/weston-minimal.ini" &
+            openvt -v -w -s -- su minimyth -c "${comp_cmd}" &
 
             i=0
-            while [ $i -lt ${weston_start_timeout} ] ; do
+            while [ $i -lt ${compositor_start_timeout} ] ; do
 
                 i=$((${i} + 1))
                 # it looks like dash not works as expected with [ -e "/var/run/xdg/minimyth/wayland*.lock" ]
                 # so check wayland socket more brutally...
                 if [ ! x$(ls /var/run/xdg/minimyth/wayland*.lock 2>/dev/null) = "x" ] ; then
-                    i=${weston_start_timeout}
-                    /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Weston started -> starting mythfrontend ..."
+                    i=${compositor_start_timeout}
+                    /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] ${comp} started -> starting mythfrontend ..."
                     break
                 else
-                    if [ $i -ge ${weston_start_timeout} ] ; then
-                        /usr/bin/logger -s -t minimyth -p "local0.err" "[init.d/frontend] Timeout starting Weston ..."
+                    if [ $i -ge ${compositor_start_timeout} ] ; then
+                        /usr/bin/logger -s -t minimyth -p "local0.err" "[init.d/frontend] Timeout starting ${comp} ..."
                         exit 1
                     else
                         /bin/sleep 0.5
@@ -245,10 +255,16 @@ stop() {
         /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Stoping mythfrontend (in Wayland mode) ..."
         killall mythfrontend
 
-        mm_message_output info "stopping Weston ..."
+        mm_message_output info "stopping Wayland compositor ..."
 
-        /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Stoping Weston (in Wayland mode) ..."
-        killall weston
+        if [ -n "`/bin/pidof sway`" ] ; then
+            /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Stoping sway (in Wayland mode) ..."
+            killall sway
+        fi
+        if [ -n "`/bin/pidof weston`" ] ; then
+            /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Stoping Weston (in Wayland mode) ..."
+            killall weston
+        fi
 
     else
 
