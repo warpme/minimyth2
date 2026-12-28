@@ -161,9 +161,13 @@ DEPENDS = \
 		system/bumblebee \
 		system/bbswitch) \
 	$(if $(filter sway,$(mm_SOFTWARE)), \
-		wayland/sway) \
+		wayland/sway \
+		wayland/foot \
+		utils/seatd) \
 	$(if $(filter weston,$(mm_SOFTWARE)), \
-		wayland/weston) \
+		wayland/weston \
+		wayland/foot \
+		utils/seatd)   \
 	$(if $(filter vulkan,$(mm_SOFTWARE)), \
 		vulkan/vulkan) \
 	X11/xdotool \
