@@ -1,9 +1,8 @@
 
 GARNAME      = sway
-GARVERSION   = 1.6.1
+GARVERSION   = 1.12
 CATEGORIES   = wayland
 MASTER_SITES = https://github.com/swaywm/sway/releases/download/$(GARVERSION)/
-PATCHFILES   = $(DISTNAME)-skip-uid-guid-drop-check.patch
 DISTFILES    = $(DISTNAME).tar.gz
 LICENSE      = $(GARNAME)
 $(GARNAME)_LICENSE_TEXT = $(WORKSRC)/LICENSE
@@ -29,8 +28,7 @@ INSTALL_SCRIPTS    = meson
 
 MESON_CONFIGURE_ARGS = \
 	--buildtype=release \
-	-D man-pages="disabled" \
-	-D gdk-pixbuf="disabled" \
-	-D xwayland="disabled" \
+	-Dman-pages="disabled" \
+	-Dwerror=false \
 
 include ../../gar.mk
