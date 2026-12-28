@@ -1,32 +1,24 @@
-GARNAME = libevdev
-GARVERSION = 1.3
-CATEGORIES = $(CATEGORY)
+
+GARNAME      = libevdev
+GARVERSION   = 1.14.0
+CATEGORIES   = xorg
 MASTER_SITES = http://www.freedesktop.org/software/$(GARNAME)/
-DISTFILES = $(DISTNAME).tar.xz
-LICENSE = $(GARNAME)
+DISTFILES    = $(DISTNAME).tar.xz
+LICENSE      = $(GARNAME)
 $(GARNAME)_LICENSE_TEXT = $(WORKSRC)/COPYING
 DESCRIPTION = 
 define BLURB
 endef
 
-DEPENDS = lang/c \
-	$(CATEGORY)/xorgproto
+DEPENDS = lang/c xorg/xorgproto
 
-CATEGORY := $(shell basename $(shell dirname $(shell pwd)))
+CONFIGURE_SCRIPTS  = meson
+BUILD_SCRIPTS      = meson
+INSTALL_SCRIPTS    = meson
 
-CONFIGURE_SCRIPTS = $(WORKSRC)/configure
-BUILD_SCRIPTS     = $(WORKSRC)/Makefile
-INSTALL_SCRIPTS   = $(WORKSRC)/Makefile
+MESON_CONFIGURE_ARGS = \
+	--buildtype=release \
+	-Ddocumentation=disabled \
+	-Dtests=disabled \
 
-CONFIGURE_ARGS = $(DIRPATHS) --build=$(GARBUILD) --host=$(GARHOST) \
-	--enable-shared \
-	--disable-static \
-	--enable-silent-rules \
-	--with-gnu-ld
-
-GAR_EXTRA_CONF += $(CATEGORY)/xorg/package-api.mk
 include ../../gar.mk
-
-post-install:
-	@rm -f $(DESTDIR)$(libdir)/$(GARNAME).la
-	@$(MAKECOOKIE)
