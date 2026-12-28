@@ -75,7 +75,6 @@ DEPENDS   =            \
 	lib/fontconfig \
 	lib/icu        \
 	lib/libjpeg-turbo \
-	lib/libjpeg    \
 	lib/libmng     \
 	lib/libpng     \
 	lib/libtiff    \

@@ -10,7 +10,7 @@ DESCRIPTION =
 define BLURB
 endef
 
-DEPENDS = lang/c lang/cxx devel/zlib lib/libjpeg utils/xz
+DEPENDS = lang/c lang/cxx devel/zlib lib/libjpeg-turbo utils/xz
 
 CONFIGURE_SCRIPTS = $(WORKSRC)/configure
 BUILD_SCRIPTS     = $(WORKSRC)/Makefile

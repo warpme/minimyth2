@@ -14,7 +14,6 @@ DEPENDS = lang/c \
 	gstreamer/gstreamer \
 	lib/alsa-lib \
 	gtk/graphene \
-	lib/libjpeg \
 	lib/libjpeg-turbo \
 	lib/libpng \
 	lib/libtheora \

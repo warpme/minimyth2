@@ -12,7 +12,7 @@ DESCRIPTION =
 define BLURB
 endef
 
-DEPENDS   = lang/c xorg/xorg lib/libjpeg devel/zlib
+DEPENDS   = lang/c xorg/xorg lib/libjpeg-turbo devel/zlib
 BUILDDEPS = gtk/glib utils/bc
 
 CONFIGURE_SCRIPTS = custom

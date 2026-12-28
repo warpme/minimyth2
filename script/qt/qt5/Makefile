@@ -27,7 +27,7 @@ DEPENDS   =            \
 	lib/freetype   \
 	lib/fontconfig \
 	lib/icu        \
-	lib/libjpeg    \
+	lib/libjpeg-turbo \
 	lib/libmng     \
 	lib/libpng     \
 	lib/libtiff    \

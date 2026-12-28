@@ -11,7 +11,7 @@ DESCRIPTION =
 define BLURB
 endef
 
-DEPENDS   = lang/c lib/freetype lib/libjpeg lib/libtiff devel/zlib python2/python
+DEPENDS   = lang/c lib/freetype lib/libjpeg-turbo lib/libtiff devel/zlib python2/python
 BUILDDEPS = python2/python-distutilscross
 
 WORKSRC = $(WORKDIR)/$(patsubst python-%,%,$(GARNAME))-$(GARVERSION)

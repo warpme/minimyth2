@@ -10,7 +10,7 @@ DESCRIPTION  =
 define BLURB
 endef
 
-DEPENDS = lang/c lib/libpng lib/libjpeg lib/libgcrypt lib/libnsl
+DEPENDS = lang/c lib/libpng lib/libjpeg-turbo lib/libgcrypt lib/libnsl
 
 WORKBLD = $(WORKSRC)_build
 

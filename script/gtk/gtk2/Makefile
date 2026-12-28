@@ -12,7 +12,7 @@ DESCRIPTION =
 define BLURB
 endef
 
-DEPENDS    = lang/c lang/cxx gtk/atk gtk/cairo gtk/gdk-pixbuf gtk/glib gtk/pango lib/libjpeg lib/libpng lib/libtiff xorg/xorg
+DEPENDS    = lang/c lang/cxx gtk/atk gtk/cairo gtk/gdk-pixbuf gtk/glib gtk/pango lib/libjpeg-turbo lib/libpng lib/libtiff xorg/xorg
 BUILDDEPS  = gtk/gtk-doc
 
 CONFIGURE_SCRIPTS  = $(WORKSRC)/configure
