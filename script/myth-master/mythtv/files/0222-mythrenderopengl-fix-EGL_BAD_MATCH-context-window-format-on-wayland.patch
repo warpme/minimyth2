@@ -1,0 +1,89 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+This patch fixes OpenGL failing on Wayland compositors like sway with
+"QWaylandGLContext::makeCurrent: eglError: 0x3009" (EGL_BAD_MATCH), after
+which MythTV falls back to the Qt painter and video playback does not work.
+
+MythRenderOpenGL::SetWidget() synced only the alpha size of the context
+format with the window format, and only when the window alpha was >= 0.
+On sway the window format reports alpha -1 ('don't care') at this point,
+so the context kept alpha 2 (10bit) or 8, while the window surface got an
+EGL config without alpha. Context and surface then use different EGL
+configs and eglMakeCurrent fails. On Weston the window already reported
+alpha 0, so the sync happened and it worked.
+
+The patch syncs the R/G/B sizes too, treats a window alpha of -1 as 0 on
+Wayland, and verifies the context with a test makeCurrent() on the window.
+If that still fails, the context is recreated with the alternative alpha
+size (0 <-> 2/8) before giving up.
+
+diff --speed-large-files --no-dereference --minimal -Naur mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythui/opengl/mythrenderopengl.cpp mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythui/opengl/mythrenderopengl.cpp
+--- mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythui/opengl/mythrenderopengl.cpp	2026-12-28 13:38:32.503256704 +0100
++++ mythtv-b81ed2e8485a9d4a9f27aef51fb20b00e3e9ccb4/mythtv/libs/libmythui/opengl/mythrenderopengl.cpp	2026-12-28 13:38:49.213285070 +0100
+@@ -565,16 +565,25 @@
+     }
+ #endif
+ 
++    // The context and the window surface must end up with the same EGL
++    // config, otherwise eglMakeCurrent fails with EGL_BAD_MATCH (0x3009).
++    // N.B. on Wayland a window alpha of -1 means 'don't care' - the EGL config
++    // chooser then prefers configs without alpha, so treat it as 0 (the alpha
++    // was previously only synced when >= 0, which broke e.g. sway).
+     const QSurfaceFormat winFmt = m_window->format();
++    QSurfaceFormat ctxFmt = format();
++    if (winFmt.redBufferSize() >= 0)
++        ctxFmt.setRedBufferSize(winFmt.redBufferSize());
++    if (winFmt.greenBufferSize() >= 0)
++        ctxFmt.setGreenBufferSize(winFmt.greenBufferSize());
++    if (winFmt.blueBufferSize() >= 0)
++        ctxFmt.setBlueBufferSize(winFmt.blueBufferSize());
+     if (winFmt.alphaBufferSize() >= 0)
+-    {
+-        QSurfaceFormat ctxFmt = format();
+-        if (ctxFmt.alphaBufferSize() != winFmt.alphaBufferSize())
+-        {
+-            ctxFmt.setAlphaBufferSize(winFmt.alphaBufferSize());
+-            setFormat(ctxFmt);
+-        }
+-    }
++        ctxFmt.setAlphaBufferSize(winFmt.alphaBufferSize());
++    else if (QGuiApplication::platformName().contains("wayland", Qt::CaseInsensitive))
++        ctxFmt.setAlphaBufferSize(0);
++    if (ctxFmt != format())
++        setFormat(ctxFmt);
+ 
+     if (!create())
+     {
+@@ -582,6 +591,24 @@
+     }
+     else
+     {
++        // Verify the context can be used with the window surface. If not, the
++        // platform chose a different EGL config for the window (e.g. with or
++        // without alpha) - retry with the alternative alpha size.
++        if (!QOpenGLContext::makeCurrent(m_window))
++        {
++            const int depth = std::max(ctxFmt.redBufferSize(), 8);
++            const int other = (ctxFmt.alphaBufferSize() > 0) ? 0 : ((depth == 10) ? 2 : 8);
++            LOG(VB_GENERAL, LOG_WARNING, LOC +
++                QString("Context/window format mismatch - retrying with alpha %1").arg(other));
++            ctxFmt.setAlphaBufferSize(other);
++            setFormat(ctxFmt);
++            if (!create())
++                LOG(VB_GENERAL, LOG_CRIT, LOC + "Failed to create OpenGLContext!");
++            else if (!QOpenGLContext::makeCurrent(m_window))
++                LOG(VB_GENERAL, LOG_ERR, LOC + "Context/window format mismatch - retry failed");
++        }
++        if (QOpenGLContext::currentContext() == this)
++            QOpenGLContext::doneCurrent();
+         Widget->setAttribute(Qt::WA_PaintOnScreen);
+     }
+ 
+--
+
+MiniMyth2

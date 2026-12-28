@@ -132,28 +132,30 @@ PATCHFILES += 0212-external-udfread-fix-arm5te-compilation.patch
 PATCHFILES += 0213-make-dvd-images-autoplay-at-media-insert.patch
 PATCHFILES += 0214-themes-recordings-ui-all-episode-listing.patch
 PATCHFILES += 0215-libmythtv-mythvideooutgpu-fix-tearing.patch
-# bring back fronend reral time threads support
+
+# bring back fronend real-time threads support
 PATCHFILES += 0216-mythfrontend-make-Enable-realtime-priority-threads-w.patch
 # move 5sec periodic DB list item updates to background from playback loop.
 PATCHFILES += 0217-playbackbox-defer-recordings-list-item-updates-during-playback.patch
 # fix compiling with GLES
 PATCHFILES += 0218-mythopenglplacebovideo-fix-gles-build-GL_R16-GL_RG16.patch
-#
+
+# hdr related fices and additions
 PATCHFILES += 0219-mythdrmprimeinterop-keep-composed-path-for-nv15.patch
 PATCHFILES += 0220-mythdrmprimeinterop-fix-p010-depth-scaling.patch
 PATCHFILES += 0221-opengl-add-hdr-to-sdr-tonemapping.patch
+PATCHFILES += 0222-mythrenderopengl-fix-EGL_BAD_MATCH-context-window-format-on-wayland.patch
 
 # Patches related to OSD
-PATCHFILES += 0222-OSD-ticket9633-progressbar-on-osd.patch
-PATCHFILES += 0223-OSD-Add-mythnotification-custom-styles-support-via-UDP.patch
-PATCHFILES += 0224-OSD-Add-status-notify-to-mythmediacenter-wide.patch
-PATCHFILES += 0225-OSD-Add-status-notify-to-mythmediacenter.patch
-PATCHFILES += 0227-OSD-Add-interlaced-status-to-OSD-debug-screen.patch
+PATCHFILES += 0240-OSD-ticket9633-progressbar-on-osd.patch
+PATCHFILES += 0241-OSD-Add-mythnotification-custom-styles-support-via-UDP.patch
+PATCHFILES += 0242-OSD-Add-status-notify-to-mythmediacenter-wide.patch
+PATCHFILES += 0243-OSD-Add-status-notify-to-mythmediacenter.patch
+PATCHFILES += 0244-OSD-Add-interlaced-status-to-OSD-debug-screen.patch
 
 # Patches enhancing Network Control
 PATCHFILES += 0283-NetworkControl-Add-set-query-loglevel-commands.patch
 PATCHFILES += 0284-NetworkControl-reduce-connects-logging.patch
-
 # Patches for scripts
 PATCHFILES += 0300-scripts-hardwareprofile-fix-add-aarch64-smolt.patch
 
