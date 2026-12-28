@@ -1,13 +1,11 @@
 
 GARNAME      = wlroots
-GARVERSION   = 0.18.0
+GARVERSION   = 0.20.3
 CATEGORIES   = $(CATEGORY)
 MASTER_SITES = https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/$(GARVERSION)/
 DISTFILES    = $(GARVERSION).tar.gz
 LICENSE      = $(GARNAME)
 $(GARNAME)_LICENSE_TEXT = $(WORKSRC)/LICENSE
-
-WORKSRC = $(WORKDIR)/$(DISTNAME)-4666996b2a34b53899aedafcd3586fb1c7a16af6
 
 DESCRIPTION = 
 define BLURB
@@ -19,6 +17,7 @@ DEPENDS = lang/c \
 	opengl/opengl \
 	xorg/pixman \
 	utils/seatd \
+	wayland/lcms2 \
 
 CONFIGURE_SCRIPTS  = meson
 BUILD_SCRIPTS      = meson
@@ -28,5 +27,7 @@ MESON_CONFIGURE_ARGS = \
 	--buildtype=release \
 	-D examples="false" \
 	-D xwayland="disabled" \
+	-D color-management="enabled" \
+	-D werror=false \
 
 include ../../gar.mk
