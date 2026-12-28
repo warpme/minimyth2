@@ -29,6 +29,7 @@ DEPENDS = lang/c \
 	lib/dbus \
 	xorg/libXcursor \
 	utils/seatd \
+	wayland/lcms2 \
 
 CONFIGURE_SCRIPTS  = meson
 BUILD_SCRIPTS      = meson
