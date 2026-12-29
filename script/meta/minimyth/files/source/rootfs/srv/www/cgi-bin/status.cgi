@@ -245,11 +245,25 @@ if (@gpu_curr_freq)
 my $status_cpu_freq_head = "";
 my @status_cpu_freq_body = ();
 my @cpus_stats = `find /sys/devices/system/cpu/cpufreq/policy*/stats -name trans_table`;
+my @cpus_governors = `find /sys/devices/system/cpu/cpufreq/policy* -name scaling_governor`;
 if (@cpus_stats)
 {
     $status_cpu_freq_head = "CPU DVFS Frequency Statistics";
     @status_cpu_freq_body = ();
 
+    foreach my $cpu_governor (@cpus_governors) {
+
+        if (open(FILE, "cat $cpu_governor |"))
+        {
+            while (<FILE>)
+            {
+                chomp;
+                push(@status_cpu_freq_body, "Scaling governor: ".$_);
+            }
+            close(FILE);
+        }
+        push(@status_cpu_freq_body, " ");
+    }
     foreach my $cpu_stats (@cpus_stats) {
 
         if (open(FILE, "cat $cpu_stats |"))
@@ -257,13 +271,13 @@ if (@cpus_stats)
             my $cpu_num = "unknown";
             ($cpu_num) = $cpu_stats =~ /(\d+)/;
             push(@status_cpu_freq_body, "CPU".$cpu_num.":");
-                while (<FILE>)
-                {
-                    chomp;
-                    push(@status_cpu_freq_body, $_);
-                }
-                close(FILE);
+            while (<FILE>)
+            {
+                chomp;
+                push(@status_cpu_freq_body, $_);
             }
+            close(FILE);
+        }
         push(@status_cpu_freq_body, " ");
     }
 
@@ -281,10 +295,22 @@ if (@cpus_stats)
 my $status_gpu_freq_head = "";
 my @status_gpu_freq_body = ();
 my $gpu_freq = `find /sys/bus/platform/drivers/*/*.gpu/devfreq -name trans_stat`;
+my $gpu_governor = `find /sys/bus/platform/drivers/*/*.gpu/devfreq -name governor`;
 if ($gpu_freq)
 {
     $status_gpu_freq_head = "GPU DVFS Freqency Statistics";
     @status_gpu_freq_body = ();
+
+    if (open(FILE, "cat $gpu_governor |"))
+    {
+        while (<FILE>)
+        {
+            chomp;
+            push(@status_gpu_freq_body, "Scaling governor: ".$_);
+        }
+        close(FILE);
+    }
+    push(@status_gpu_freq_body, " ");
 
     if (open(FILE, "cat $gpu_freq |"))
     {
