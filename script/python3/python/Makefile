@@ -13,7 +13,7 @@ DESCRIPTION =
 define BLURB
 endef
 
-DEPENDS    = lang/c lib/ncurses lib/openssl lib/readline devel/zlib lib/libffi db/sqlite
+DEPENDS    = lang/c lib/ncurses lib/openssl lib/readline devel/zlib lib/libffi db/sqlite lib/expat
 BUILDDEPS  = devel/autoconf devel/automake
 ifneq ($(DESTIMG),build)
 BUILDDEPS += python3/python
