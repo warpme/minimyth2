@@ -55,7 +55,11 @@ start() {
                 /usr/bin/seatd -uminimyth -gminimyth -l debug > /var/log/seatd.log 2>&1 &
             fi
 
-            openvt -v -w -s -- su minimyth -c "${comp_cmd}" &
+            # The compositor does the page flips of mythfrontend, so it runs in
+            # the playback cgroup too. Started through move-to-playback-cgroup it
+            # also gets RLIMIT_RTPRIO, which sway uses for SCHED_RR.
+            cg_run="`command -v move-to-playback-cgroup 2>/dev/null`"
+            openvt -v -w -s -- ${cg_run} su minimyth -c "${comp_cmd}" &
 
             i=0
             while [ $i -lt ${compositor_start_timeout} ] ; do
@@ -216,6 +220,25 @@ start() {
                 /usr/bin/irxevent -d /etc/lirc/lircrc
             fi
 
+        fi
+
+        # The X server does the page flips (DRI3/Present) of mythfrontend, so
+        # move it into the playback cgroup. Only the server: the X clients
+        # started by xinitrc (x11vnc, blackbox, unclutter ...) stay in the system
+        # group. xinit runs in the background, so wait for the server.
+        cg_run="`command -v move-to-playback-cgroup 2>/dev/null`"
+        if [ -n "${cg_run}" ] ; then
+            (
+                i=0
+                while [ $i -lt ${compositor_start_timeout} ] ; do
+                    if [ -n "`/bin/pidof Xorg X`" ] ; then
+                        ${cg_run} attach Xorg X 2>&1 | /usr/bin/logger -t minimyth -p "local0.info"
+                        break
+                    fi
+                    i=$((${i} + 1))
+                    /bin/sleep 0.5
+                done
+            ) &
         fi
 
         /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/frontend] Starting mythfrontend (X11) ..."
