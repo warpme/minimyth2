@@ -2,7 +2,7 @@
 #
 # move-to-playback-cgroup - isolate MythTV playback from the rest of the system
 #
-# Version: 2.10
+# Version: 2.11
 # Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
 # Purpose
@@ -14,7 +14,8 @@
 # into two cgroup v2 groups and gives the playback group a guaranteed share of
 # the machine:
 #
-#   playback - mythfrontend and all of its children
+#   playback - mythfrontend and all of its children, and the display server
+#              (sway, weston or the X server, see "Display server")
 #   system   - everything else; user processes present at "setup" and anything
 #              they start later (e.g. shells started by telnetd) end up here.
 #              Kernel threads (kswapd, rcu, kworkers, ...) stay in the root
@@ -58,6 +59,7 @@
 #                                 reclaim; with more, the rest of the system
 #                                 runs out of RAM and the protection is breached)
 #       mythfrontend RLIMIT_RTPRIO 50 (for the MythTV realtime threads option)
+#       display server            in the playback group, RLIMIT_RTPRIO 50
 #
 #   The swap device itself (SD partition or zram) is created by the MiniMyth2
 #   boot scripts; setup only warns when the expected one is missing. zswap
@@ -73,6 +75,29 @@
 #   RLIMIT_RTPRIO the MythTV "realtime priority threads" option gives
 #   SCHED_FIFO to its critical threads only.
 #
+# Display server
+# --------------
+#   With Wayland or X11, mythfrontend does not put frames on the screen itself:
+#   it hands each buffer to the compositor (sway, weston) or the X server
+#   (DRI3/Present), and that process does the page flip on the next vblank.
+#   Left in the system group, it shares one core at cpu.weight 10 with cron
+#   jobs, monitorix etc.; whenever it is late for a vblank the frame is shown
+#   one refresh later, i.e. judder, although mythfrontend itself was on time.
+#   So the display server belongs to the playback group as well:
+#     - sway/weston: start the compositor through this script, e.g.
+#         openvt -s -- move-to-playback-cgroup su minimyth -c "sway ..."
+#       Only then sway gets the raised RLIMIT_RTPRIO before it starts, and sway
+#       (1.8+) uses it to run its main thread as SCHED_RR (minimum priority;
+#       its children are reset to SCHED_OTHER). Programs started by the
+#       compositor (e.g. a terminal) inherit the playback group.
+#     - X server: xinit also starts the X clients (x11vnc, blackbox,
+#       unclutter, ...), which should stay in the system group, so only the
+#       server process is moved, once it runs:
+#         move-to-playback-cgroup attach Xorg X
+#   In addition, setup moves the running display servers (PLAY_DISPLAY_SERVERS)
+#   into the playback group, so a server started before setup, or started the
+#   old way, does not stay in the system group. EGLFS has no display server.
+#
 # Usage
 # -----
 #   move-to-playback-cgroup                    - version, author, detected variant,
@@ -82,13 +107,17 @@
 #                                                exit status 1 when a check fails
 #   move-to-playback-cgroup setup [sys_cpus]   - once at boot, before mythfrontend and
 #                                                the daemons are started
+#   move-to-playback-cgroup attach <name|pid>...
+#                                              - move running processes (with all
+#                                                their threads, not their children)
+#                                                into the playback group
 #   move-to-playback-cgroup <program> [args]   - run <program> in the playback group
 #
 # sys_cpus (optional) sets the cores of the system group, in cpuset list
 # format, e.g. "setup 3", "setup 2-3", "setup 0,3". Without it the cores are
 # chosen automatically (see "Choosing cores").
 #
-# Anything other than "setup" is treated as a command line: its first word must
+# Anything other than "setup" or "attach" is treated as a command line: its first word must
 # be an executable program or script (found in PATH or given as a path),
 # otherwise an error is returned. Arguments are passed through unchanged, so
 # the typical MiniMyth2 call works as is:
@@ -125,7 +154,7 @@
 #   still applied.
 #
 
-VERSION=2.10
+VERSION=2.11
 AUTHOR="Piotr Oniszczuk <piotr.oniszczuk@gmail.com>"
 
 # --- parameters --------------------------------------------------------------
@@ -144,6 +173,8 @@ PLAY_MEM_LOW=""         # playback memory protected from reclaim, e.g. 450M;
 PLAY_MEM_LOW_PCT=50
 PLAY_MEM_LOW_MAX=1024M  # covers a 4K playback working set with margin
 PLAY_RTPRIO=50          # RLIMIT_RTPRIO for mythfrontend (MythTV realtime threads)
+PLAY_DISPLAY_SERVERS="sway weston Xorg X"   # moved into playback by setup;
+                        # empty = leave them where they are
 
 # booted from sd (with swap part)
 SD_ZSWAP_COMPRESSOR=zstd
@@ -377,6 +408,24 @@ setup() {
     for pid in $(rd "$CG/system/cgroup.procs"); do
         is_kthread "$pid" && echo "$pid" > "$CG/cgroup.procs" 2>/dev/null
     done
+
+    # the display server does the page flips of mythfrontend (see "Display server")
+    [ -n "$PLAY_DISPLAY_SERVERS" ] && attach_pids $(display_pids)
+    return 0
+}
+
+display_pids() {  # pids of the running display servers (PLAY_DISPLAY_SERVERS)
+    for n in $PLAY_DISPLAY_SERVERS; do
+        pidof "$n" 2>/dev/null
+    done | tr ' ' '\n' | sort -un
+}
+
+display_pid() {  # display_pid - "<pid> <name>" of the first running display server
+    for n in $PLAY_DISPLAY_SERVERS; do
+        p=$(pidof "$n" 2>/dev/null | awk '{ print $1 }')
+        [ -n "$p" ] && { echo "$p $n"; return 0; }
+    done
+    return 1
 }
 
 rtprio_of() {  # current soft RLIMIT_RTPRIO of a pid
@@ -398,6 +447,42 @@ set_rtprio() {  # set_rtprio <pid> - RLIMIT_RTPRIO is inherited across exec and 
     done
     echo "warning: cannot set RLIMIT_RTPRIO=$PLAY_RTPRIO (no ulimit -r, prlimit or python)" >&2
     return 1
+}
+
+attach_pids() {  # attach_pids <pid>... - returns 0 when at least one was moved
+    ok=1
+    for pid in "$@"; do
+        [ -d "/proc/$pid" ] || continue
+        is_kthread "$pid" && continue
+        if grep -qx '0::/playback' "/proc/$pid/cgroup" 2>/dev/null; then
+            ok=0
+            continue
+        fi
+        if echo "$pid" > "$CG/playback/cgroup.procs" 2>/dev/null; then
+            # raised for a program already running: used only if it asks for
+            # realtime scheduling later (sway does it at start only)
+            set_rtprio "$pid" >/dev/null 2>&1
+            echo "$(rd /proc/$pid/comm) ($pid) moved to the playback group"
+            ok=0
+        else
+            echo "warning: cannot move $(rd /proc/$pid/comm) ($pid) to the playback group" >&2
+        fi
+    done
+    return $ok
+}
+
+attach() {  # attach <name|pid>...
+    [ -n "$1" ] || { echo "usage: $0 attach <name|pid>..." >&2; exit 1; }
+    is_root || { echo "error: must be run as root to move into the playback cgroup" >&2; exit 1; }
+    [ -d "$CG/playback" ] || setup
+    pids=""
+    for a in "$@"; do
+        case "$a" in
+            *[!0-9]*) pids="$pids $(pidof "$a" 2>/dev/null)" ;;
+            *)        pids="$pids $a" ;;
+        esac
+    done
+    attach_pids $pids || { echo "error: no running process found for: $*" >&2; exit 1; }
 }
 
 run() {
@@ -519,6 +604,18 @@ check() {
     else
         echo "  INFO  mythfrontend is not running"
     fi
+
+    if [ -n "$PLAY_DISPLAY_SERVERS" ] && dp=$(display_pid); then
+        dn=${dp#* }; dp=${dp%% *}
+        cond "display server in playback group" "$(grep -qx '0::/playback' /proc/$dp/cgroup 2>/dev/null && echo 1 || echo 0)" "$dn pid $dp: $(sed -n 's/^0:://p' /proc/$dp/cgroup)"
+        case "$(sed 's/.*) //' /proc/$dp/stat 2>/dev/null | awk '{ print $39 }')" in
+            1) pol=SCHED_FIFO ;; 2) pol=SCHED_RR ;; *) pol=SCHED_OTHER ;;
+        esac
+        printf "  INFO  %-34s %s\n" "$dn main thread" "$pol"
+        if [ "$dn" = sway ] && [ "$pol" != SCHED_RR ]; then
+            echo "        (sway gets SCHED_RR only when started through this script)"
+        fi
+    fi
 }
 
 row() {  # row <name> <value> [<value in the other variant>]
@@ -567,6 +664,7 @@ show() {
     echo "  playback cpu.uclamp.min    $PLAY_UCLAMP_MIN"
     echo "  playback memory.low        ${PLAY_MEM_LOW:-auto, $PLAY_MEM_LOW_PCT% of RAM, max $PLAY_MEM_LOW_MAX} ($(mem_low))"
     echo "  mythfrontend RLIMIT_RTPRIO $PLAY_RTPRIO"
+    echo "  display servers            ${PLAY_DISPLAY_SERVERS:-none (not moved)}"
     echo
 
     check
@@ -589,5 +687,6 @@ show() {
 case "$1" in
     "")     show ;;
     setup)  setup "$2" ;;
+    attach) shift; attach "$@" ;;
     *)      run "$@" ;;
 esac
