@@ -1,8 +1,8 @@
 
 GARNAME      = expat
-GARVERSION   = 2.5.0
+GARVERSION   = 2.11.0
 CATEGORIES   = lib
-MASTER_SITES = https://github.com/libexpat/libexpat/releases/download/R_2_5_0/
+MASTER_SITES = https://github.com/libexpat/libexpat/releases/download/R_2_11_0/
 DISTFILES    = $(DISTNAME).tar.bz2
 LICENSE      = MIT
 
