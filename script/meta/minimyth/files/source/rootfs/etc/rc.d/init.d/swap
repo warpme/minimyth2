@@ -1,30 +1,151 @@
 #!/bin/sh
 ################################################################################
 # swap
+#
+# MM_SWAP_ENABLED='yes'        use the swap partition of the boot disk
+#                              (the disk holding the root file system). Swap
+#                              partitions on other disks (e.g. an eMMC with its
+#                              own MiniMyth2 install) are never used. Not used
+#                              when booted from the network (NFS root).
+# MM_ZRAM_SWAP_ENABLED='auto'  zram swap only when no swap partition was
+#                              activated (network boot, or no swap partition
+#                              on the boot disk). With a swap partition,
+#                              move-to-playback-cgroup puts zswap in front of
+#                              it; zram swap there would compress every page
+#                              twice and take the RAM zswap is meant to save.
+#                      'yes'   zram swap always (also next to a swap partition)
+#                      'no'    never
 ################################################################################
 . /etc/rc.d/functions
 
-start() {
+log() {
+    /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/swap] $*"
+}
 
-    if [ "x${MM_SWAP_ENABLED}" = "xyes" ] ; then
+is_netboot() {  # root file system on NFS?
+    fs=$(awk '$5 == "/" { sub(/.* - /, ""); r = $1 } END { print r }' /proc/self/mountinfo 2>/dev/null)
+    case "$fs" in nfs*) return 0 ;; esac
+    for a in $(cat /proc/cmdline 2>/dev/null); do
+        case "$a" in
+            nfsroot=*|root=/dev/nfs) return 0 ;;
+        esac
+    done
+    return 1
+}
 
-        # swap_dev=`blkid -L SWAP`
-        # parse to detect swap part as blkid - by unknown reason - not always properly reports 
-        # block device partition holding swap partition
-        swap_dev=`blkid | grep "TYPE=\"swap\"" | grep "mmcblk" | cut -d" " -f1 | sed -e "s/://g"`
+disk_of() {  # disk_of /dev/mmcblk0p3 -> mmcblk0 (empty when not a partition)
+    p=$(basename "$1")
+    [ -e "/sys/class/block/${p}/partition" ] || return 0
+    basename "$(dirname "$(readlink -f "/sys/class/block/${p}")")"
+}
 
-        if [ ! -z ${swap_dev} ] ; then
-            /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/swap] creating swap on ${swap_dev} ..."
-            /sbin/mkswap ${swap_dev}
-            /sbin/swapon ${swap_dev}
-        fi
+resolve_dev() {  # resolve_dev <root= value> -> /dev/... (PARTUUID=, UUID=, LABEL= or a path)
+    case "$1" in
+        /dev/*) echo "$1" ;;
+        PARTUUID=*|UUID=*|LABEL=*)
+            findfs "$1" 2>/dev/null || blkid -t "$1" 2>/dev/null | cut -d: -f1 | head -n 1 ;;
+    esac
+}
+
+boot_disk() {  # disk holding the root file system, empty when unknown
+    # 1. source of "/" (last visible "/" entry in mountinfo)
+    src=$(awk '$5 == "/" { sub(/.* - /, ""); r = $2 } END { print r }' /proc/self/mountinfo 2>/dev/null)
+    d=$(disk_of "${src}")
+    [ -n "${d}" ] && { echo "${d}"; return; }
+    # 2. root= from the kernel command line
+    for a in $(cat /proc/cmdline 2>/dev/null); do
+        case "$a" in
+            root=*) d=$(disk_of "$(resolve_dev "${a#root=}")") ;;
+        esac
+    done
+    [ -n "${d}" ] && { echo "${d}"; return; }
+    # 3. "/" is a ramdisk/squashfs/overlay: the disk of the first mounted partition
+    for m in $(awk '$1 ~ /^\/dev\/(mmcblk|sd|nvme)/ { print $1 }' /proc/mounts); do
+        d=$(disk_of "${m}")
+        [ -n "${d}" ] && { echo "${d}"; return; }
+    done
+}
+
+swap_partition() {  # swap partition on disk $1 (first one), empty when none
+    blkid 2>/dev/null | grep 'TYPE="swap"' | cut -d: -f1 | while read -r p; do
+        [ "$(disk_of "${p}")" = "$1" ] && { echo "${p}"; break; }
+    done
+}
+
+swap_active() {  # swap_active /dev/xxx
+    awk -v d="$1" 'NR > 1 && $1 == d { f = 1 } END { exit !f }' /proc/swaps
+}
+
+start_partition_swap() {  # returns 0 when a swap partition is active
+    if is_netboot ; then
+        log "network boot - swap partitions are not used"
+        return 1
     fi
 
-    if [ "x${MM_ZRAM_SWAP_ENABLED}" = "xyes" ] ; then
+    disk=$(boot_disk)
+    if [ -z "${disk}" ] ; then
+        log "cannot find the boot disk - swap partitions are not used"
+        return 1
+    fi
 
-        /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/swap] creating zram-swap ..."
+    swap_dev=$(swap_partition "${disk}")
+    if [ -z "${swap_dev}" ] ; then
+        log "no swap partition on the boot disk ${disk}"
+        return 1
+    fi
+
+    others=$(blkid 2>/dev/null | grep 'TYPE="swap"' | cut -d: -f1 | grep -v -x "${swap_dev}" | tr '\n' ' ')
+    [ -n "${others}" ] && log "ignoring swap partition(s) on other disks: ${others}"
+
+    swap_active "${swap_dev}" && { log "swap on ${swap_dev} already active"; return 0; }
+
+    # the partition already has a swap signature (found by TYPE="swap"), so no
+    # mkswap on every boot; only when swapon refuses it (e.g. a damaged header)
+    if /sbin/swapon "${swap_dev}" 2>/dev/null ; then
+        log "swap on ${swap_dev} (boot disk ${disk})"
+        return 0
+    fi
+
+    label=$(blkid "${swap_dev}" 2>/dev/null | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
+    log "swapon ${swap_dev} failed - recreating the swap signature${label:+ (label ${label})}"
+    if [ -n "${label}" ] ; then
+        /sbin/mkswap -L "${label}" "${swap_dev}" > /dev/null
+    else
+        /sbin/mkswap "${swap_dev}" > /dev/null
+    fi
+    if /sbin/swapon "${swap_dev}" ; then
+        log "swap on ${swap_dev} (boot disk ${disk})"
+        return 0
+    fi
+    log "cannot activate swap on ${swap_dev}"
+    return 1
+}
+
+start() {
+
+    part=1
+    if [ "x${MM_SWAP_ENABLED}" = "xyes" ] ; then
+        start_partition_swap && part=0
+    fi
+
+    case "${MM_ZRAM_SWAP_ENABLED}" in
+        yes)
+            [ ${part} = 0 ] && log "zram swap together with a swap partition (MM_ZRAM_SWAP_ENABLED='yes'): pages are compressed twice by zswap and zram"
+            zram=1 ;;
+        no)
+            zram=0 ;;
+        *)  # auto
+            if [ ${part} = 0 ] ; then
+                log "swap partition active - zram swap not needed (zswap is used instead)"
+                zram=0
+            else
+                zram=1
+            fi ;;
+    esac
+
+    if [ ${zram} = 1 ] ; then
+        log "creating zram-swap ..."
         /usr/bin/zram-swap start
-
     fi
 
     this_script_done
@@ -32,18 +153,13 @@ start() {
 
 stop() {
 
-    if [ "x${MM_SWAP_ENABLED}" = "xyes" ] ; then
-
-        /sbin/swapoff -a
-    fi
-
-    if [ "x${MM_ZRAM_SWAP_ENABLED}" = "xyes" ] ; then
-
+    if grep -q '^/dev/zram' /proc/swaps 2>/dev/null ; then
         /usr/bin/zram-swap stop
-        /sbin/swapoff -a
     fi
 
-    /usr/bin/logger -s -t minimyth -p "local0.info" "[init.d/swap] Stopped with return code=0..."
+    /sbin/swapoff -a
+
+    log "Stopped with return code=0..."
 
     return 0
 }
