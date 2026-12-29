@@ -2,7 +2,7 @@
 #
 # playback-health-check - check a MiniMyth2 frontend for things that hurt playback smoothness
 #
-# Version: 2.1
+# Version: 2.2
 # Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
 # Purpose
@@ -118,6 +118,23 @@ else
         case "$pol" in 1|2) nrt=$((nrt + 1)) ;; esac
     done
     info "mythfrontend realtime threads: $nrt of $(ls -d /proc/$MF/task/* 2>/dev/null | wc -l)"
+fi
+
+# Wayland/X11: the compositor or X server does the page flips of mythfrontend;
+# in the system cgroup it can miss vblanks although mythfrontend is on time
+for DN in sway weston Xorg X; do
+    DP=$(pidof "$DN" 2>/dev/null | awk '{print $1}')
+    [ -n "$DP" ] && break
+done
+if [ -n "$DP" ] && [ -d "$PCG" ]; then
+    if grep -qx '0::/playback' "/proc/$DP/cgroup" 2>/dev/null; then
+        ok "display server $DN (pid $DP) is in the playback cgroup"
+    else
+        warn "display server $DN (pid $DP) is NOT in the playback cgroup ($(rd /proc/$DP/cgroup)) - frames can be flipped late"
+    fi
+    pol=$(sed 's/.*) //' "/proc/$DP/stat" 2>/dev/null | awk '{print $39}')
+    case "$pol" in 1) pol=SCHED_FIFO ;; 2) pol=SCHED_RR ;; *) pol=SCHED_OTHER ;; esac
+    info "display server $DN main thread: $pol"
 fi
 
 for p in /sys/devices/system/cpu/cpufreq/policy*; do
