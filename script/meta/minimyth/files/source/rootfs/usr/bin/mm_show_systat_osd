@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+#
+# Written by Piotr Oniszczuk
+#
+# Script provides quick method to use MythUINotification for displaying:
+# -Frontend CPU/Sys temps, fans and uptime
+# -Remote backend CPU/Sys temps, fans and uptime
+# -Current on-going recordings
+# -Next 10 recordings
+# -Weather for given city (using yr.no / MET Norway api)
+# It is designed to run on separated or combined FE/BE.
+#
+# -Calling script without any parameter will notify with weather (if configured)
+#  and current recorders status.
+# -Calling it with "frontend_status" will notify with CPU/GPU/Freq/Fan and status
+#  (CPU load/mem) for list of defined processes.
+# -Calling it with "server_status" will notify with CPU/GPU/Freq/Fan and status
+#  (CPU load/mem) for list of defined backend processes.
+# -Calling it with "next_recordings" will notify with list of next recordings.
+# -Calling it with "show_weather" will notify with current weather.
+# I have dedicated button on my remote where single press calls script without
+# parameter, double calls it with <frontend_status>, triple press calls with
+# <server_status> and quad press calls <next_recordings>
+#
+# Installation:
+# Following components are needed for proper script operation:
+# -python >= 3.7 (standard library only)
+# -top (procps)
+# -lm_sensors (optional)
+# -sshd/ssh (for "server_status")
+#
+# How it works:
+# For CPU/Sys temps, fans and uptime script parses sysfs and output of "sensors"
+# and "top" commands.
+# For current on-going and next recordings, script parses status XML file
+# downloaded from remote BE.
+# After parsing desired data script sends XML data structure towards FE via UDP.
+#
+# Setup:
+# 1. If lm_sensors is used, its configuration (usually sensors.conf) should
+#    provide CPU/SYS temps/fans with following keywords:
+#    -"CPU Temp" or "Core 0[1|2|3]"
+#    -"Sys Temp"
+#    -"CPU Fan"
+#    -"Sys Fan"
+# 2. If setup is with separated FE/BE, then script has to execute remote shell
+#    commands on remote BE. ssh should be set up in a manner where executing
+#    "/usr/bin/ssh root@<BE_IP> command" works without asking for password.
+# 3. Weather is configured in /etc/conf.d/minimyth by
+#    MM_OSD_WEATHER_CONFIG='City:latitude:longitude:contact'
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from xml.sax.saxutils import escape
+
+
+# ----- Config area BEGIN -------
+DEFAULT_BE_IP = "@MM_MASTER_SERVER@"
+FE_IP_LIST = ["127.0.0.1"]
+
+FRONTEND_PROCESSES = ["mythfrontend"]
+BACKEND_PROCESSES = ["mythbackend", "sasc-ng", "mariadbd"]
+
+OSD_TEMPS_TIMEOUT = 12
+OSD_RECORDERS_TIMEOUT = 15
+OSD_NEXTREC_TIMEOUT = 15
+OSD_WEATHER_TIMEOUT = 15
+
+OSD_LIVETV_ICON = "images/mythnotify/livetv.png"
+OSD_RECORDING_ICON = "images/mythnotify/recording.png"
+OSD_TEMPERATURES_ICON = "images/mythnotify/temps.png"
+OSD_MEMORY_ICON = "images/mythnotify/memory.png"
+OSD_NEXTREC_ICON = "images/mythnotify/recording.png"
+OSD_WEATHER_ICON = "images/mythnotify/temps.png"
+
+TEMPS_STYLE = ""
+RECORDERS_STYLE = "tuners"
+NEXTREC_STYLE = "nextrec-small"
+NEXTREC_STYLE_BIG = "nextrec"
+WEATHER_STYLE = "nextrec-small"
+
+LOCAL_SHELL_CMD = ["sh", "-c"]
+REMOTE_SHELL_CMD = ["/usr/bin/ssh", "-c", "aes128-ctr"]
+SHELL_TIMEOUT = 15
+
+NVIDIA_SMI_BIN = "/usr/bin/nvidia-smi"
+VCGENCMD_BIN = "/opt/vc/bin/vcgencmd"
+SENSORS_BIN = "/usr/bin/sensors"
+THERMAL_ZONE = "/sys/class/thermal/thermal_zone0/temp"
+
+MINIMYTH_CONF = "/etc/conf.d/minimyth"
+LOCALIZATIONS_FILE = "/etc/mm_ui_localizations_perl"
+ICON_CACHE_DIR = "/home/minimyth/.mythtv/cache/remotecache"
+ICON_MIN_SIZE = 1000  # cached icons smaller than this (bytes) are re-downloaded
+
+BE_STATUS_PORT = 6544
+NOTIFY_PORT = 6948
+HTTP_TIMEOUT = 30
+WEATHER_URL = ("https://api.met.no/weatherapi/locationforecast/2.0/compact"
+               "?lat={lat}&lon={lon}")
+
+DEBUG = 0  # 0: off, 1: basic, 2: verbose
+# ----- Config area END -------
+
+
+# UI strings. These are only fallbacks: LOCALIZATIONS_FILE overrides them.
+# Names (including spelling) have to match variables used in that file.
+STRINGS = {
+    "server_title_str": "Backend ",
+    "frontend_title_str": "Frontend ",
+    "memory_usage_str": "Memory: ",
+    "hardware_str": "hardware",
+    "uptime_str": "Uptime: ",
+    "cpu_freq_str": "CPU Freq: ",
+    "cpu_load_str": "CPU load: ",
+    "starts_str": "Start: ",
+    "ends_str": ", End: ",
+    "recorder_id_str": ", Rec: ",
+    "next_recordings_str": "Next recordings",
+    "tuners_str": "Tuners",
+    "all_tuners_idle_str": "All tuners are idle",
+    "weather_city_str": "",
+    "weather_temperature_str": "Temperature: ",
+    "weather_humidity_str": ", Humidity: ",
+    "weather_preasure_str": ", Pressure: ",
+    "weather_wind_str": ", Wind: ",
+    "weater_reining_str": "Rain: ",
+    "weather_temperature_unit": "°C",
+    "weather_humidity_unit": "%",
+    "weather_preasure_unit": "hPa",
+    "weather_wind_unit": "m/s",
+    "weater_reining_unit": "mm",
+}
+
+notify_list = []
+
+
+def debug(msg, level=1):
+    if DEBUG >= level:
+        print(msg, file=sys.stderr)
+
+
+def die(msg):
+    sys.exit(f"{os.path.basename(sys.argv[0])}: {msg}")
+
+
+# ------------ configuration --------------------
+
+def load_localizations():
+    """Read '$name = "value";' assignments from the perl localizations file."""
+    try:
+        with open(LOCALIZATIONS_FILE, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as err:
+        print(f"Can't read localizations ({err}). Using defaults ...",
+              file=sys.stderr)
+        return
+
+    assignment = re.compile(
+        r"""^[ \t]*(?:(?:our|my)\s+)?\$(?:main)?(?:::)?(\w+)\s*=\s*"""
+        r"""(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*;""",
+        re.MULTILINE | re.DOTALL)
+    control = {"n": "\n", "t": "\t", "r": "\r"}
+
+    for name, dquoted, squoted in assignment.findall(text):
+        if squoted:
+            value = re.sub(r"\\([\\'])", r"\1", squoted)
+        else:
+            value = re.sub(r"\\(.)", lambda m: control.get(m[1], m[1]),
+                           dquoted, flags=re.DOTALL)
+        STRINGS[name] = value
+
+
+def read_minimyth_setting(name):
+    """Return value of given variable from MiniMyth config or None."""
+    pattern = re.compile(rf"""^\s*{re.escape(name)}\s*=\s*['"](.*)['"]""")
+    try:
+        with open(MINIMYTH_CONF, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                match = pattern.match(line)
+                if match:
+                    debug(f"Found {name} with: {match[1]}")
+                    return match[1] or None
+    except OSError as err:
+        print(f"Can't open '{MINIMYTH_CONF}' ({err}). "
+              "Will use script built-in defaults ...", file=sys.stderr)
+    return None
+
+
+def get_be_ip():
+    be_ip = read_minimyth_setting("MM_MASTER_SERVER")
+    if be_ip is None:
+        be_ip = DEFAULT_BE_IP
+        debug(f"Master server is not set. Will use default IP={be_ip}")
+    return be_ip
+
+
+# ------------ notifications --------------------
+
+def stack_notify(title="", origin="", description="", extra="", image="",
+                 progress_text="", progress=None, timeout=10, style=""):
+    """Queue notification. progress is a 0..1 fraction or None for no bar."""
+    if progress is None:
+        progress = ""
+    else:
+        progress = f"{min(max(progress, 0), 1):.4f}"
+
+    fields = [
+        ("image", image),
+        ("text", title),
+        ("origin", origin),
+        ("description", description),
+        ("extra", extra),
+        ("progress_text", progress_text),
+        ("progress", progress),
+        ("timeout", timeout),
+    ]
+    if style:
+        fields.append(("style", style))
+
+    body = "\n".join(f"  <{tag}>{escape(str(val))}</{tag}>" for tag, val in fields)
+    msg = f'<mythnotification version="1">\n{body}\n</mythnotification>'
+    debug(f"OSD_notify:\n{msg}")
+    notify_list.append(msg)
+
+
+def send_notifies_to_all_hosts():
+    for host in FE_IP_LIST:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                for msg in notify_list:
+                    sock.sendto(msg.encode("utf-8"), (host, NOTIFY_PORT))
+            debug(f"Notify via OSD to IP={host} done")
+        except OSError as err:
+            print(f"Can't notify {host}: {err}", file=sys.stderr)
+    notify_list.clear()
+
+
+# ------------ backend access --------------------
+
+def http_get(url, headers=None, timeout=HTTP_TIMEOUT):
+    debug(f"Load URL: {url}")
+    request = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def load_status():
+    """Download and parse backend status. Returns root XML element."""
+    url = f"http://{get_be_ip()}:{BE_STATUS_PORT}/Status/xml"
+    try:
+        content = http_get(url, {"Accept-Language": "en"})
+        debug(content.decode("utf-8", "replace"), 2)
+        return ET.fromstring(content)
+    except (OSError, ET.ParseError) as err:
+        die(f"can't get backend status from {url}: {err}")
+
+
+def field(element, name, default=""):
+    """Return attribute, or text of child element, with given name."""
+    if element is None:
+        return default
+    value = element.get(name)
+    if value is None:
+        value = element.findtext(name)
+    return default if value is None else value
+
+
+def load_channel_icon(chan_id):
+    """Return path of cached channel icon, downloading it when needed."""
+    icon_file = os.path.join(ICON_CACHE_DIR, f"{chan_id}.channelicon")
+    try:
+        if os.path.getsize(icon_file) >= ICON_MIN_SIZE:
+            debug(f"Icon for ChanID={chan_id} is in cache ({icon_file})")
+            return icon_file
+    except OSError:
+        pass
+
+    url = (f"http://{get_be_ip()}:{BE_STATUS_PORT}"
+           f"/Guide/GetChannelIcon?ChanId={chan_id}")
+    try:
+        data = http_get(url, {"Accept-Language": "en"})
+        with open(icon_file, "wb") as fh:
+            fh.write(data)
+    except OSError as err:
+        # Missing icon is not a reason to not show notification
+        print(f"Can't get icon for ChanID={chan_id}: {err}", file=sys.stderr)
+        return OSD_RECORDING_ICON
+    return icon_file
+
+
+def parse_time(text):
+    """Parse ISO8601 time. Backend gives UTC."""
+    time = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if time.tzinfo is None:
+        time = time.replace(tzinfo=timezone.utc)
+    return time
+
+
+def local_hhmm(text):
+    return parse_time(text).astimezone().strftime("%H:%M")
+
+
+def two_digits(value):
+    try:
+        return f"{int(value):02d}"
+    except ValueError:
+        return value
+
+
+# ------------ system status --------------------
+
+def run_shell(shell, command):
+    """Run command by given shell (local or ssh) and return its stdout."""
+    debug(f"Command: {shell + [command]}", 2)
+    try:
+        result = subprocess.run(
+            shell + [command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            timeout=SHELL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"Command failed: {err}", file=sys.stderr)
+        return ""
+    output = result.stdout.decode("utf-8", "replace")
+    debug(output, 2)
+    return output
+
+
+def first_int(text):
+    match = re.search(r"\d+", text)
+    return int(match[0]) if match else -1
+
+
+def get_gpu_temp(shell):
+    output = run_shell(
+        shell,
+        f"if [ -e {NVIDIA_SMI_BIN} ]; then"
+        f" {NVIDIA_SMI_BIN} -q -d TEMPERATURE | grep 'GPU Current Temp';"
+        f" elif [ -e {VCGENCMD_BIN} ]; then {VCGENCMD_BIN} measure_temp; fi"
+        " 2>/dev/null")
+    return first_int(output)
+
+
+def get_cpu_sys_temp_fans(shell):
+    """Return cpu_temp (string, may have many cores), sys_temp, cpu_fan, sys_fan."""
+    output = run_shell(
+        shell,
+        f"if [ -e {THERMAL_ZONE} ]; then"
+        f" echo \"thermal_zone: $(cat {THERMAL_ZONE})\";"
+        f" elif [ -e {SENSORS_BIN} ]; then {SENSORS_BIN};"
+        f" elif [ -e {VCGENCMD_BIN} ]; then {VCGENCMD_BIN} measure_temp; fi"
+        " 2>/dev/null")
+
+    # Sensor label -> value name. When more labels match, last line wins.
+    labels = [
+        (r"CPU Temp", "cpu"),
+        (r"M/B Temp|Sys Temp", "sys"),
+        (r"CPU Fan", "cpu_fan"),
+        (r"Sys Fan", "sys_fan"),
+        (r"Core 0\b|CPU1 Temp|temp1\b|temp=", "core0"),
+        (r"Core 1\b|CPU2 Temp|temp2\b", "core1"),
+        (r"Core 2\b", "core2"),
+        (r"Core 3\b", "core3"),
+    ]
+    values = {name: -1 for _, name in labels}
+
+    for line in output.splitlines():
+        if line.startswith("thermal_zone:"):
+            milli_celsius = first_int(line)
+            if milli_celsius >= 0:
+                values["cpu"] = milli_celsius // 1000
+            continue
+        for pattern, name in labels:
+            match = re.search(pattern, line)
+            if match:
+                values[name] = first_int(line[match.end():])
+
+    if values["core0"] != -1:
+        cores = [values[f"core{i}"] for i in range(4)]
+        cpu_temp = " ".join(str(temp) for temp in cores if temp != -1)
+    else:
+        cpu_temp = str(values["cpu"])
+
+    return cpu_temp, values["sys"], values["cpu_fan"], values["sys_fan"]
+
+
+def get_cpu_curr_freq(shell):
+    output = run_shell(
+        shell,
+        "for f in /sys/devices/system/cpu/cpufreq/*/scaling_cur_freq;"
+        " do cat $f; done 2>/dev/null")
+    freqs = [int(khz) / 1000000 for khz in output.split() if khz.isdigit()]
+
+    if not freqs:
+        # CPU has no freq scaling, so /sys/devices/system/cpu/cpufreq is missing
+        output = run_shell(shell, "grep 'cpu MHz' /proc/cpuinfo")
+        freqs = [float(mhz) / 1000
+                 for mhz in re.findall(r":\s*([\d.]+)", output)]
+
+    return "".join(f"{ghz:.1f}G " for ghz in freqs)
+
+
+def get_gpu_curr_freq(shell):
+    """Return GPU frequency in MHz or 0 if unknown."""
+    output = run_shell(
+        shell,
+        "find /sys/bus/platform/drivers/*/*.gpu/devfreq -name cur_freq"
+        " -exec cat {} \\; 2>/dev/null")
+    return round(max(first_int(output), 0) / 1000000)
+
+
+def get_cpu_load(top_lines):
+    """Return per CPU load string and average idle (%)."""
+    idles = [
+        float(idle) for idle in re.findall(
+            r"Cpu(?:\d+|\(s\))\s*:\s*[\d.]+\s*us,\s*[\d.]+\s*sy,"
+            r"\s*[\d.]+\s*ni,\s*([\d.]+)\s*id", "\n".join(top_lines))]
+    if not idles:
+        return "", 100.0
+    load = "".join(f"{100 - idle:.0f}% " for idle in idles)
+    return load, sum(idles) / len(idles)
+
+
+def get_uptime(top_lines):
+    for line in top_lines:
+        if line.startswith("top"):
+            match = re.search(r"up(.*),\d*user", re.sub(r"\s", "", line))
+            if match:
+                return match[1]
+    return "-1"
+
+
+def rss_to_mbytes(rss):
+    """Convert top's RES column (KiB, or value with m/g suffix) to MBytes."""
+    suffix = rss[-1].lower()
+    if suffix == "m":
+        return rss[:-1]
+    if suffix == "g":
+        return f"{float(rss[:-1]) * 1000:.0f}"
+    return f"{float(rss) / 1000:.0f}"
+
+
+def show_processes_stats(processes, top_lines):
+    for process in processes:
+        load = rss = rss_percent = "-1"
+
+        for line in top_lines:
+            # PID   USER   PR NI VIRT    RES    SHR   S %CPU %MEM TIME+     COMMAND
+            # 21228 mythtv 16 -4 7424628 383424 20548 S 18.8 4.7  219:00.54 mythbackend
+            columns = line.split()
+            if len(columns) >= 12 and columns[0].isdigit() \
+                    and columns[-1].endswith(process):
+                load = f"{float(columns[8]):.0f}"
+                rss = rss_to_mbytes(columns[5])
+                rss_percent = columns[9]
+                debug(f"Process: {process}, CPU load: {load}%, "
+                      f"RSS: {rss} MBytes / {rss_percent}%")
+
+        stack_notify(
+            title=process,
+            description=f"{STRINGS['cpu_load_str']}{load}%",
+            extra=f"{STRINGS['memory_usage_str']}{rss} MBytes / {rss_percent}%",
+            image=OSD_MEMORY_ICON,
+            progress=float(rss_percent) / 100,
+            timeout=OSD_TEMPS_TIMEOUT,
+            style=TEMPS_STYLE)
+
+
+def show_system_status(shell, title, processes):
+    top_lines = run_shell(shell, "LC_ALL=C top -b -n1 -w160").splitlines()
+    if not top_lines:
+        die("can't get output of top")
+
+    gpu_temp = get_gpu_temp(shell)
+    cpu_freq = get_cpu_curr_freq(shell)
+    gpu_freq = get_gpu_curr_freq(shell)
+    cpu_temp, sys_temp, cpu_fan, sys_fan = get_cpu_sys_temp_fans(shell)
+    cpu_load, cpu_idle = get_cpu_load(top_lines)
+
+    temps = f"Temps: CPU={cpu_temp}C"
+    if gpu_temp > 0:
+        temps += f", GPU={gpu_temp}C"
+    if sys_temp > 0:
+        temps += f", Sys={sys_temp}C"
+
+    fans = []
+    if cpu_fan > 0:
+        fans.append(f"CPU={cpu_fan}rpm")
+    if sys_fan > 0:
+        fans.append(f"Sys={sys_fan}rpm")
+    if fans:
+        temps += " | Fans: " + ", ".join(fans)
+
+    freqs = cpu_freq
+    if gpu_freq > 0:
+        freqs += f" GPU Freq: {gpu_freq}MHz "
+
+    stack_notify(
+        title=title + STRINGS["hardware_str"],
+        origin=STRINGS["uptime_str"] + get_uptime(top_lines),
+        description=temps,
+        extra=STRINGS["cpu_freq_str"] + freqs,
+        image=OSD_TEMPERATURES_ICON,
+        progress_text=STRINGS["cpu_load_str"] + cpu_load,
+        progress=1 - cpu_idle / 100,
+        timeout=OSD_TEMPS_TIMEOUT,
+        style=TEMPS_STYLE)
+
+    show_processes_stats(processes, top_lines)
+
+
+# ------------ main commands --------------------
+
+def show_frontend_status():
+    show_system_status(LOCAL_SHELL_CMD, STRINGS["frontend_title_str"],
+                       FRONTEND_PROCESSES)
+
+
+def show_server_status():
+    show_system_status(REMOTE_SHELL_CMD + [f"root@{get_be_ip()}"],
+                       STRINGS["server_title_str"], BACKEND_PROCESSES)
+
+
+def show_weather():
+    config = read_minimyth_setting("MM_OSD_WEATHER_CONFIG")
+    if config is None:
+        debug("MM_OSD_WEATHER_CONFIG is not set. Skipping showing weather ...")
+        return
+    try:
+        city, lat, lon, contact = (item.strip() for item in config.split(":"))
+        # api.met.no wants max. 4 decimals in coordinates
+        url = WEATHER_URL.format(lat=round(float(lat), 4), lon=round(float(lon), 4))
+    except ValueError:
+        print("Wrong MM_OSD_WEATHER_CONFIG. Expected: "
+              "'City:latitude:longitude:contact'", file=sys.stderr)
+        return
+
+    temperature = humidity = pressure = wind = rain = "N/A"
+    try:
+        data = json.loads(http_get(
+            url, {"User-Agent": f"MyWeatherScript/1.0 ({contact})"}, timeout=10))
+        now = data["properties"]["timeseries"][0]["data"]
+        details = now["instant"]["details"]
+        temperature = details.get("air_temperature", "N/A")
+        humidity = details.get("relative_humidity", "N/A")
+        pressure = details.get("air_pressure_at_sea_level", "N/A")
+        wind = details.get("wind_speed", "N/A")
+        rain = now.get("next_1_hours", {}).get("details", {}).get(
+            "precipitation_amount", "N/A")
+    except (OSError, ValueError, KeyError, IndexError) as err:
+        temperature = f"ERROR: {err} "
+
+    s = STRINGS
+    stack_notify(
+        title=f"{s['weather_temperature_str']}{temperature}"
+              f"{s['weather_temperature_unit']}",
+        origin=f"{s['weather_city_str']}{city}",
+        description=f"{s['weater_reining_str']}{rain}{s['weater_reining_unit']}"
+                    f"{s['weather_preasure_str']}{pressure}{s['weather_preasure_unit']}"
+                    f"{s['weather_humidity_str']}{humidity}{s['weather_humidity_unit']}"
+                    f"{s['weather_wind_str']}{wind}{s['weather_wind_unit']}",
+        image=OSD_WEATHER_ICON,
+        timeout=OSD_WEATHER_TIMEOUT,
+        style=WEATHER_STYLE)
+
+
+def show_next_recordings():
+    for program in load_status().findall("Scheduled/Program"):
+        channel = program.find("Channel")
+        start = local_hhmm(field(program, "startTime"))
+        end = local_hhmm(field(program, "endTime"))
+        recorder = two_digits(field(program.find("Recording"), "encoderId"))
+
+        stack_notify(
+            title=field(channel, "callSign"),
+            origin=field(program, "title"),
+            description=f"{STRINGS['starts_str']}{start}{STRINGS['ends_str']}{end}"
+                        f"{STRINGS['recorder_id_str']}{recorder}",
+            image=load_channel_icon(field(channel, "chanId")),
+            timeout=OSD_NEXTREC_TIMEOUT,
+            style=NEXTREC_STYLE)
+
+
+def show_next_recordings_big():
+    msg = ""
+    for program in load_status().findall("Scheduled/Program"):
+        start = local_hhmm(field(program, "startTime"))
+        recorder = two_digits(field(program.find("Recording"), "encoderId"))
+        call_sign = field(program.find("Channel"), "callSign")
+        line = f"{start} | Rec:{recorder} | {call_sign} | {field(program, 'title')}"
+        msg += line[:80] + "\n"
+
+    stack_notify(
+        title=STRINGS["next_recordings_str"],
+        origin=msg or "None",
+        image=OSD_NEXTREC_ICON,
+        timeout=OSD_NEXTREC_TIMEOUT,
+        style=NEXTREC_STYLE_BIG)
+
+
+def show_tuners_status():
+    show_weather()
+
+    all_idle = True
+    now = datetime.now(timezone.utc)
+
+    for encoder in load_status().findall("Encoders/Encoder"):
+        state = field(encoder, "state")
+        program = encoder.find("Program")
+        if state not in ("1", "7") or program is None:  # 1: LiveTV, 7: Recording
+            continue
+        all_idle = False
+
+        tuner = re.sub(r"[\s,\]\[]", "", field(encoder, "devlabel"))
+        channel = program.find("Channel")
+        start = parse_time(field(program, "startTime"))
+        end = parse_time(field(program, "endTime"))
+
+        duration = (end - start).total_seconds()
+        elapsed = (now - start).total_seconds()
+        till_end = max(int((end - now).total_seconds()), 0) // 60
+
+        title = field(channel, "callSign")
+        if state == "1":
+            title += " (LiveTV)"
+
+        stack_notify(
+            title=title,
+            description=field(program, "title"),
+            image=load_channel_icon(field(channel, "chanId")),
+            progress_text=f"{tuner} | To end: "
+                          f"{till_end // 60:02d}:{till_end % 60:02d}",
+            progress=elapsed / duration if duration > 0 else 1,
+            timeout=OSD_RECORDERS_TIMEOUT,
+            style=RECORDERS_STYLE)
+
+    if all_idle:
+        stack_notify(
+            title=STRINGS["tuners_str"],
+            description=STRINGS["all_tuners_idle_str"],
+            image=OSD_LIVETV_ICON,
+            timeout=OSD_RECORDERS_TIMEOUT,
+            style=RECORDERS_STYLE)
+
+
+ACTIONS = {
+    "tuners_status": show_tuners_status,
+    "frontend_status": show_frontend_status,
+    "3": show_frontend_status,
+    "server_status": show_server_status,
+    "4": show_server_status,
+    "next_recordings": show_next_recordings,
+    "5": show_next_recordings,
+    "show_weather": show_weather,
+    "6": show_weather,
+    "next_recordings_big": show_next_recordings_big,
+}
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else ""
+
+    if action in ("--help", "-h"):
+        print("\nAvailable params are:")
+        for name in ACTIONS:
+            if not name.isdigit():
+                print(f'\t"{name}"')
+        return
+
+    load_localizations()
+    # Unknown (or no) parameter shows tuners status
+    ACTIONS.get(action, show_tuners_status)()
+    send_notifies_to_all_hosts()
+
+
+if __name__ == "__main__":
+    main()
