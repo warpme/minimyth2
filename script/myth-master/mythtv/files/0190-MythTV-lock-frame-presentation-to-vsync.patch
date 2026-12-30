@@ -19,12 +19,15 @@ across a vsync whenever FrameDue is close to one, and frames are
 alternately shown twice and skipped - visible judder that lasts for a
 few seconds whenever the phase passes a vsync.
 
-- Vsync grid: from DRM vblank timestamps (GetLastVblank()) when
-  available; otherwise from buffer swap timestamps with a phase locked
-  loop, ignoring isolated off-grid swaps (on Allwinner H616 some swaps
-  return early and others one vsync late). The refresh period is
-  measured, as it can differ noticeably from the nominal rate of the
-  video mode (e.g. 50.105Hz on Allwinner H6).
+- Vsync grid: from the kernel's DRM vblank timestamps (GetLastVblank())
+  only. Without them (X11, Wayland, a display driver without vblank
+  support, invalid timestamps) everything below is off and frames are
+  timed exactly as without this patch: no vsync lock, no skipped frames,
+  no A/V sync compensation, no statistics. The same applies while they are
+  lost during playback. The time a buffer swap returns is no substitute
+  (on Allwinner H616 some swaps return early and others one vsync late).
+  The refresh period is measured, as it can differ noticeably from the
+  nominal rate of the video mode (e.g. 50.105Hz on Allwinner H6).
 - Re-phasing: a frame moves to another vsync only when the low pass
   filtered drift of FrameDue from its target vsync exceeds 0.75 of a
   refresh period (or at once for jumps beyond 1.5 periods), so the A/V
@@ -60,23 +63,24 @@ few seconds whenever the phase passes a vsync.
   (vsyncs per frame, re-phases, drift, render/wait/swap times, late
   releases, slipped vsyncs, skipped and drained frames, ready frames,
   refresh rate).
+- Always logged: whether vblank timestamps are used, and each time the
+  vsync lock is turned on or off.
 
 Environment switches, mainly for regression testing:
   MYTHTV_NO_VSYNC_LOCK     present frames at their due time
-  MYTHTV_NO_DRM_VBLANK     use swap timing instead of DRM vblanks
-  MYTHTV_NO_VSYNC_OUTLIER  re-anchor the grid on every off-grid swap
+  MYTHTV_NO_DRM_VBLANK     as if there were no vblank timestamps
   MYTHTV_NO_VSYNC_FILTER   re-phase on the raw drift
   MYTHTV_NO_VSYNC_AVCOMP   no A/V sync compensation of the lock offset
   MYTHTV_NO_VSYNC_DRAIN    do not empty the page flip queue
 ---
- mythtv/libs/libmythtv/mythplayeravsync.cpp | 460 ++++++++++++++++++++++++
- mythtv/libs/libmythtv/mythplayeravsync.h   |  68 ++++
- mythtv/libs/libmythtv/mythplayerui.cpp     |  73 ++++-
- mythtv/libs/libmythtv/mythplayerui.h       |   3 +
- 4 files changed, 602 insertions(+), 2 deletions(-)
+ mythtv/libs/libmythtv/mythplayeravsync.cpp | 434
+ mythtv/libs/libmythtv/mythplayeravsync.h   |  66
+ mythtv/libs/libmythtv/mythplayerui.cpp     |  98
+ mythtv/libs/libmythtv/mythplayerui.h       |   4
+ 4 files changed, 600 insertions(+), 2 deletions(-)
 
 diff --git a/mythtv/libs/libmythtv/mythplayeravsync.cpp b/mythtv/libs/libmythtv/mythplayeravsync.cpp
-index 2f6a178..7a07b4c 100644
+index 2f6a178..bcd329e 100644
 --- a/mythtv/libs/libmythtv/mythplayeravsync.cpp
 +++ b/mythtv/libs/libmythtv/mythplayeravsync.cpp
 @@ -1,3 +1,5 @@
@@ -85,19 +89,17 @@ index 2f6a178..7a07b4c 100644
  #include <thread>
  
  // MythTV
-@@ -10,6 +12,28 @@
+@@ -10,6 +12,24 @@
  MythPlayerAVSync::MythPlayerAVSync()
  {
      m_avTimer.start();
 +    // Environment switches, mainly for regression testing:
 +    //  MYTHTV_NO_VSYNC_LOCK     - present frames at their due time (no vsync lock)
-+    //  MYTHTV_NO_VSYNC_OUTLIER  - re-anchor the vsync grid on every off-grid swap
 +    //  MYTHTV_NO_VSYNC_FILTER   - decide re-phasing on the raw (unfiltered) drift
 +    //  MYTHTV_NO_VSYNC_AVCOMP   - do not remove the vsync lock offset from the A/V error
 +    //  MYTHTV_NO_VSYNC_DRAIN    - do not skip a frame when a page flip is always pending
-+    //  MYTHTV_NO_DRM_VBLANK     - use buffer swap timing instead of DRM vblank timestamps (MythPlayerUI)
++    //  MYTHTV_NO_DRM_VBLANK     - as if there were no vblank timestamps: disables all of this (MythPlayerUI)
 +    m_vsyncLockAllowed  = qEnvironmentVariableIsEmpty("MYTHTV_NO_VSYNC_LOCK");
-+    m_vsyncOutlierCheck = qEnvironmentVariableIsEmpty("MYTHTV_NO_VSYNC_OUTLIER");
 +    m_vsyncFilter       = qEnvironmentVariableIsEmpty("MYTHTV_NO_VSYNC_FILTER");
 +    m_vsyncAVCompensate = qEnvironmentVariableIsEmpty("MYTHTV_NO_VSYNC_AVCOMP");
 +    m_vsyncDrainAllowed = qEnvironmentVariableIsEmpty("MYTHTV_NO_VSYNC_DRAIN");
@@ -105,8 +107,6 @@ index 2f6a178..7a07b4c 100644
 +        LOG(VB_GENERAL, LOG_INFO, LOC + "Vsync flip queue draining disabled (MYTHTV_NO_VSYNC_DRAIN)");
 +    if (!m_vsyncLockAllowed)
 +        LOG(VB_GENERAL, LOG_INFO, LOC + "Vsync locked presentation disabled (MYTHTV_NO_VSYNC_LOCK)");
-+    if (!m_vsyncOutlierCheck)
-+        LOG(VB_GENERAL, LOG_INFO, LOC + "Vsync outlier rejection disabled (MYTHTV_NO_VSYNC_OUTLIER)");
 +    if (!m_vsyncFilter)
 +        LOG(VB_GENERAL, LOG_INFO, LOC + "Vsync drift filter disabled (MYTHTV_NO_VSYNC_FILTER)");
 +    if (!m_vsyncAVCompensate)
@@ -114,92 +114,72 @@ index 2f6a178..7a07b4c 100644
      InitAVSync();
  }
  
-@@ -24,9 +48,427 @@ void MythPlayerAVSync::InitAVSync(void)
+@@ -24,9 +44,405 @@ void MythPlayerAVSync::InitAVSync(void)
      m_audioDiscStart = 0us;
      m_audioDiscHold = 0ms;
      m_audioSynced = false;
-+    m_lastVsyncIndex = 0;
-+    m_vsyncSkips = 0;
-+    m_vsyncDrain = false;
-+    m_blockedSwaps = 0;
-+    m_freeSwaps = 0;
++    ResetVsyncLock();
 +    m_drainAttempts = 0;
-+    m_vsyncOffset = 0us;
      LOG(VB_PLAYBACK | VB_TIMESTAMP, LOG_INFO, LOC + "Reset");
  }
  
-+/*! \brief Record the (approximate) time of a vsync.
-+ *
-+ * Called when the buffer swap returns. With a blocking swap this is shortly
-+ * after the vsync at which the frame was presented. A simple phase locked loop
-+ * tracks both the vsync phase and the actual refresh period - which can differ
-+ * noticeably from the nominal rate of the video mode (e.g. 50.1Hz for a '50Hz'
-+ * mode, depending on the pixel clocks available to the display controller).
++/*! \brief Forget the vsync target, i.e. present frames at their due time.
 +*/
-+void MythPlayerAVSync::VsyncHint()
++void MythPlayerAVSync::ResetVsyncLock()
 +{
-+    if (m_refreshInterval <= 0us)
++    m_vsyncMultiple  = 0;
++    m_lastVsyncIndex = 0;
++    m_vsyncDrift     = 0.0;
++    m_vsyncOffset    = 0us;
++    m_vsyncSkips     = 0;
++    m_vsyncDrain     = false;
++    m_blockedSwaps   = 0;
++    m_freeSwaps      = 0;
++}
++
++/*! \brief Log (once per change) whether frames are locked to the vsync.
++ *
++ * Always logged, to tell which frame timing is in use.
++*/
++void MythPlayerAVSync::LogVsyncLock(int Multiple)
++{
++    if (!m_vblankValid || (Multiple == m_vsyncLogged))
 +        return;
-+
-+    auto now = std::chrono::microseconds(m_avTimer.nsecsElapsed() / 1000);
-+    auto nominal = static_cast<double>(m_refreshInterval.count());
-+
-+    // (Re)start if the nominal refresh rate changed or we have no estimate yet
-+    if ((m_vsyncReference <= 0us) || (std::fabs(m_vsyncPeriod - nominal) > (nominal * 0.01)))
++    m_vsyncLogged = Multiple;
++    if (Multiple > 0)
 +    {
-+        m_vsyncReference = now;
-+        m_vsyncPeriod = nominal;
-+        m_vsyncSamples = 0;
++        LOG(VB_GENERAL, LOG_INFO, LOC + QString("Vsync lock on (frame interval = %1 x refresh interval %2us)")
++            .arg(Multiple).arg(m_refreshInterval.count()));
++    }
++    else
++    {
++        LOG(VB_GENERAL, LOG_INFO, LOC + "Vsync lock off - default frame timing");
++    }
++}
++
++/*! \brief The kernel's vblank timestamps are not available.
++ *
++ * They are the only vsync reference used. Without them there is no vsync lock, no
++ * skipped frame, no A/V sync compensation and no presentation statistics: frames
++ * are timed exactly as without this code.
++*/
++void MythPlayerAVSync::VblankLost()
++{
++    if (!m_vblankValid)
 +        return;
-+    }
-+
-+    auto elapsed = static_cast<double>((now - m_vsyncReference).count());
-+    auto count   = std::llround(elapsed / m_vsyncPeriod);
-+    auto error   = elapsed - (static_cast<double>(count) * m_vsyncPeriod);
-+
-+    if ((count < 1) || (count > 8) || (std::fabs(error) > (m_vsyncPeriod / 4)))
-+    {
-+        // A swap that did not return close to a vsync. Isolated outliers (e.g. a
-+        // swap that did not block, or one delayed by scheduling or GPU work) are
-+        // ignored - re-anchoring the grid on them shifts its phase by up to half a
-+        // refresh period and the following frames then re-phase (visible as a
-+        // skipped or repeated frame). Only re-anchor after a long gap (pause, seek)
-+        // or when consistently off the grid (mode switch, changed refresh rate).
-+        m_stats.m_lost++;
-+        if ((count <= 8) && (error < 0.0))
-+            m_stats.m_lostEarly++;
-+        if ((count > 8) || !m_vsyncOutlierCheck || (++m_vsyncOutliers >= 8))
-+        {
-+            m_vsyncReference = now;
-+            m_vsyncOutliers  = 0;
-+            m_stats.m_reanchor++;
-+        }
-+        return;
-+    }
-+
-+    m_vsyncOutliers = 0;
-+
-+    m_stats.m_vsyncs[static_cast<size_t>(std::min<int64_t>(count, 3) - 1)]++;
-+
-+    // Phase and period correction
-+    auto predicted = static_cast<double>(m_vsyncReference.count()) + (static_cast<double>(count) * m_vsyncPeriod);
-+    m_vsyncReference = std::chrono::microseconds(std::llround(predicted + (error / 8.0)));
-+    m_vsyncPeriod += (error / static_cast<double>(count)) / 128.0; // critically damped with the 1/8 phase gain
-+    m_vsyncPeriod = std::clamp(m_vsyncPeriod, nominal * 0.99, nominal * 1.01);
-+
-+    // Report the measured refresh rate once it has settled, and when it changes
-+    if (++m_vsyncSamples == 500 || ((m_vsyncSamples > 500) && (std::fabs(m_vsyncPeriod - m_vsyncReported) > (nominal * 0.0005))))
-+    {
-+        m_vsyncReported = m_vsyncPeriod;
-+        LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Measured display refresh: %1Hz (period %2us, nominal %3us)")
-+            .arg(1000000.0 / m_vsyncPeriod, 0, 'f', 3).arg(m_vsyncPeriod, 0, 'f', 1).arg(m_refreshInterval.count()));
-+    }
++    LOG(VB_GENERAL, LOG_INFO, LOC + "Vblank timestamps lost - vsync lock off");
++    m_vsyncLogged    = -1;
++    m_vblankValid    = false;
++    m_vsyncReference = 0us;
++    m_vsyncEpoch     = 0.0;
++    m_stats          = PresentationStats();
++    ResetVsyncLock();
 +}
 +
 +/*! \brief Record the time and number of the most recent vblank (from DRM).
 + *
 + * Called after each buffer swap when the kernel's vblank timestamps are available.
-+ * They give the vsync grid directly: the reference is the latest vblank and the
++ * They are the only source of the vsync grid (see VblankLost): the reference is the latest vblank and the
 + * period is measured over many vblanks, so neither depends on when the swap
 + * returns. The difference in vblank numbers between consecutive swaps shows how
 + * many refreshes each frame was actually displayed for.
@@ -210,7 +190,6 @@ index 2f6a178..7a07b4c 100644
 +        return;
 +
 +    auto nominal = static_cast<double>(m_refreshInterval.count());
-+    m_stats.m_drm = true;
 +
 +    // (Re)start if the nominal refresh rate changed or we have no estimate yet
 +    if (!m_vblankValid || (std::fabs(m_vsyncPeriod - nominal) > (nominal * 0.01)))
@@ -282,32 +261,32 @@ index 2f6a178..7a07b4c 100644
 + * Returns a negative value when the frame must be skipped (not presented): each
 + * vsync shows one frame, so moving to an earlier vsync is only possible by not
 + * presenting a frame.
++ *
++ * Without valid vblank timestamps FrameDue is returned unchanged.
 +*/
 +std::chrono::microseconds MythPlayerAVSync::SnapToVsync(std::chrono::microseconds FrameDue,
 +                                                        std::chrono::microseconds FrameInterval)
 +{
 +    m_vsyncOffset = 0us;
-+    if (!m_vsyncLockAllowed || (m_refreshInterval <= 0us) || (FrameDue <= 0us) || (m_vsyncReference <= 0us))
++    if (!m_vsyncLockAllowed || !m_vblankValid || (m_refreshInterval <= 0us) || (FrameDue <= 0us))
++    {
++        ResetVsyncLock();
 +        return FrameDue;
++    }
 +
 +    auto nominal  = static_cast<double>(m_refreshInterval.count());
 +    auto ratio    = static_cast<double>(FrameInterval.count()) / nominal;
 +    auto multiple = static_cast<int>(std::lround(ratio));
 +    if ((multiple < 1) || (multiple > 4) || (std::fabs(ratio - multiple) > (0.01 * multiple)))
 +    {
-+        if (m_vsyncMultiple)
-+        {
-+            LOG(VB_GENERAL, LOG_INFO, LOC + "Frame interval no longer matches refresh - vsync lock off");
-+            m_vsyncMultiple = 0;
-+        }
-+        m_lastVsyncIndex = 0;
++        ResetVsyncLock();
++        LogVsyncLock(0);
 +        return FrameDue;
 +    }
 +
 +    if (multiple != m_vsyncMultiple)
 +    {
-+        LOG(VB_GENERAL, LOG_INFO, LOC + QString("Locking presentation to vsync (frame interval %1us = %2 x refresh %3us)")
-+            .arg(FrameInterval.count()).arg(multiple).arg(m_refreshInterval.count()));
++        LogVsyncLock(multiple);
 +        m_vsyncMultiple = multiple;
 +        m_lastVsyncIndex = 0;
 +    }
@@ -423,7 +402,7 @@ index 2f6a178..7a07b4c 100644
 +    {
 +        m_vsyncDrain = false;
 +        m_stats.m_drained++;
-+        LOG(VB_GENERAL, LOG_INFO, LOC + "A page flip is always pending - skipping a frame to empty the queue");
++        LOG(VB_PLAYBACK, LOG_INFO, LOC + "A page flip is always pending - skipping a frame to empty the queue");
 +        return -1us;
 +    }
 +    return release;
@@ -482,7 +461,7 @@ index 2f6a178..7a07b4c 100644
 +void MythPlayerAVSync::RecordPresentation(std::chrono::microseconds Render, std::chrono::microseconds Wait,
 +                                          std::chrono::microseconds Swap, std::chrono::microseconds Late)
 +{
-+    if (!VERBOSE_LEVEL_CHECK(VB_PLAYBACK, LOG_DEBUG))
++    if (!m_vblankValid || !VERBOSE_LEVEL_CHECK(VB_PLAYBACK, LOG_DEBUG))
 +        return;
 +
 +    auto now = Now();
@@ -506,11 +485,11 @@ index 2f6a178..7a07b4c 100644
 +        return;
 +
 +    auto frames = std::max(m_stats.m_frames, 1);
-+    LOG(VB_PLAYBACK, LOG_DEBUG, LOC + QString("Presentation stats (%1s): %2 frames, vsyncs per swap 1:%3 2:%4 3+:%5 lost:%6 (early %18, re-anchor %19), same vblank %20 [%21], drift %22..%23ms (filtered %24..%25ms), "
++    LOG(VB_PLAYBACK, LOG_DEBUG, LOC + QString("Presentation stats (%1s): %2 frames, vsyncs per swap 1:%3 2:%4 3+:%5, same vblank %6, re-anchor %18, drift %19..%20ms (filtered %21..%22ms), "
 +                                             "re-phase %7, render avg/max %8/%9ms, wait min %10ms, swap avg/max %11/%12ms, "
-+                                             "late releases %13 (max %14ms), slipped vsyncs %26, skipped frames %27, drained %28, ready frames min/avg %15/%16, refresh %17Hz")
++                                             "late releases %13 (max %14ms), slipped vsyncs %23, skipped frames %24, drained %25, ready frames min/avg %15/%16, refresh %17Hz")
 +        .arg(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() / 1000.0, 0, 'f', 1)
-+        .arg(m_stats.m_frames).arg(m_stats.m_vsyncs[0]).arg(m_stats.m_vsyncs[1]).arg(m_stats.m_vsyncs[2]).arg(m_stats.m_lost)
++        .arg(m_stats.m_frames).arg(m_stats.m_vsyncs[0]).arg(m_stats.m_vsyncs[1]).arg(m_stats.m_vsyncs[2]).arg(m_stats.m_sameVblank)
 +        .arg(m_stats.m_rephase)
 +        .arg(m_stats.m_renderSum / frames / 1000.0, 0, 'f', 1).arg(m_stats.m_renderMax / 1000.0, 0, 'f', 1)
 +        .arg(m_stats.m_waitMin / 1000.0, 0, 'f', 1)
@@ -519,8 +498,7 @@ index 2f6a178..7a07b4c 100644
 +        .arg(m_stats.m_readyMin)
 +        .arg(m_stats.m_readyCount ? static_cast<double>(m_stats.m_readySum) / m_stats.m_readyCount : 0.0, 0, 'f', 1)
 +        .arg(m_vsyncPeriod > 0.0 ? 1000000.0 / m_vsyncPeriod : 0.0, 0, 'f', 3)
-+        .arg(m_stats.m_lostEarly).arg(m_stats.m_reanchor)
-+        .arg(m_stats.m_sameVblank).arg(m_stats.m_drm ? QString("drm vblank") : QString("swap timing"))
++        .arg(m_stats.m_reanchor)
 +        .arg(m_stats.m_driftMin  < 1e9 ? m_stats.m_driftMin  / 1000.0 : 0.0, 0, 'f', 1)
 +        .arg(m_stats.m_driftMax  > -1e9 ? m_stats.m_driftMax  / 1000.0 : 0.0, 0, 'f', 1)
 +        .arg(m_stats.m_filterMin < 1e9 ? m_stats.m_filterMin / 1000.0 : 0.0, 0, 'f', 1)
@@ -532,7 +510,7 @@ index 2f6a178..7a07b4c 100644
 +
 +void MythPlayerAVSync::RecordReadyFrames(int Ready)
 +{
-+    if (!VERBOSE_LEVEL_CHECK(VB_PLAYBACK, LOG_DEBUG))
++    if (!m_vblankValid || !VERBOSE_LEVEL_CHECK(VB_PLAYBACK, LOG_DEBUG))
 +        return;
 +    m_stats.m_readyMin = (m_stats.m_readyMin < 0) ? Ready : std::min(m_stats.m_readyMin, Ready);
 +    m_stats.m_readySum += Ready;
@@ -542,7 +520,7 @@ index 2f6a178..7a07b4c 100644
  void MythPlayerAVSync::WaitForFrame(std::chrono::microseconds FrameDue)
  {
      auto unow = std::chrono::microseconds(m_avTimer.nsecsElapsed() / 1000);
-@@ -151,6 +593,7 @@ std::chrono::microseconds MythPlayerAVSync::AVSync(AudioPlayer *Audio, MythVideo
+@@ -151,6 +567,7 @@ std::chrono::microseconds MythPlayerAVSync::AVSync(AudioPlayer *Audio, MythVideo
              m_priorAudioTimecode = 0ms;     // skip one correction against stale audio
              m_audioDiscStart = 0us;
              m_numDroppedFrames = 0;
@@ -550,7 +528,7 @@ index 2f6a178..7a07b4c 100644
          }
  
          if (tcincr > 0ms || tcincr < -100ms)
-@@ -179,6 +622,16 @@ std::chrono::microseconds MythPlayerAVSync::AVSync(AudioPlayer *Audio, MythVideo
+@@ -179,6 +596,16 @@ std::chrono::microseconds MythPlayerAVSync::AVSync(AudioPlayer *Audio, MythVideo
              // Get video in sync with audio
              audio_adjustment = m_priorAudioTimecode - m_priorVideoTimecode;
  
@@ -567,7 +545,7 @@ index 2f6a178..7a07b4c 100644
              // AudioOutputBase derives the audio clock from the newest
              // timecode written minus the buffered duration, so an audio
              // PTS jump shows up in the clock as soon as it is decoded,
-@@ -279,6 +732,13 @@ std::chrono::microseconds MythPlayerAVSync::AVSync(AudioPlayer *Audio, MythVideo
+@@ -279,6 +706,13 @@ std::chrono::microseconds MythPlayerAVSync::AVSync(AudioPlayer *Audio, MythVideo
      if (dropframe)
      {
          m_numDroppedFrames++;
@@ -582,16 +560,18 @@ index 2f6a178..7a07b4c 100644
              .arg(duration_cast<std::chrono::milliseconds>(lateness).count()));
          return -1us;
 diff --git a/mythtv/libs/libmythtv/mythplayeravsync.h b/mythtv/libs/libmythtv/mythplayeravsync.h
-index 627dfbb..9aae0c0 100644
+index 627dfbb..1427f37 100644
 --- a/mythtv/libs/libmythtv/mythplayeravsync.h
 +++ b/mythtv/libs/libmythtv/mythplayeravsync.h
-@@ -39,6 +39,16 @@ class MythPlayerAVSync
+@@ -39,6 +39,18 @@ class MythPlayerAVSync
      void     SetAVSyncMusicChoice(AudioPlayer* Audio); // remove
      void     SetRefreshInterval(std::chrono::microseconds interval)
          { m_refreshInterval = interval; }
 +    std::chrono::microseconds SnapToVsync(std::chrono::microseconds FrameDue,
 +                                          std::chrono::microseconds FrameInterval);
-+    void     VsyncHint           ();
++    void     ResetVsyncLock      ();
++    void     VblankLost          ();
++    void     LogVsyncLock        (int Multiple);
 +    void     VblankHint          (std::chrono::microseconds Time, uint32_t Sequence);
 +    std::chrono::microseconds Now() const
 +        { return std::chrono::microseconds(m_avTimer.nsecsElapsed() / 1000); }
@@ -602,22 +582,21 @@ index 627dfbb..9aae0c0 100644
  
    private:
      QElapsedTimer m_avTimer;
-@@ -56,6 +66,64 @@ class MythPlayerAVSync
+@@ -56,6 +68,60 @@ class MythPlayerAVSync
      std::chrono::microseconds m_audioDiscStart    { 0us }; // when a large A/V offset was first seen
      std::chrono::milliseconds m_audioDiscHold     { 0ms }; // how long to ignore it
      bool       m_audioSynced        { false }; // A/V offset has been small since the last reset
 +
 +    // Presentation locked to the display refresh
 +    bool       m_vsyncLockAllowed   { true };
-+    bool       m_vsyncOutlierCheck  { true };  // ignore isolated off-grid swaps
 +    bool       m_vsyncFilter        { true };  // re-phase on the filtered drift
 +    bool       m_vsyncAVCompensate  { true };  // remove the vsync lock offset from the A/V error
 +    int        m_vsyncMultiple      { 0 };    // frame interval in refresh intervals (0 = not locked)
-+    std::chrono::microseconds m_vsyncReference  { 0us }; // estimated time of a recent vsync
++    int        m_vsyncLogged        { -1 };   // m_vsyncMultiple last logged (-1 = nothing yet)
++    std::chrono::microseconds m_vsyncReference  { 0us }; // time of the most recent vblank
 +    double     m_vsyncPeriod        { 0.0 };  // measured refresh period (us)
 +    double     m_vsyncReported      { 0.0 };
 +    int        m_vsyncSamples       { 0 };
-+    int        m_vsyncOutliers      { 0 };    // consecutive swaps off the vsync grid
 +    double     m_vsyncEpoch         { 0.0 };  // vsync grid origin used for indexing (us)
 +    int64_t    m_lastVsyncIndex     { 0 };    // vsync targeted by the previous frame (0 = none)
 +    int        m_vsyncSkips         { 0 };    // consecutive frames skipped by the vsync lock
@@ -626,7 +605,7 @@ index 627dfbb..9aae0c0 100644
 +    int        m_blockedSwaps       { 0 };     // consecutive swaps waiting for the previous flip
 +    int        m_freeSwaps          { 0 };     // consecutive swaps that did not wait
 +    int        m_drainAttempts      { 0 };     // drains since swaps were last free
-+    bool       m_vblankValid        { false }; // DRM vblank timestamps in use
++    bool       m_vblankValid        { false }; // DRM vblank timestamps in use - if not, all of this is off
 +    double     m_vsyncDrift         { 0.0 };   // low pass filtered drift of FrameDue from the target vsync (us)
 +    std::chrono::microseconds m_vsyncOffset { 0us }; // release time - FrameDue of the last frame (vsync lock)
 +    uint32_t   m_vblankSequence     { 0 };     // most recent vblank seen
@@ -639,11 +618,8 @@ index 627dfbb..9aae0c0 100644
 +        std::chrono::microseconds m_start      { 0us };
 +        int     m_frames       { 0 };
 +        std::array<int,3> m_vsyncs { 0, 0, 0 }; // swaps that took 1, 2 or 3+ vsyncs
-+        int     m_lost         { 0 };            // swaps not matching the vsync grid
-+        int     m_lostEarly    { 0 };            // of those, swaps returning before the expected vsync
 +        int     m_reanchor     { 0 };            // vsync grid re-anchored (lost track)
 +        int     m_sameVblank   { 0 };            // DRM: swaps returning in the same vblank period as the previous one
-+        bool    m_drm          { false };        // DRM vblank timestamps used
 +        double  m_driftMin     {  1e18 };        // FrameDue drift from the target vsync, raw and filtered (us)
 +        double  m_driftMax     { -1e18 };
 +        double  m_filterMin    {  1e18 };
@@ -668,7 +644,7 @@ index 627dfbb..9aae0c0 100644
  
  #endif
 diff --git a/mythtv/libs/libmythtv/mythplayerui.cpp b/mythtv/libs/libmythtv/mythplayerui.cpp
-index f8e7829..5e6f272 100644
+index f8e7829..764e8f0 100644
 --- a/mythtv/libs/libmythtv/mythplayerui.cpp
 +++ b/mythtv/libs/libmythtv/mythplayerui.cpp
 @@ -17,6 +17,11 @@
@@ -691,7 +667,7 @@ index f8e7829..5e6f272 100644
      if (Prepare)
          m_videoOutput->PrepareFrame(Frame, Scan);
      PrepareVisualiser();
-@@ -573,10 +579,19 @@ void MythPlayerUI::RenderVideoFrame(MythVideoFrame *Frame, FrameScanType Scan, b
+@@ -573,10 +579,22 @@ void MythPlayerUI::RenderVideoFrame(MythVideoFrame *Frame, FrameScanType Scan, b
      m_osd.Draw();
      m_videoOutput->RenderEnd();
  
@@ -703,7 +679,10 @@ index f8e7829..5e6f272 100644
      m_videoOutput->EndFrame();
 +    auto swapped = m_avSync.Now();
 +    if (!VblankHint())
-+        m_avSync.VsyncHint();
++    {
++        m_avSync.VblankLost();
++        return;
++    }
 +    if (Wait > 0us)
 +        m_avSync.SwapHint(swapped - released, released - Wait);
 +    m_avSync.RecordPresentation(rendered - start, released - rendered, swapped - released,
@@ -711,7 +690,7 @@ index f8e7829..5e6f272 100644
  }
  
  void MythPlayerUI::FileChanged()
-@@ -649,8 +664,17 @@ void MythPlayerUI::DoDisplayVideoFrame(MythVideoFrame* Frame, std::chrono::micro
+@@ -649,8 +667,25 @@ void MythPlayerUI::DoDisplayVideoFrame(MythVideoFrame* Frame, std::chrono::micro
          bool showsecondfield = false;
          FrameScanType ps = GetScanForDisplay(Frame, showsecondfield);
  
@@ -719,8 +698,16 @@ index f8e7829..5e6f272 100644
 -        RenderVideoFrame(Frame, ps, true, Due);
 +        // if we get here, we're actually going to do video output.
 +        // Lock presentation to the display refresh when each frame is presented once
-+        // (the frame interval is then checked against the refresh interval).
-+        auto due = showsecondfield ? Due : m_avSync.SnapToVsync(Due, m_frameInterval);
++        // (the frame interval is then checked against the refresh interval) and the
++        // kernel provides vblank timestamps. Otherwise frames are presented when due.
++        auto due = Due;
++        if (showsecondfield)
++        {
++            m_avSync.ResetVsyncLock();
++            m_avSync.LogVsyncLock(0);
++        }
++        else
++            due = m_avSync.SnapToVsync(Due, m_frameInterval);
 +        if (due < 0us)
 +        {
 +            // Skipped by the vsync lock - same as a frame dropped by A/V sync
@@ -731,7 +718,7 @@ index f8e7829..5e6f272 100644
  
          // Only double rate CPU deinterlacers require an extra call to PrepareFrame
          bool secondprepare = Frame->GetDoubleRateOption(DEINT_CPU) && !Frame->GetDoubleRateOption(DEINT_SHADER);
-@@ -745,6 +769,9 @@ bool MythPlayerUI::DisplayNormalFrame(bool CheckPrebuffer)
+@@ -745,6 +780,9 @@ bool MythPlayerUI::DisplayNormalFrame(bool CheckPrebuffer)
      }
  
      // When is the next frame due
@@ -741,34 +728,46 @@ index f8e7829..5e6f272 100644
      std::chrono::microseconds due = m_avSync.AVSync(&m_audio, frame, m_frameInterval, m_playSpeed, !m_videoDim.isEmpty(),
                                    !m_normalSpeed || FlagIsSet(kMusicChoice));
      // Display it
-@@ -1315,4 +1342,46 @@ void MythPlayerUI::JumpToProgram()
+@@ -1315,4 +1353,60 @@ void MythPlayerUI::JumpToProgram()
      LOG(VB_PLAYBACK, LOG_INFO, LOC + "JumpToProgram - end");
  }
  
 +/*! \brief Pass the time of the most recent vblank (from DRM) to A/V sync.
 + *
-+ * With a DRM display the kernel's vblank timestamps are used as the vsync
-+ * reference instead of the time the buffer swap returns - which, depending on
-+ * the GPU driver, may return before the vsync or one vsync late (e.g. Mali on
-+ * Allwinner H616). Set MYTHTV_NO_DRM_VBLANK to use the swap timing instead.
++ * The kernel's vblank timestamps are the only vsync reference for vsync locked
++ * presentation. The time the buffer swap returns is no substitute: depending on
++ * the GPU driver it may return before the vsync or one vsync late (e.g. Mali on
++ * Allwinner H616).
++ *
++ * \return false if there are no (valid) timestamps, e.g. with X11 or Wayland, or
++ * with a display driver without vblank support. Presentation is then not changed
++ * in any way. Set MYTHTV_NO_DRM_VBLANK to force this.
 +*/
 +bool MythPlayerUI::VblankHint()
 +{
 +#if CONFIG_DRM && CONFIG_QTPRIVATEHEADERS
 +    static const bool s_disabled = qEnvironmentVariableIsSet("MYTHTV_NO_DRM_VBLANK");
-+    if (s_disabled || (m_vblankState < 0))
++    if (m_vblankState < 0)
 +        return false;
 +
 +    auto *drmdisplay = qobject_cast<MythDisplayDRM*>(m_display);
-+    MythDRMPtr device = drmdisplay ? drmdisplay->GetDevice() : MythDRMPtr();
++    MythDRMPtr device = (drmdisplay && !s_disabled) ? drmdisplay->GetDevice() : MythDRMPtr();
 +    std::chrono::microseconds vblank { 0us };
 +    uint32_t sequence = 0;
 +    timespec now {};
-+    if (!device || !device->GetLastVblank(vblank, sequence) || (clock_gettime(CLOCK_MONOTONIC, &now) != 0))
++    bool valid = device && device->GetLastVblank(vblank, sequence) && (clock_gettime(CLOCK_MONOTONIC, &now) == 0);
++    auto monotonic = std::chrono::seconds(now.tv_sec) + std::chrono::microseconds(now.tv_nsec / 1000);
++    // A missing timestamp is reported as zero, and one from another clock is useless.
++    // During the vblank the time can be slightly ahead (the start of active scanout).
++    if (valid && ((vblank <= 0us) || ((vblank - monotonic) > 50ms) || ((monotonic - vblank) > 1s)))
++        valid = false;
++    if (!valid)
 +    {
-+        if (m_vblankState == 0)
++        // The ioctl can fail for a moment (e.g. while the video mode is changed), so
++        // only give up without a DRM display or after a few seconds without success.
++        if ((m_vblankState == 0) && (!device || (++m_vblankFailures >= 250)))
 +        {
-+            LOG(VB_GENERAL, LOG_INFO, LOC + "DRM vblank timestamps not available - using buffer swap timing");
++            LOG(VB_GENERAL, LOG_INFO, LOC + "DRM vblank timestamps not available - no vsync locked presentation");
 +            m_vblankState = -1;
 +        }
 +        return false;
@@ -779,26 +778,29 @@ index f8e7829..5e6f272 100644
 +    m_vblankState = 1;
 +
 +    // Convert from CLOCK_MONOTONIC to the A/V sync clock
-+    auto monotonic = std::chrono::seconds(now.tv_sec) + std::chrono::microseconds(now.tv_nsec / 1000);
 +    m_avSync.VblankHint(m_avSync.Now() - (monotonic - vblank), sequence);
 +    return true;
 +#else
++    if (m_vblankState == 0)
++        LOG(VB_GENERAL, LOG_INFO, LOC + "DRM vblank timestamps not available - no vsync locked presentation");
++    m_vblankState = -1;
 +    return false;
 +#endif
 +}
 +
  #include "moc_mythplayerui.cpp"
 diff --git a/mythtv/libs/libmythtv/mythplayerui.h b/mythtv/libs/libmythtv/mythplayerui.h
-index 122b3f1..7a15638 100644
+index 122b3f1..21fab7b 100644
 --- a/mythtv/libs/libmythtv/mythplayerui.h
 +++ b/mythtv/libs/libmythtv/mythplayerui.h
-@@ -70,6 +70,9 @@ class MTV_PUBLIC MythPlayerUI : public MythPlayerEditorUI, public MythVideoScanT
+@@ -70,6 +70,10 @@ class MTV_PUBLIC MythPlayerUI : public MythPlayerEditorUI, public MythVideoScanT
      QTimer  m_osdDebugTimer;
  
      MythDisplay *m_display { nullptr };
 +
 +    bool VblankHint();
-+    int  m_vblankState { 0 }; // DRM vblank timestamps: 0 not tried, 1 in use, -1 unavailable
++    int  m_vblankState { 0 };    // DRM vblank timestamps: 0 not seen yet, 1 in use, -1 unavailable
++    int  m_vblankFailures { 0 }; // failed attempts before the first timestamp
  };
  
  #endif

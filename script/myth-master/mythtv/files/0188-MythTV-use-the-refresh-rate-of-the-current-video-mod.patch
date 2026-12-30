@@ -14,36 +14,93 @@ After a DRM video mode switch, MythDRMDevice did not update its refresh
 rate and resolution, and the player kept the frame interval of the GUI
 mode (e.g. 60Hz instead of 50Hz). Update both in SwitchMode() and
 re-read the refresh interval in MythPlayerUI::InitFrameInterval().
+
+The mode can also be switched during playback, e.g. when a 23.976fps
+progressive program is followed by a 25fps interlaced one. The switch
+happens while the first frame of the new format is prepared - after
+SetVideoParams() has selected the deinterlacers with the refresh rate of
+the previous mode, so double rate deinterlacing could be disabled by
+mistake. The refresh interval used by A/V sync was not updated at all.
+Check the refresh interval in the video loop and, when it has changed and
+the video is interlaced, select the deinterlacers again.
+
+This replaces patch 0116, which made CanSupportDoubleRate() always return
+true - also when the display can not show every field (e.g. 50 fields/s at
+30Hz), so that frames were dropped.
 ---
- mythtv/libs/libmythtv/mythplayerui.cpp            | 14 ++++++++++++++
- mythtv/libs/libmythui/platforms/mythdrmdevice.cpp |  9 +++++++++
- 2 files changed, 23 insertions(+)
+ mythtv/libs/libmythtv/mythplayerui.cpp             |  36
+ mythtv/libs/libmythtv/mythplayerui.h               |   1
+ mythtv/libs/libmythui/platforms/mythdrmdevice.cpp  |   9
+ 3 files changed, 46 insertions(+), 0 deletions(-)
 
 diff --git a/mythtv/libs/libmythtv/mythplayerui.cpp b/mythtv/libs/libmythtv/mythplayerui.cpp
-index 11dd94f..3866a2a 100644
+index eef9e15..23abfda 100644
 --- a/mythtv/libs/libmythtv/mythplayerui.cpp
 +++ b/mythtv/libs/libmythtv/mythplayerui.cpp
-@@ -535,6 +535,20 @@ bool MythPlayerUI::VideoLoop()
- 
- void MythPlayerUI::InitFrameInterval()
+@@ -515,6 +515,17 @@ bool MythPlayerUI::VideoLoop()
  {
-+    // The refresh interval was set at construction, which may have been before a
-+    // switch to a video mode with a different refresh rate (e.g. 60Hz GUI -> 50Hz video).
-+    if (m_display)
+     ProcessCallbacks();
+ 
++    // The video mode is switched while the first frame of a new format is prepared -
++    // after the deinterlacers have been selected (SetVideoParams) with the refresh
++    // rate of the previous mode. Double rate deinterlacing may then have been
++    // disabled (or enabled) by mistake, so select them again.
++    if (UpdateRefreshInterval() && m_videoOutput && is_interlaced(GetScanType()))
 +    {
-+        auto refresh = m_display->GetRefreshInterval(m_refreshInterval);
-+        if (refresh != m_refreshInterval)
-+        {
-+            LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Refresh interval changed from %1us to %2us")
-+                .arg(m_refreshInterval.count()).arg(refresh.count()));
-+            m_refreshInterval = refresh;
-+            m_avSync.SetRefreshInterval(m_refreshInterval);
-+        }
++        UnlockScan();
++        SetScanType(GetScanType(), m_videoOutput, m_frameInterval);
++        ResetTracker();
 +    }
 +
+     if (m_videoPaused || m_isDummy)
+     {
+         DisplayPauseFrame();
+@@ -533,8 +544,33 @@ bool MythPlayerUI::VideoLoop()
+     return !IsErrored();
+ }
+ 
++/*! \brief Update the refresh interval after a switch to another video mode.
++ *
++ * The refresh interval was set at construction, which may have been before a
++ * switch to a video mode with a different refresh rate (e.g. 60Hz GUI -> 50Hz video).
++ * The mode may also be switched during playback (e.g. a change of the video format).
++ *
++ * \return true if the refresh interval has changed
++*/
++bool MythPlayerUI::UpdateRefreshInterval()
++{
++    if (!m_display)
++        return false;
++
++    auto refresh = m_display->GetRefreshInterval(m_refreshInterval);
++    if (refresh == m_refreshInterval)
++        return false;
++
++    LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Refresh interval changed from %1us to %2us")
++        .arg(m_refreshInterval.count()).arg(refresh.count()));
++    m_refreshInterval = refresh;
++    m_avSync.SetRefreshInterval(m_refreshInterval);
++    return true;
++}
++
+ void MythPlayerUI::InitFrameInterval()
+ {
++    UpdateRefreshInterval();
      SetFrameInterval(GetScanType(), 1.0 / (m_videoFrameRate * static_cast<double>(m_playSpeed)));
      MythPlayer::InitFrameInterval();
      LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Display Refresh Rate: %1 Video Frame Rate: %2")
+diff --git a/mythtv/libs/libmythtv/mythplayerui.h b/mythtv/libs/libmythtv/mythplayerui.h
+index 122b3f1..5968a76 100644
+--- a/mythtv/libs/libmythtv/mythplayerui.h
++++ b/mythtv/libs/libmythtv/mythplayerui.h
+@@ -62,6 +62,7 @@ class MTV_PUBLIC MythPlayerUI : public MythPlayerEditorUI, public MythVideoScanT
+   private:
+     Q_DISABLE_COPY(MythPlayerUI)
+ 
++    bool  UpdateRefreshInterval();
+     void  SwitchToProgram();
+     void  JumpToProgram();
+     void  JumpToStream(const QString &stream);
 diff --git a/mythtv/libs/libmythui/platforms/mythdrmdevice.cpp b/mythtv/libs/libmythui/platforms/mythdrmdevice.cpp
 index bd4e5b8..6e014a0 100644
 --- a/mythtv/libs/libmythui/platforms/mythdrmdevice.cpp
@@ -64,9 +121,6 @@ index bd4e5b8..6e014a0 100644
          }
      }
  #endif
--- 
-2.34.1
-
 --
 
 MiniMyth2

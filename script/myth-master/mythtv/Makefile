@@ -58,7 +58,7 @@ PATCHFILES += 0114-mythfrontend-settings-set-gui-playback-mode-to-1920x1080-at-f
 # hack to get refresh rate changing on drm
 PATCHFILES += 0115-libmythui-mythdrmdevice-add-refresh-change-capability.patch
 # fix sometimes non-working 2x di
-PATCHFILES += 0116-mythplayerui-fix-2x-di-sometimes-not-avaliable.patch
+# handled now by 0118 PATCHFILES += 0116-mythplayerui-fix-2x-di-sometimes-not-avaliable.patch
 # Add v4l2_request support in configure
 PATCHFILES += 0117-configure-add-v4l2request-support.patch
 # enable LTO; patches from issue #224
@@ -111,6 +111,7 @@ endif
 PATCHFILES += 0185-MythTV-add-hooks-for-hardware-deinterlacing-in-the-d.patch
 PATCHFILES += 0186-MythTV-use-the-V4L2-M2M-deinterlacer-for-DRM-PRIME-v.patch
 PATCHFILES += 0187-MythTV-V4L2-deinterlacing-with-direct-to-plane-rende.patch
+# new playback presentation sync to drm vblank (works only if DRM vblank is aval)
 PATCHFILES += 0188-MythTV-use-the-refresh-rate-of-the-current-video-mod.patch
 PATCHFILES += 0189-MythTV-MythDRMDevice-add-GetLastVblank.patch
 PATCHFILES += 0190-MythTV-lock-frame-presentation-to-vsync.patch
