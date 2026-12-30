@@ -119,7 +119,7 @@ Allwinner A523     | Cubie A5E        | works  (aic8800@SDIO)                  |
 Allwinner H728     | X96Pro+          | wip    (aic8800D40@SDIO)               | wip       | n/a       | works     | works       |AiP1628 works| not works (firmware issue)     | some things are still missing |
 Allwinner T527     | OrangePi-4A      | works  (ap6256@SDIO)                   | not tested| works     | works     | works       | n/a         | not works (firmware issue)     | some things are still missing |
 Allwinner A733     | Cubie A7A        | works  (aic8800@SDIO)                  | not tested| not tested| wip       | works       | n/a         | not works (firmware issue)     | some things are still missing |
-Rockchip 3328      | Beelink A1       | works  (rtl8821@USB)                   | not works | n/a       | not works | works       |AiP1618 works| currently power off/on         | well supported                |
+Rockchip 3328      | Beelink A1       | works  (rtl8821@USB)                   | not works | n/a       | works     | works       |AiP1618 works| currently power off/on         | well supported                |
 Rockchip 3399      | RockPI 4-b       | works  (ap6256@SDIO)                   | works     | not works | works     | works       | n/a         | currently power off/on         | well supported                |
 Rockchip 3399      | RockPI 4-se      | works  (ap6255@SDIO)                   | works     | not tested| works     | works       | n/a         | currently power off/on         | well supported                |
 Rockchip 3399      | OrangePi-4 LTS   | works  (uwe5622@SDIO)                  | works     | not tested| not works | works       | n/a         | not works                      | good prospects                |
