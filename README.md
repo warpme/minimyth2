@@ -122,7 +122,7 @@ Allwinner A733     | Cubie A7A        | works  (aic8800@SDIO)                  |
 Rockchip 3328      | Beelink A1       | works  (rtl8821@USB)                   | not works | n/a       | works     | works       |AiP1618 works| currently power off/on         | well supported                |
 Rockchip 3399      | RockPI 4-b       | works  (ap6256@SDIO)                   | works     | not works | works     | works       | n/a         | currently power off/on         | well supported                |
 Rockchip 3399      | RockPI 4-se      | works  (ap6255@SDIO)                   | works     | not tested| works     | works       | n/a         | currently power off/on         | well supported                |
-Rockchip 3399      | OrangePi-4 LTS   | works  (uwe5622@SDIO)                  | works     | not tested| not works | works       | n/a         | not works                      | good prospects                |
+Rockchip 3399      | OrangePi-4 LTS   | works  (uwe5622@SDIO)                  | works     | not tested| works     | works       | n/a         | not works                      | good prospects                |
 Rockchip 3528      | Rock-2A          | wip                                    | not tested| not tested| works     | works       | n/a         | not works                      | missing VOP3 so no HDMI       |
 Rockchip 3528      | Vontar R3        | works  (aic8800@SDIO)                  | works     | n/a       | works     | works       | FD650 works | not works                      | missing VOP3 so no HDMI       |
 Rockchip 3566      | X96-X6           | works  (am7256@SDIO)                   | works     | n/a       | not tested| works       |AiP1628 works| not works                      | good prospects                |
