@@ -102,7 +102,7 @@ This is general functionality avaliable on current code (Mainline Linux kernel)
 Allwinner H6       | EachLink H6 Mini | works  (rtl8723bs@SDIO)                | works     | n/a       | not tested| works       | works       | well supported                 | well supported                |
 Allwinner H6       | TanixTX6         | works  (ap6330@SDIO)                   | works     | n/a       | not tested| works       | works       | works                          | well supported                |
 Allwinner H6       | TanixTX6-Mini    | works  (xr819@SDIO)                    | not tested| n/a       | not tested| works       | n/a         | not works                      | well supported                |
-Allwinner H6       | Beelink GS1      | not works (fn-link6222@PCI-e no PCI-e) | works     | n/a       | not works | works       | n/a         | not works (firmware issue)     | some things are still missing |
+Allwinner H6       | Beelink GS1      | not works (fn-link6222@PCI-e no PCI-e) | works     | n/a       | works     | works       | n/a         | not works (firmware issue)     | some things are still missing |
 Allwinner H6       | OrangePi-3 LTS   | not works (aw859a)                     | works     | works     | works     | works       | n/a         | not works (firmware issue)     | some things are still missing |
 Allwinner H313     | X96-Q(DDR3)      | works  (xr819@SDIO)                    | works     | n/a       | works     | works       | n/a         | not works (firmware issue)     | some things are still missing |
 Allwinner H313     | X96-Q(LPDDR3)    | works  (xr819@SDIO)                    | works     | n/a       | works     | works       | n/a         | not works (firmware issue)     | some things are still missing |
