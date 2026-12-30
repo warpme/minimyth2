@@ -2,7 +2,7 @@
 #
 # playback-health-check - check a MiniMyth2 frontend for things that hurt playback smoothness
 #
-# Version: 2.2
+# Version: 2.3
 # Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
 # Purpose
@@ -37,6 +37,9 @@
 # -----
 #   playback-health-check [seconds]
 #
+# 'q' or Ctrl-C during live sampling ends the sampling early; the results of
+# the seconds sampled so far are reported as usual.
+#
 # Note: page faults and refaults are reported per cgroup (playback / system),
 # because a system-wide refault counter cannot tell whether playback was hit.
 #
@@ -50,7 +53,13 @@ SPIKE_X=3               # ... and at least SPIKE_X times the typical (median) va
 CG=/sys/fs/cgroup
 PCG="$CG/playback"
 TMP=$(mktemp -d /tmp/phc.XXXXXX) || exit 1
-trap 'rm -rf "$TMP"' EXIT INT TERM
+STTY=""                 # saved terminal settings while sampling reads keys
+cleanup() {
+    [ -n "$STTY" ] && stty "$STTY" 2>/dev/null
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 
 WARNS=0
 ok()   { echo "  OK    $*"; }
@@ -161,7 +170,7 @@ grep -q ' / nfs' /proc/mounts && info "root file system is on NFS - page cache m
 
 # ---------------------------------------------------------------------------
 echo
-echo "== 2. Live sampling ($DUR s) - keep the video playing"
+echo "== 2. Live sampling ($DUR s) - keep the video playing ('q' or Ctrl-C: stop sampling)"
 
 psitot() {  # psitot <file> - "some total" value (us)
     awk '/^some/ { for (i = 1; i <= NF; i++) if ($i ~ /^total=/) { sub("total=", "", $i); print $i } }' "$1" 2>/dev/null
@@ -243,9 +252,24 @@ snap > "$TMP/first"
 cp "$TMP/first" "$TMP/prev"
 : > "$TMP/acc"
 : > "$TMP/stalls"
+# 'q' or Ctrl-C ends the sampling (not the script). On a terminal the keys are
+# read without line buffering, with Ctrl-C as a plain character (-isig), so it
+# cannot kill a snapshot half way; dd waits up to 1 s for a key (time 10).
+# Without a terminal Ctrl-C is caught as SIGINT.
+STOP=0
+ETX=$(printf '\003')
+if [ -t 0 ] && STTY=$(stty -g 2>/dev/null); then
+    stty -icanon -isig -echo min 0 time 10 2>/dev/null || STTY=""
+fi
+trap 'STOP=1' INT
 i=0
-while [ "$i" -lt "$DUR" ]; do
-    sleep 1
+while [ "$i" -lt "$DUR" ] && [ "$STOP" = 0 ]; do
+    if [ -n "$STTY" ]; then
+        k=$(dd bs=1 count=1 2>/dev/null)
+        case "$k" in q|Q|"$ETX") STOP=1 ;; esac
+    else
+        sleep 1
+    fi
     snap > "$TMP/cur"
     # per interval: core load, max of gauges, min of frequencies
     awk 'FNR == NR { p[$1] = $2; next }
@@ -276,7 +300,13 @@ while [ "$i" -lt "$DUR" ]; do
     i=$((i + 1))
     printf "\r  %d/%d s" "$i" "$DUR"
 done
+if [ -n "$STTY" ]; then
+    stty "$STTY" 2>/dev/null
+    STTY=""
+fi
+trap 'cleanup; exit 130' INT
 echo
+[ "$STOP" = 1 ] && info "sampling stopped after $i of $DUR s"
 sysprocs > "$TMP/sys_last"
 
 # counters: totals over the whole run
@@ -412,7 +442,7 @@ if [ -s "$TMP/stalls" ]; then
     med=$(awk '{ v[NR] = $1 } END { if (NR) print v[int((NR + 1) / 2)]; else print 0 }' "$TMP/rates")
     thr=$(awk -v m="$med" -v x="$SPIKE_X" -v l="$STALL_MS" 'BEGIN { t = m * x; if (t < l) t = l; print t }')
     info "typical playback stall: ${med} ms/s (normal contention between mythfrontend threads); spike threshold ${thr} ms/s"
-    info "$DUR samples took ${el}s"
+    info "$i samples took ${el}s"
     awk -v t="$thr" '($3 + $4 + $5) / $2 > t' "$TMP/stalls" > "$TMP/spikes"
     if [ -s "$TMP/spikes" ]; then
         warn "playback stall spikes in $(wc -l < "$TMP/spikes") sample(s):"

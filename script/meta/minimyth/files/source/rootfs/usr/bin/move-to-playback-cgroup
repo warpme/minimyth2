@@ -2,7 +2,7 @@
 #
 # move-to-playback-cgroup - isolate MythTV playback from the rest of the system
 #
-# Version: 2.11
+# Version: 2.12
 # Author:  Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
 #
 # Purpose
@@ -111,7 +111,10 @@
 #                                              - move running processes (with all
 #                                                their threads, not their children)
 #                                                into the playback group
-#   move-to-playback-cgroup <program> [args]   - run <program> in the playback group
+#   move-to-playback-cgroup <program> [args]   - run <program> in the playback group;
+#                                                prints only errors (it is started
+#                                                from the boot splash screen)
+#   move-to-playback-cgroup -h | --help        - short help
 #
 # sys_cpus (optional) sets the cores of the system group, in cpuset list
 # format, e.g. "setup 3", "setup 2-3", "setup 0,3". Without it the cores are
@@ -154,7 +157,7 @@
 #   still applied.
 #
 
-VERSION=2.11
+VERSION=2.12
 AUTHOR="Piotr Oniszczuk <piotr.oniszczuk@gmail.com>"
 
 # --- parameters --------------------------------------------------------------
@@ -505,10 +508,47 @@ run() {
         exec "$@"
     fi
     is_root || { echo "error: must be run as root to move into the playback cgroup" >&2; exit 1; }
-    [ -d "$CG/playback" ] || setup
-    echo $$ > "$CG/playback/cgroup.procs" || { echo "error: cannot join the playback cgroup" >&2; exit 1; }
-    set_rtprio $$
+    # quiet: this mode is started from the splash screen, show errors only
+    [ -d "$CG/playback" ] || quiet_setup
+    echo $$ > "$CG/playback/cgroup.procs" 2>/dev/null || { echo "error: cannot join the playback cgroup" >&2; exit 1; }
+    set_rtprio $$ >/dev/null 2>&1
     exec "$@"
+}
+
+quiet_setup() {  # setup with only its error messages shown (on stderr)
+    ( setup ) 2>&1 >/dev/null | grep '^error:' >&2
+    return 0
+}
+
+usage() {
+    cat <<EOT
+move-to-playback-cgroup $VERSION - isolate MythTV playback from the rest of the system
+
+Usage:
+  move-to-playback-cgroup                     show the settings, check the live
+                                              system and list both groups
+                                              (exit status 1 when a check fails)
+  move-to-playback-cgroup setup [sys_cpus]    create/configure the playback and
+                                              system groups, move user processes
+                                              to "system" and the display server
+                                              to "playback" (run as root)
+  move-to-playback-cgroup attach <name|pid>...
+                                              move running processes (all threads,
+                                              not their children) to "playback"
+  move-to-playback-cgroup <program> [args]    run <program> in "playback" with
+                                              RLIMIT_RTPRIO $PLAY_RTPRIO; prints errors only
+  move-to-playback-cgroup -h | --help         this help
+
+sys_cpus: cores of the system group in cpuset list format (e.g. 3, 2-3, 0,3);
+          default: chosen automatically.
+
+Examples:
+  move-to-playback-cgroup setup
+  move-to-playback-cgroup su minimyth -c "/usr/bin/mythfrontend"
+  move-to-playback-cgroup attach Xorg X
+
+More details in the comments at the top of $0.
+EOT
 }
 
 to_bytes() {  # to_bytes 650M -> 681574400
@@ -686,6 +726,7 @@ show() {
 
 case "$1" in
     "")     show ;;
+    -h|--help) usage ;;
     setup)  setup "$2" ;;
     attach) shift; attach "$@" ;;
     *)      run "$@" ;;
