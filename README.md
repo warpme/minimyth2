@@ -125,7 +125,7 @@ Rockchip 3399      | RockPI 4-se      | works  (ap6255@SDIO)                   |
 Rockchip 3399      | OrangePi-4 LTS   | works  (uwe5622@SDIO)                  | works     | not tested| works     | works       | n/a         | not works                      | good prospects                |
 Rockchip 3528      | Rock-2A          | wip                                    | not tested| not tested| works     | works       | n/a         | not works                      | missing VOP3 so no HDMI       |
 Rockchip 3528      | Vontar R3        | works  (aic8800@SDIO)                  | works     | n/a       | works     | works       | FD650 works | not works                      | missing VOP3 so no HDMI       |
-Rockchip 3566      | X96-X6           | works  (am7256@SDIO)                   | works     | n/a       | not tested| works       |AiP1628 works| not works                      | good prospects                |
+Rockchip 3566      | X96-X6           | works  (am7256@SDIO)                   | works     | n/a       | works     | works       |AiP1628 works| not works                      | good prospects                |
 Rockchip 3566      | Quartz64 Model B | works  (cm256sm@SDIO)                  | not tested| works     | works     | works       | n/a         | not works                      | good prospects                |
 Rockchip 3566      | URVE Pi          | works  (rtl8821@SDIO)                  | works     | n/a       | not tested| not works   | n/a         | not works                      | good prospects                |
 Rockchip 3566      | OrangePi-3B      | works  (uwe5622@SDIO)                  | not tested| n/a       | not tested| works       | n/a         | not works                      | good prospects                |
