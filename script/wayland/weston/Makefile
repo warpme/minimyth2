@@ -55,6 +55,7 @@ MESON_CONFIGURE_ARGS = \
 	-D test-junit-xml="false" \
 	-D doc="false" \
 	-D shell-lua=false \
+	-D renderer-vulkan=false \
 
 include ../../gar.mk
 
