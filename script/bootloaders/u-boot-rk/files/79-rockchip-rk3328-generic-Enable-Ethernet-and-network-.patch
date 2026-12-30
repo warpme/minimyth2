@@ -1,0 +1,134 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Wed, 30 Dec 2026 13:37:57 +0000
+Subject: [PATCH 2/2] rockchip: rk3328-generic: Enable Ethernet and network
+ boot
+
+Enable gmac2io in the generic RK3328 device tree, using RGMII on the M1
+pins with an external 125 MHz clock, as used by ROCK64 and Beelink A1.
+The PHY address and the PHY reset GPIO are board
+specific and are intentionally not described, the PHY is auto-detected by
+scanning the MDIO bus. The RGMII delays are the ones used by ROCK64.
+
+Enable the lwIP network stack with dhcp, tftp and wget (including HTTPS)
+together with the GMAC and PHY drivers, and BOOTSTD_FULL, required by
+"bootflow scan -lb".
+
+The default boot command first tries to load and run the U-Boot script
+/PXEclient/pxelinux.cfg/rk3328-generic.scr from the TFTP server and falls
+back to a standard bootflow scan.
+
+Boards using the integrated 100M PHY (gmac2phy) are not covered.
+
+diff --speed-large-files --no-dereference --minimal -Naur u-boot-5508406582f6f7120dce0c4b3059819a41788db2/arch/arm/dts/rk3328-generic.dts u-boot-5508406582f6f7120dce0c4b3059819a41788db2/arch/arm/dts/rk3328-generic.dts
+--- u-boot-5508406582f6f7120dce0c4b3059819a41788db2/arch/arm/dts/rk3328-generic.dts	2026-12-30 14:40:30.222423088 +0100
++++ u-boot-5508406582f6f7120dce0c4b3059819a41788db2/arch/arm/dts/rk3328-generic.dts	2026-12-30 14:09:29.894085645 +0100
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+ /*
+- * Minimal generic DT for RK3328 with eMMC, SD-card, SPI flash and USB OTG enabled
++ * Minimal generic DT for RK3328 with eMMC, SD-card, SPI flash, USB OTG and
++ * RGMII Ethernet (gmac2io, M1 pins, external 125MHz clock) enabled
+  */
+ 
+ /dts-v1/;
+@@ -11,6 +12,7 @@
+ 	compatible = "rockchip,rk3328";
+ 
+ 	aliases {
++		ethernet0 = &gmac2io;
+ 		mmc0 = &sdmmc;
+ 		mmc1 = &emmc;
+ 	};
+@@ -18,6 +20,13 @@
+ 	chosen {
+ 		stdout-path = "serial2:1500000n8";
+ 	};
++
++	gmac_clkin: external-gmac-clock {
++		compatible = "fixed-clock";
++		clock-frequency = <125000000>;
++		clock-output-names = "gmac_clkin";
++		#clock-cells = <0>;
++	};
+ };
+ 
+ &emmc {
+@@ -33,6 +42,22 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * No phy-handle and no PHY reset GPIO: both are board specific, so the PHY
++ * address is auto-detected by scanning the MDIO bus.
++ */
++&gmac2io {
++	assigned-clocks = <&cru SCLK_MAC2IO>, <&cru SCLK_MAC2IO_EXT>;
++	assigned-clock-parents = <&gmac_clkin>, <&gmac_clkin>;
++	clock_in_out = "input";
++	phy-mode = "rgmii";
++	pinctrl-names = "default";
++	pinctrl-0 = <&rgmiim1_pins>;
++	tx_delay = <0x24>;
++	rx_delay = <0x18>;
++	status = "okay";
++};
++
+ &sdmmc0m1_pin {
+ 	rockchip,pins = <0 RK_PD6 RK_FUNC_GPIO &pcfg_pull_down_4ma>;
+ };
+diff --speed-large-files --no-dereference --minimal -Naur u-boot-5508406582f6f7120dce0c4b3059819a41788db2/configs/generic-rk3328_defconfig u-boot-5508406582f6f7120dce0c4b3059819a41788db2/configs/generic-rk3328_defconfig
+--- u-boot-5508406582f6f7120dce0c4b3059819a41788db2/configs/generic-rk3328_defconfig	2026-12-30 14:40:30.433942418 +0100
++++ u-boot-5508406582f6f7120dce0c4b3059819a41788db2/configs/generic-rk3328_defconfig	2026-12-30 14:09:29.868085644 +0100
+@@ -44,7 +44,6 @@
+ # CONFIG_OF_UPSTREAM is not set
+ CONFIG_OF_SPL_REMOVE_PROPS="clock-names interrupt-parent assigned-clocks assigned-clock-rates assigned-clock-parents"
+ CONFIG_ENV_RELOC_GD_ENV_ADDR=y
+-CONFIG_NO_NET=y
+ CONFIG_SPL_DM_SEQ_ALIAS=y
+ CONFIG_SYSCON=y
+ CONFIG_SPL_SYSCON=y
+@@ -65,6 +64,11 @@
+ CONFIG_SPI_FLASH_XMC=y
+ CONFIG_SPI_FLASH_XTX=y
+ CONFIG_SPI_FLASH_ZBIT=y
++CONFIG_PHY_REALTEK=y
++CONFIG_DM_ETH_PHY=y
++CONFIG_PHY_GIGE=y
++CONFIG_ETH_DESIGNWARE=y
++CONFIG_GMAC_ROCKCHIP=y
+ CONFIG_PHY_ROCKCHIP_INNO_USB2=y
+ CONFIG_PINCTRL=y
+ CONFIG_SPL_PINCTRL=y
+@@ -86,16 +90,16 @@
+ CONFIG_USB_FUNCTION_ROCKUSB=y
+ CONFIG_ERRNO_STR=y
+ CONFIG_OF_LIBFDT_OVERLAY=y
++CONFIG_CMD_DHCP=y
+ CONFIG_CMD_WGET=y
+ CONFIG_LIB_RAND=y
+-CONFIG_PROT_TCP=y
+ CONFIG_EFI_LOADER=n
+-CONFIG_BOOTMETH_EFI=n
+-CONFIG_BOOTMETH_PXE=y
++CONFIG_BOOTSTD_FULL=y
+ CONFIG_BOOTMETH_SCRIPT=y
+ CONFIG_NET_LWIP=y
+-CONFIG_CMD_WGET_LWIP=y
++CONFIG_PROT_DNS_LWIP=y
+ CONFIG_BOOTCOMMAND="if dhcp ${scriptaddr} /PXEclient/pxelinux.cfg/rk3328-generic.scr; then source ${scriptaddr}; fi; bootflow scan -lb"
++CONFIG_MBEDTLS_LIB=y
+ CONFIG_WGET_HTTPS=y
+ CONFIG_PXE_HTTP=y
+ 
+--
+
+MiniMyth2
+

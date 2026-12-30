@@ -143,6 +143,7 @@ PATCHFILES  += 75-rk3528-rock-2a-defconfig-enable-netbooting.patch
 PATCHFILES  += 76-net-dwc_eth_qos_rockchip-Power-up-the-RK3528-integra.patch
 PATCHFILES  += 77-rockchip-rk3528-Add-generic-target-with-Ethernet-on-.patch
 PATCHFILES  += 78-rk3528-add-vontar-r3_defconfig.patch
+PATCHFILES  += 79-rockchip-rk3328-generic-Enable-Ethernet-and-network-.patch
 
 CATEGORIES   = bootloaders
 LICENSE = GPL2
