@@ -1,0 +1,91 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From 284a54e778c9cc9c522d86b8001cc89253528eba Mon Sep 17 00:00:00 2001
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 31 Dec 2026 11:18:30 +0100
+Subject: [PATCH] media: rockchip: iep2: use the next frame as look-ahead
+ for I5O2
+
+In the I5O2 mode (motion adaptive, field rate) the IEP2 outputs both
+fields of the CUR frame and uses the PRE and NXT frames as its temporal
+neighbours. The v6 driver has no look-ahead and passes the current
+OUTPUT buffer as both CUR and NXT. The second field is then not moved on
+in time and playback at field rate looks like frame rate.
+
+Keep the previous OUTPUT buffer as CUR and pass the current one as NXT,
+as the vendor driver and the previous IEP2 driver do. The output of a
+job is the previous frame, so copy its metadata to the CAPTURE buffers:
+one frame of latency in this mode. Other modes are unchanged.
+---
+ drivers/media/platform/rockchip/iep2/iep2.c | 25 ++++++++++++++-------
+ 1 file changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/iep2/iep2.c b/drivers/media/platform/rockchip/iep2/iep2.c
+index c58c3fa2d..bddd39f9f 100644
+--- a/drivers/media/platform/rockchip/iep2/iep2.c
++++ b/drivers/media/platform/rockchip/iep2/iep2.c
+@@ -309,11 +309,11 @@ static void iep_device_run(void *priv)
+ 	struct iep_ctx *ctx = priv;
+ 	struct iep_dev *iep = ctx->iep;
+ 	struct vb2_v4l2_buffer *src, *dst0, *dst1 = NULL;
+-	dma_addr_t src_addr, prv_addr, dst_top, dst_bot;
++	dma_addr_t src_addr, prv_addr, cur_addr, dst_top, dst_bot;
+ 	enum v4l2_field field;
+ 	bool motion_adaptive = READ_ONCE(ctx->motion_adaptive);
+ 	bool field_rate = READ_ONCE(ctx->field_rate);
+-	bool bff, first_frame;
++	bool bff, first_frame, lookahead;
+ 	u32 mode;
+ 	int ret;
+ 
+@@ -371,9 +371,19 @@ static void iep_device_run(void *priv)
+ 		ctx->job_ndst = 2;
+ 	}
+ 
+-	iep_set_dst_meta(ctx, src, dst0);
++	/*
++	 * I5O2 outputs both fields of the CUR frame, using PRE and NXT as its
++	 * temporal neighbours. Without a real next frame the second field is
++	 * not moved on in time and the output looks like frame rate. Use the
++	 * current OUTPUT buffer as look-ahead and deinterlace the previous one,
++	 * one frame of latency, as the vendor driver does.
++	 */
++	lookahead = mode == IEP2_DIL_MODE_I5O2;
++	cur_addr = lookahead ? prv_addr : src_addr;
++
++	iep_set_dst_meta(ctx, lookahead ? ctx->prev : src, dst0);
+ 	if (dst1)
+-		iep_set_dst_meta(ctx, src, dst1);
++		iep_set_dst_meta(ctx, lookahead ? ctx->prev : src, dst1);
+ 
+ 	dst_top = vb2_dma_contig_plane_dma_addr(&dst0->vb2_buf, 0);
+ 	dst_bot = dst_top;
+@@ -385,13 +395,12 @@ static void iep_device_run(void *priv)
+ 	}
+ 
+ 	dev_dbg(iep->dev,
+-		"mode %u order %u src %pad prv %pad dst %pad %pad\n", mode, bff,
+-		&src_addr, &prv_addr, &dst_top, &dst_bot);
++		"mode %u order %u src %pad cur %pad prv %pad dst %pad %pad\n",
++		mode, bff, &src_addr, &cur_addr, &prv_addr, &dst_top, &dst_bot);
+ 
+-	/* No look-ahead: the current frame is also the next one */
+ 	iep_hw_config(ctx, mode,
+ 		      bff ? IEP2_DIL_FIELD_ORDER_BT : IEP2_DIL_FIELD_ORDER_TB,
+-		      prv_addr, src_addr, src_addr, dst_top, dst_bot);
++		      prv_addr, cur_addr, src_addr, dst_top, dst_bot);
+ 
+ 	schedule_delayed_work(&iep->watchdog_work,
+ 			      msecs_to_jiffies(IEP_WATCHDOG_MS));
+-- 
+2.43.0
+
+--
+
+MiniMyth2
+
