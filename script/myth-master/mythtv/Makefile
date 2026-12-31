@@ -191,11 +191,14 @@ PATCHFILES += 0217-playbackbox-defer-recordings-list-item-updates-during-playbac
 # fix compiling with GLES
 PATCHFILES += 0218-mythopenglplacebovideo-fix-gles-build-GL_R16-GL_RG16.patch
 
-# hdr related fices and additions
+# hdr related fixes and additions
 PATCHFILES += 0219-mythdrmprimeinterop-keep-composed-path-for-nv15.patch
 PATCHFILES += 0220-mythdrmprimeinterop-fix-p010-depth-scaling.patch
 PATCHFILES += 0221-opengl-add-hdr-to-sdr-tonemapping.patch
 PATCHFILES += 0222-mythrenderopengl-fix-EGL_BAD_MATCH-context-window-format-on-wayland.patch
+
+# fix for ffmpeg decoding lacking di
+PATCHFILES += 0225-libmythtv-mythvideooutgpu-use-profile-of-active-decoder.patch
 
 # Patches related to OSD
 PATCHFILES += 0240-OSD-ticket9633-progressbar-on-osd.patch

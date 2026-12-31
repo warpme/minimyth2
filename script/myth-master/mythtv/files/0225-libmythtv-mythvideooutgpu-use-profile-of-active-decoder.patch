@@ -1,0 +1,65 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 31 Dec 2026 18:45:00 +0100
+Subject: [PATCH] libmythtv: use the profile of the active decoder for video
+ output
+
+When the decoder of the best matching profile item is not available,
+AvFormatDecoder moves on to the next item. MythVideoOutputGPU::Create()
+does not know about this and always loads the best matching item. The
+renderer of that item is not usable with the active decoder, so the
+renderer with the highest priority is used instead.
+
+With libplacebo enabled this is opengl-pl, which has no deinterlacer.
+On a Raspberry Pi 5 with v4l2/opengl-hw as the first item and
+ffmpeg/opengl-yv12 as the second one, interlaced H.264 is thus shown
+without any deinterlacing.
+
+Skip the items which are not compatible with the active decoder, so that
+the renderer and the deinterlacers come from the item in use. If there is
+no such item, behave as before.
+
+---
+ mythtv/libs/libmythtv/mythvideooutgpu.cpp | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/mythtv/libs/libmythtv/mythvideooutgpu.cpp b/mythtv/libs/libmythtv/mythvideooutgpu.cpp
+--- a/mythtv/libs/libmythtv/mythvideooutgpu.cpp
++++ b/mythtv/libs/libmythtv/mythvideooutgpu.cpp
+@@ -112,6 +112,26 @@
+     if (!renderers.empty())
+     {
+         videoprofile->SetInput(VideoDispDim, FrameRate, Codec);
++
++        // The best matching profile item may ask for a decoder that is not
++        // available. The decoder has then already moved on to another item.
++        // Do the same here, so that the renderer and deinterlacers are taken
++        // from the item that is actually in use.
++        QStringList disallowed;
++        while (!videoprofile->IsDecoderCompatible(Decoder))
++        {
++            QString decoder = videoprofile->GetDecoder();
++            if (decoder.isEmpty() || disallowed.contains(decoder))
++            {
++                // No item for this decoder - revert to the best match
++                videoprofile = std::make_shared<MythVideoProfile>();
++                videoprofile->SetInput(VideoDispDim, FrameRate, Codec);
++                break;
++            }
++            disallowed.append(decoder);
++            videoprofile->SetInput(VideoDispDim, FrameRate, Codec, disallowed);
++        }
++
+         QString tmp = videoprofile->GetVideoRenderer();
+         if (videoprofile->IsDecoderCompatible(Decoder) &&
+             renderers.contains(tmp))
+--
+
+MiniMyth2
+
