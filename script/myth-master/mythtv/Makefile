@@ -66,12 +66,15 @@ PATCHFILES += 0118-configure-add-option-to-disable-ffmpeg-inline-asm.patch
 # some fixes to build on minimyth2
 PATCHFILES += 0119-configure-disable-checks-perl-python-in-cross-compile.patch
 PATCHFILES += 0120-configure-set-to-GAR-perl-python.patch.gar
+
 # v4l2_m2m and v4l2_request patches
 ifneq (,$(filter armv7 armv8,$(mm_GARCH)))
 # prepre mythtv's v4l2 infra for ffmpeg7
 PATCHFILES += 0150-libmythtv-decoders-mythv4l2m2mcontext-update-to-ffmpeg7.patch
+
+ifeq ($(FFMPEG_VER), 9.0)
 # v4l2-request support in ffmpeg (requires also kernel patching)
-PATCHFILES += 0155-ffmpeg-add-v4l2_request-support-v4l2request-n8.1-15032026.patch
+PATCHFILES += 0155-ffmpeg9.0-add-v4l2_request-support-v4l2request-n8.1-15032026.patch
 # add support of old rpi hevc decoder
 PATCHFILES += 0156-ffmpeg-add-nv12-sand128-for-old-rpi-hevc-decoder.patch
 # Fix for opposite fields usec in opengl di
@@ -89,10 +92,10 @@ PATCHFILES += 0161-hack-hack-hack-ffmpeg9.0-libavcodec-v4l2-m2m-backport-rpi-see
 # rkvdec2 hevc long sps/rps support
 PATCHFILES += 0162-ffmpeg-libavcodec-hevc-wip-add-support-for-sps_st_rps-control.patch
 # support for NV15 NV30
-PATCHFILES += 0163-ffmpeg-add-handling-AV_PIX_FMT_NV15_NV20BS_NV30.patch
+PATCHFILES += 0163-ffmpeg9.0-add-handling-AV_PIX_FMT_NV15_NV20BS_NV30.patch
 # support for vc1 v4l2_request decoding - gus
-PATCHFILES += 0170-avcodec-add-V4L2-Request-API-VC-1-WMV3-hwaccel.patch
-PATCHFILES += 0171-avcodec-add-V4L2-Request-API-MPEG-4-Part-2-and-H.263.patch
+PATCHFILES += 0170-ffmpeg9.0-avcodec-add-V4L2-Request-API-VC-1-WMV3-hwaccel.patch
+PATCHFILES += 0171-ffmpeg9.0-avcodec-add-V4L2-Request-API-MPEG-4-Part-2-and-H.263.patch
 PATCHFILES += 0171-libmythtv-decoders-mythv4l2m2mcontext-add-vc1_request-support.patch
 # amlogic nv12m and am21c support
 PATCHFILES += 0172-ffmpeg-hwcontext-v4l2request-add-NV12M.patch
@@ -101,12 +104,59 @@ PATCHFILES += 0173-ffmpeg-v4l2request-report-capture-errors.patch
 # fix for myth wrongly selects sw. libav1d instead of v4l2_reques hw av1 decoder
 PATCHFILES += 0175-libmythtv-decoders-use-native-av1-decoder-for-v4l2-request.patch
 # ffmpeg hw DI support
-PATCHFILES += 0180-FFmpeg-configure-add-dependencies-of-the-deinterlace.patch
-PATCHFILES += 0181-FFmpeg-deinterlace_v4l2m2m-robustness-fixes.patch
-PATCHFILES += 0182-FFmpeg-deinterlace_v4l2m2m-add-device-buffer-count-a.patch
-PATCHFILES += 0183-FFmpeg-deinterlace_v4l2m2m-support-temporal-deinterl.patch
-PATCHFILES += 0184-FFmpeg-deinterlace_v4l2m2m-add-timing-statistics.patch
+PATCHFILES += 0180-ffmpeg-configure-add-dependencies-of-the-deinterlace.patch
+PATCHFILES += 0181-ffmpeg-deinterlace_v4l2m2m-robustness-fixes.patch
+PATCHFILES += 0182-ffmpeg-deinterlace_v4l2m2m-add-device-buffer-count-a.patch
+PATCHFILES += 0183-ffmpeg-deinterlace_v4l2m2m-support-temporal-deinterl.patch
+PATCHFILES += 0184-ffmpeg-deinterlace_v4l2m2m-add-timing-statistics.patch
 endif
+
+ifeq ($(FFMPEG_VER), 9.1)
+PATCHFILES += 0140-mythffmpeg-update-ffmpeg-to-version-9.1.patch
+# v4l2-request support in ffmpeg (requires also kernel patching)
+PATCHFILES += 0155-ffmpeg9.1-add-v4l2_request-support-v4l2request-n8.1-15032026.patch
+# add support of old rpi hevc decoder
+PATCHFILES += 0156-ffmpeg-add-nv12-sand128-for-old-rpi-hevc-decoder.patch
+# Fix for opposite fields usec in opengl di
+PATCHFILES += 0156-mythdrmprimeinterop-swap-ttf-bff-and-set-di-level.patch
+# make v4l2_request seeking on h264 content working
+PATCHFILES += 0157-ffmpeg-libavcodec-h264dec.c-disable-ctx-reinit-at-flush.patch
+# add some extra fourcc
+PATCHFILES += 0158-ffmpeg-libavutil-add-extra-fourcc.patch
+# add v4l2_m2m deinterlace filter
+PATCHFILES += 0159-ffmpeg-libavfilter-add-v4l2m2m-deinterlace-filter.patch
+# add initial v4l2_requet av1 support
+PATCHFILES += 0160-libmythtv-decoders-mythv4l2m2mcontext-add-av1_request-support.patch
+# hack for smooth seeking on rpi3/4 statefull v4l2_m2m h264 decoder
+PATCHFILES += 0161-hack-hack-hack-ffmpeg9.1-libavcodec-v4l2-m2m-backport-rpi-seek-improvements.patch
+# rkvdec2 hevc long sps/rps support
+PATCHFILES += 0162-ffmpeg-libavcodec-hevc-wip-add-support-for-sps_st_rps-control.patch
+# support for NV15 NV30
+PATCHFILES += 0163-ffmpeg9.1-add-handling-AV_PIX_FMT_NV15_NV20BS_NV30.patch
+# support for vc1 v4l2_request decoding - gus
+PATCHFILES += 0170-ffmpeg9.1-avcodec-add-V4L2-Request-API-VC-1-WMV3-hwaccel.patch
+PATCHFILES += 0171-ffmpeg9.1-avcodec-add-V4L2-Request-API-MPEG-4-Part-2-and-H.263.patch
+PATCHFILES += 0171-libmythtv-decoders-mythv4l2m2mcontext-add-vc1_request-support.patch
+# amlogic nv12m and am21c support
+PATCHFILES += 0172-ffmpeg-hwcontext-v4l2request-add-NV12M.patch
+PATCHFILES += 0173-ffmpeg-v4l2request-report-capture-errors.patch
+# myth egl dmabuff not supports afbc so commented: PATCHFILES += 0174-ffmpeg-v4l2request-add-amlogic-afbc-am21c-support.patch
+# fix for myth wrongly selects sw. libav1d instead of v4l2_reques hw av1 decoder
+PATCHFILES += 0175-libmythtv-decoders-use-native-av1-decoder-for-v4l2-request.patch
+# ffmpeg hw DI support
+PATCHFILES += 0180-ffmpeg-configure-add-dependencies-of-the-deinterlace.patch
+PATCHFILES += 0181-ffmpeg-deinterlace_v4l2m2m-robustness-fixes.patch
+PATCHFILES += 0182-ffmpeg-deinterlace_v4l2m2m-add-device-buffer-count-a.patch
+PATCHFILES += 0183-ffmpeg-deinterlace_v4l2m2m-support-temporal-deinterl.patch
+PATCHFILES += 0184-ffmpeg-deinterlace_v4l2m2m-add-timing-statistics.patch
+endif
+else
+# here for non-armv7/armv8
+ifeq ($(FFMPEG_VER), 9.1)
+PATCHFILES += 0140-mythffmpeg-update-ffmpeg-to-version-9.1.patch
+endif
+endif
+
 # mythtv hardware DI support
 PATCHFILES += 0185-MythTV-add-hooks-for-hardware-deinterlacing-in-the-d.patch
 PATCHFILES += 0186-MythTV-use-the-V4L2-M2M-deinterlacer-for-DRM-PRIME-v.patch

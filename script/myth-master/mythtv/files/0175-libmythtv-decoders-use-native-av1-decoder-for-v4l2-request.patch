@@ -26,13 +26,66 @@ DRM-PRIME ('Not a DRM PRIME buffer', 'bad dst image pointers', ...).
    native decoder calls get_format(), which creates the V4L2 request
    hw device/frames context (otherwise get_buffer() fails with EINVAL).
 
-diff --speed-large-files --no-dereference --minimal -Naur mythtv/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp mythtv-patched/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp
---- mythtv/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp
-+++ mythtv-patched/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp
-@@ -88,6 +88,41 @@
+diff --git a/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp b/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp
+index 6cabba0..fc07351 100644
+--- a/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp
++++ b/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp
+@@ -2029,6 +2029,32 @@ int AvFormatDecoder::autoSelectVideoTrack(int& scanerror)
+         break;
+     }
+ 
++    // A hardware decoder backend may have substituted the AVCodec. The
++    // context was allocated (including priv_data) for the original codec,
++    // so it must be re-created for the new one.
++    const bool ctxmismatch = codec && codecContext &&
++        ((codecContext->codec && codecContext->codec != codec) ||
++         (codec->priv_class && codecContext->priv_data &&
++          *static_cast<const AVClass* const *>(codecContext->priv_data) != codec->priv_class));
++    if (ctxmismatch)
++    {
++        LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Codec context does not match codec '%1' - re-creating codec context")
++            .arg(codec->name));
++        void *opaque = codecContext->opaque;
++        int threads = codecContext->thread_count;
++        AVDiscard skiploop = codecContext->skip_loop_filter;
++        AVPixelFormat pixfmt = codecContext->pix_fmt;
++        m_codecMap.FreeCodecContext(stream);
++        codecContext = m_codecMap.GetCodecContext(stream, codec);
++        if (!codecContext)
++            return -1;
++        codecContext->opaque = opaque;
++        codecContext->thread_count = threads;
++        codecContext->skip_loop_filter = skiploop;
++        // HwDecoderInit() requires the pix_fmt forced by the backend
++        codecContext->pix_fmt = pixfmt;
++    }
++
+     if (FlagIsSet(kDecodeSingleThreaded))
+         thread_count = 1;
+ 
+@@ -2046,6 +2072,14 @@ int AvFormatDecoder::autoSelectVideoTrack(int& scanerror)
+ 
+     InitVideoCodec(stream, codecContext, true);
+ 
++    // The native AV1 decoder does not call get_format() when pix_fmt has been
++    // pre-set (GetSupportedCodec forces DRM_PRIME), so hw_device_ctx /
++    // hw_frames_ctx are never created and get_buffer() fails with EINVAL.
++    // HwDecoderInit() has already run, so let FFmpeg negotiate the format
++    // itself, as 'mythffmpeg -hwaccel v4l2request' does.
++    if (foundgpudecoder && codecContext->codec_id == AV_CODEC_ID_AV1)
++        codecContext->pix_fmt = AV_PIX_FMT_NONE;
++
+     ScanATSCCaptionStreams(stream_index);
+     UpdateATSCCaptionTracks();
+ 
+diff --git a/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp b/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp
+index a3dc847..474f626 100644
+--- a/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp
++++ b/mythtv/libs/libmythtv/decoders/mythv4l2m2mcontext.cpp
+@@ -97,6 +97,41 @@ MythCodecID MythV4L2M2MContext::GetSupportedCodec(AVCodecContext **Context,
          request = true;
      }
-
+ 
 +    if (request)
 +    {
 +        // av_find_best_stream() may have selected a software-only wrapper
@@ -71,56 +124,4 @@ diff --speed-large-files --no-dereference --minimal -Naur mythtv/mythtv/libs/lib
  #if CONFIG_MMAL
      // If MMAL is available, assume this is a Raspberry Pi and check the supported
      // video sizes
-diff --speed-large-files --no-dereference --minimal -Naur mythtv/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp mythtv-patched/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp
---- mythtv/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp
-+++ mythtv-patched/mythtv/libs/libmythtv/decoders/avformatdecoder.cpp
-@@ -2048,6 +2048,32 @@
-         break;
-     }
- 
-+    // A hardware decoder backend may have substituted the AVCodec. The
-+    // context was allocated (including priv_data) for the original codec,
-+    // so it must be re-created for the new one.
-+    const bool ctxmismatch = codec && codecContext &&
-+        ((codecContext->codec && codecContext->codec != codec) ||
-+         (codec->priv_class && codecContext->priv_data &&
-+          *static_cast<const AVClass* const *>(codecContext->priv_data) != codec->priv_class));
-+    if (ctxmismatch)
-+    {
-+        LOG(VB_PLAYBACK, LOG_INFO, LOC + QString("Codec context does not match codec '%1' - re-creating codec context")
-+            .arg(codec->name));
-+        void *opaque = codecContext->opaque;
-+        int threads = codecContext->thread_count;
-+        AVDiscard skiploop = codecContext->skip_loop_filter;
-+        AVPixelFormat pixfmt = codecContext->pix_fmt;
-+        m_codecMap.FreeCodecContext(stream);
-+        codecContext = m_codecMap.GetCodecContext(stream, codec);
-+        if (!codecContext)
-+            return -1;
-+        codecContext->opaque = opaque;
-+        codecContext->thread_count = threads;
-+        codecContext->skip_loop_filter = skiploop;
-+        // HwDecoderInit() requires the pix_fmt forced by the backend
-+        codecContext->pix_fmt = pixfmt;
-+    }
-+
-     if (FlagIsSet(kDecodeSingleThreaded))
-         thread_count = 1;
- 
-@@ -2063,7 +2089,15 @@
-         codecContext->thread_count = static_cast<int>(thread_count);
-     }
- 
-     InitVideoCodec(stream, codecContext, true);
-+
-+    // The native AV1 decoder does not call get_format() when pix_fmt has been
-+    // pre-set (GetSupportedCodec forces DRM_PRIME), so hw_device_ctx /
-+    // hw_frames_ctx are never created and get_buffer() fails with EINVAL.
-+    // HwDecoderInit() has already run, so let FFmpeg negotiate the format
-+    // itself, as 'mythffmpeg -hwaccel v4l2request' does.
-+    if (foundgpudecoder && codecContext->codec_id == AV_CODEC_ID_AV1)
-+        codecContext->pix_fmt = AV_PIX_FMT_NONE;
- 
-     ScanATSCCaptionStreams(stream_index);
-     UpdateATSCCaptionTracks();
 --
