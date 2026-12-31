@@ -664,6 +664,8 @@ PATCHFILES += 3596-media-rockchip-iep2-update-to-the-v6-IEP2-driver.patch
 PATCHFILES += 3597-media-rockchip-iep2-use-the-next-frame-as-look-ahead-for-I5O2.patch
 # enhance iep2 di with motion verctors histograms
 PATCHFILES += 3598-media-rockchip-iep2-feed-the-MV-histogram-back-as-true-motion-candidates.patch
+# fix hantro for mpeg2 hw di
+PATCHFILES += 3599-media-verisilicon-add-tail-room-to-MPEG-2-capture-buffers.patch
 # rk35xx dtsi additions
 PATCHFILES += 3600-arm64-dts-rockchip-enable-usb2-usb3-sata-audio-in-rk35xx.dtsi.patch
 PATCHFILES += 3601-arm64-dtsi-rockchip-rk356x-disable-vepu-rga-enable-dfi.patch

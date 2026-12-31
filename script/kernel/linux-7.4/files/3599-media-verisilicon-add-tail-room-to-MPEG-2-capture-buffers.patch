@@ -1,0 +1,74 @@
+Patch from MiniMyth2 project
+
+Developed-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Signed-off-by: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+
+
+From: Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+Date: Thu, 31 Dec 2026 17:00:00 +0100
+Subject: [PATCH] media: verisilicon: add tail room to MPEG-2 capture buffers
+
+The Rockchip IEP2 deinterlacer reads up to 4 KiB past the end of its
+source picture, so its driver asks for OUTPUT buffers which are 4 KiB
+larger than the picture itself.
+
+For H.264, HEVC, VP9 and AV1 the hantro CAPTURE buffers have the motion
+vectors stored behind the picture, which provides that room. MPEG-2 has
+no such data, so its buffers end right after the last chroma line. When
+such a buffer is imported by the IEP2, videobuf2 finds it too small
+(3133440 instead of 3137536 bytes for 1920x1088 NV12) and VIDIOC_QBUF
+fails with -EFAULT:
+
+  Failed to queue input frame: Bad address
+
+As a result, MPEG-2 decoded by the hantro can't be deinterlaced by the
+IEP2 without a copy, for example on RK3566 and RK3568.
+
+Add 4 KiB to the CAPTURE sizeimage for MPEG-2 when the decoder writes
+directly to the CAPTURE buffer. The picture layout is not changed.
+
+---
+ drivers/media/platform/verisilicon/hantro_v4l2.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/media/platform/verisilicon/hantro_v4l2.c b/drivers/media/platform/verisilicon/hantro_v4l2.c
+--- a/drivers/media/platform/verisilicon/hantro_v4l2.c
++++ b/drivers/media/platform/verisilicon/hantro_v4l2.c
+@@ -18,6 +18,7 @@
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#include <linux/sizes.h>
+ #include <linux/videodev2.h>
+ #include <linux/workqueue.h>
+ #include <media/v4l2-ctrls.h>
+@@ -30,6 +31,14 @@
+ 
+ #define  HANTRO_DEFAULT_BIT_DEPTH 8
+ 
++/*
++ * MPEG-2 has no motion vectors stored behind the picture, so the CAPTURE
++ * buffer would end right after the last chroma line. The Rockchip IEP2
++ * deinterlacer reads up to 4 KiB past the end of its source picture and
++ * rejects imported buffers without that room.
++ */
++#define HANTRO_MPEG2_TAIL_SIZE SZ_4K
++
+ static int hantro_set_fmt_out(struct hantro_ctx *ctx,
+ 			      struct v4l2_pix_format_mplane *pix_mp,
+ 			      bool need_postproc);
+@@ -386,6 +395,9 @@
+ 			pix_mp->plane_fmt[0].sizeimage +=
+ 				hantro_av1_mv_size(pix_mp->width,
+ 						   pix_mp->height);
++		else if (ctx->vpu_src_fmt->fourcc == V4L2_PIX_FMT_MPEG2_SLICE &&
++			 !hantro_needs_postproc(ctx, fmt))
++			pix_mp->plane_fmt[0].sizeimage += HANTRO_MPEG2_TAIL_SIZE;
+ 	} else if (!pix_mp->plane_fmt[0].sizeimage) {
+ 		/*
+ 		 * For coded formats the application can specify
+--
+
+MiniMyth2
+
