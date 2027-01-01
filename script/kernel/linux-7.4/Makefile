@@ -841,11 +841,20 @@ PATCHFILES += 5186-0245-usb-typec-tcpm-support-skipping-VSafe0V-check.patch
 PATCHFILES += 5187-0268-ufs-qcom-add-PA_TACTIVATE-quirk-for-Kioxia-THGJFGT1E.patch
 PATCHFILES += 5188-0308-HACK-disable-fake-battery-device-on-pmic-glink.patch
 PATCHFILES += 5189-platform-radxa-svc-add-discoverable-sensor-hwmon-support.patch
+PATCHFILES += 5191-soc-qcom-apr-Publish-GPR-callback-before-client-probe.patch
 #iris patches
 PATCHFILES += 5234-0218-media-qcom-iris-Add-SC8280XP-platform-data.patch
 PATCHFILES += 5243-0294-media-qcom-iris-print-firmware-SFR-message-on-system.patch
 PATCHFILES += 5244-0295-media-qcom-iris-align-HEVC-decoder-internal-buffer-s.patch
 PATCHFILES += 5245-0296-media-qcom-iris-allocate-partial-decode-buffer-only-.patch
+PATCHFILES += 5250-media-venus-vdec-signal-EOS-with-a-real-buffer.patch
+PATCHFILES += 5251-media-venus-vdec-Start-capture-after-a-seek-that-str.patch
+PATCHFILES += 5252-media-venus-vdec-clear-the-last-buffer-flag-on.patch
+PATCHFILES += 5253-media-iris-Skip-redundant-decoder-input-config-params.patch
+PATCHFILES += 5254-media-iris-Skip-redundant-HFI_PROP_TIER-updates.patch
+PATCHFILES += 5255-media-iris-Use-firmware-reported-count-for-output-buffers.patch
+PATCHFILES += 5256-media-iris-return-pre-queued-buffers-as-QUEUED-when-the-instance-is-in-error.patch
+
 # dtsi additions
 PATCHFILES += 5320-arm64-dtsi-qcom-kodiak-Add-I2C-aliases-for-CCI.patch
 PATCHFILES += 5321-arm64-dtsi-qcom-kodiak-Mark-secondary-USB-controller-as-wakeup-source.patch

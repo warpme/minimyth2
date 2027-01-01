@@ -1,0 +1,53 @@
+From: Ramon Jesus Miranda <ramonjesusmiranda@gmail.com>
+Date: Tue, 8 Dec 2026 18:42:47 +0000
+Subject: [PATCH 1/7] media: iris: return pre-queued buffers as QUEUED when the instance is in error
+
+iris_vb2_buf_queue() completes the buffer with VB2_BUF_STATE_ERROR when the
+instance is in the error state. For buffers queued before STREAMON that
+happens from vb2_start_streaming(), where a buffer may only be given back
+in the QUEUED state: the buffer lands on the done list while it stays on
+the queued list, start_streaming() then fails with -EBUSY and vb2 warns:
+
+  WARNING: drivers/media/common/videobuf2/videobuf2-core.c:1821 at vb2_start_streaming
+
+The next STREAMON repeats it with the same buffer and list debugging
+reports 'list_add double add' for its done_entry. A client that keeps
+retrying STREAMON on a session in error produced 43807 such warnings in
+two minutes on a Surface Pro 11 (X1E80100).
+
+Give the buffer back as QUEUED when streaming has not been started.
+
+The problem was found, and this change written, with the help of an AI
+coding assistant (Claude); the submitter reviewed and tested it.
+
+Fixes: 17f2a485ca67 ("media: iris: implement vb2 ops for buf_queue and firmware response")
+Cc: stable@vger.kernel.org # 6.15
+Signed-off-by: Ramon Jesus Miranda <ramonjesusmiranda@gmail.com>
+Link: https://lore.kernel.org/r/20261208184253.3579777-2-ramonjesusmiranda@gmail.com
+---
+ drivers/media/platform/qcom/iris/iris_vb2.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index 8faf709c26c1..f3be4cd35ad9 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -343,7 +343,13 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
+ exit:
+ 	if (ret) {
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
+-		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++		/*
++		 * Buffers queued before STREAMON are handed over from
++		 * vb2_start_streaming(): they have to go back in the QUEUED
++		 * state, or start_streaming() finds them on the done list.
++		 */
++		v4l2_m2m_buf_done(vbuf, vb2_start_streaming_called(vb2->vb2_queue) ?
++				  VB2_BUF_STATE_ERROR : VB2_BUF_STATE_QUEUED);
+ 	}
+ 	mutex_unlock(&inst->lock);
+ }
+-- 
+2.43.0
+
+
